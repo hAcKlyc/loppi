@@ -169,3 +169,4 @@ review: "用户确认已有安装升级时自动开启循环清理，授权进�
 - 2026-12-12 初次正式发布在构建输入校验被拦截。上游重新上传的 CAMPPlus 文件与锁定字节和 SHA-256 不同。改用维护者的固定历史提交下载，同一权重的体积、SHA-256 和声纹模型版本保持一致。旧录音和已保存声纹格式不受影响。
 - 2026-12-12 发版前的依赖审计发现现有 Cargo 锁文件命中新发布的 RustSec 通报。将 serde_json、url 和 cookie 更新至兼容的修补版本，form_urlencoded 随 url 的最低版本更新。已取消尚未公开的发行尝试，以修补后的新提交重新验证。
 - 2026-12-12 发版 runner 预检确认旧版 Windows VC redistributable 目录已从托管镜像移除。两个 Windows runner 标签提供一致的 x64 14.52.37029.0 文件，十个 DLL 的 Authenticode 签名均有效。发行继续逐文件校验固定大小和 SHA-256，同时验证了 Intel Xcode 和全部模型下载。
+- 2026-12-12 Windows 发版在构建 OCR 和 Rust 后遇到 VC runtime 许可证链接失效。换用微软许可页面提供的下载地址，文件大小和 SHA-256 与原许可证完全一致。许可证校验已提前到 OCR 和 Rust 构建之前。[微软许可证页面](https://visualstudio.microsoft.com/license-terms/vs2026-ga-visualcpp-v14-redist-runtime/)

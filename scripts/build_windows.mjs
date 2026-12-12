@@ -33,6 +33,7 @@ export async function main(argv=process.argv.slice(2)){
   const crt=localCrt?spec.vc_runtime.files.map(item=>join(localCrt,item.name)):files(join(redist,'x64')).filter(path=>/Microsoft\.VC[0-9]+\.CRT[\\/]/i.test(path));
   const runtime=spec.vc_runtime.files.map(item=>{const source=crt.find(path=>path.endsWith(item.name));if(!source||!existsSync(source)||!statSync(source).isFile())throw new Error(`missing pinned Microsoft redistributable ${item.name}`);if(statSync(source).size!==item.bytes||hash(source)!==item.sha256)throw new Error(`changed pinned Microsoft redistributable ${item.name}: byte count or SHA256 mismatch`);return {source,name:item.name};});
   const cache=resolve('build/cache/windows');mkdirSync(cache,{recursive:true});
+  const license=join(cache,'Visual-C-V14-License.docx');asset(license,spec.vc_runtime.license);
   const archive=prepareWindowsNativeArchive(spec.native);run('tar',['-xjf',archive,'-C',cache]);
   const native=join(cache,spec.native.directory,'lib');
   run(process.execPath,['scripts/prepare_windows_ocr.mjs']);
@@ -47,7 +48,6 @@ export async function main(argv=process.argv.slice(2)){
   for(const name of ['loppi-core.exe','loppi-worker.exe','loppi.exe'])cpSync(join('target',spec.target,'release',name),join(stage,name));
   for(const name of readdirSync(native).filter(n=>n.endsWith('.dll')))cpSync(join(native,name),join(stage,name));
   for(const item of runtime)cpSync(item.source,join(stage,item.name));
-  const license=join(cache,'Visual-C-V14-License.docx');asset(license,spec.vc_runtime.license);
   mkdirSync(join(stage,'resources/licenses'),{recursive:true});cpSync(license,join(stage,'resources/licenses/Microsoft-VC-runtime.docx'));
   writeFileSync(join(stage,'resources/licenses/Microsoft-VC-runtime-provenance.json'),JSON.stringify(spec.vc_runtime,null,2)+'\n');
   cpSync(join(cache,'models'),join(stage,'resources/models'),{recursive:true});
