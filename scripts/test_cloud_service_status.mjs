@@ -37,7 +37,7 @@ test('cloud settings show queue facts without changing cloud configuration or pr
     await t.test('account blocks take precedence over ordinary progress and pause', () => {
       const blocked = render({ ...queue, blocked_reason: 'provider_http_402', paused: true, pending: 8, processing: 1 });
       assert.equal(status(blocked), '已配置 · 余额不足');
-      assert.match(blocked, /充值后，在智能分析中继续；失败项需手动重试。/);
+      assert.match(blocked, /充值后请在智能分析中继续，符合条件的任务会自动补跑。/);
       assert.doesNotMatch(status(blocked), /已暂停|处理中/);
       const other = render({ ...queue, blocked_reason: 'future_block', processing: 1 });
       assert.equal(status(other), '已配置 · 处理受阻');

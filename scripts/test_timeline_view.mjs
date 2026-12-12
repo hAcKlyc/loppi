@@ -131,7 +131,7 @@ test('rendered live cards name the ongoing recording and use an open time range'
     const partlyFitted=render(null,{...live,id:'named',title:'讨论',processing_state:'transcribed',fit_state:'fit_failed'});
     assert.match(partlyFitted,/部分整理失败/);
     assert.match(partlyFitted,/精转完成/);
-    assert.match(render(null), /<h3>未整理素材<\/h3>/);
+    assert.match(render(null), /<h3>待整理素材<\/h3>/);
     assert.doesNotMatch(render(null), /至今/);
     assert.match(render(state,{...live,id:'named',title:'项目讨论'}), /<h3>项目讨论<\/h3>/);
     const summarized=render(null,{...live,id:'named',title:'项目讨论',summary:'讨论了页面布局，倾向保留色块。'});
@@ -145,7 +145,7 @@ test('rendered live cards name the ongoing recording and use an open time range'
   } finally { await server.close(); }
 });
 
-test('hiding coarse keeps failed material visible with its own status and time', async () => {
+test('failed material retains its transcript excerpt, status, and time', async () => {
   const { createServer } = await import('vite');
   const { createElement } = await import('react');
   const { renderToStaticMarkup } = await import('react-dom/server');
@@ -156,10 +156,10 @@ test('hiding coarse keeps failed material visible with its own status and time',
     for(const processing_state of ['fit_failed','fit_retrying','fit_credentials_unavailable','raw_audio']) {
       const failed={...item,id:null,manual_range_id:null,title:null,sources:'microphone',started_ms:start,ended_ms:start+900000,processing_state,local_analysis_failures:processing_state==='raw_audio'?1:undefined,recording_sources:[]};
       const html=renderToStaticMarkup(createElement(TimelineView,{date,items:[failed],gaps:[],moments:[],recordingState:null,loading:false,hideCoarse:true}));
-      assert.match(html,/未整理素材/);
+      assert.match(html,/待整理素材/);
       assert.match(html,/16:00/);
       assert.doesNotMatch(html,/粗转内容已隐藏/);
-      assert.doesNotMatch(html,/原始摘录/);
+      assert.match(html,/原始摘录/);
     }
   } finally { await server.close(); }
 });
@@ -192,7 +192,7 @@ test('date header retains selected day while month availability is unknown or em
 });
 
 
-test('coarse filtering preserves the active recording and its excerpt, but not paused or historical coarse cards', async () => {
+test('transcripts remain visible for both current and historical unorganized material', async () => {
   const { createServer } = await import('vite');
   const { createElement } = await import('react');
   const { renderToStaticMarkup } = await import('react-dom/server');
@@ -203,22 +203,25 @@ test('coarse filtering preserves the active recording and its excerpt, but not p
     const live={...item,title:null,started_ms:now-10000,ended_ms:now,processing_state:'pending_fit',sources:'microphone',recording_sources:['microphone']};
     const history={...live,started_ms:now-30000,ended_ms:now-20000,recording_sources:[],preview:{...item.preview,text:'历史粗转摘录'}};
     const state={capture_state:'recording',paused_intent:false,storage_paused:false,microphone_phase:'recording',microphone_recording:true};
-    const render=(recordingState,hideCoarse=true,selected=date)=>renderToStaticMarkup(createElement(TimelineView,{date:selected,items:[history,live],gaps:[],moments:[],recordingState,loading:false,hideCoarse}));
+    const render=(recordingState,hideCoarse=true,selected=date)=>renderToStaticMarkup(createElement(TimelineView,{date:selected,items:selected===date?[history,live]:[],gaps:[],moments:[],recordingState,loading:false,hideCoarse}));
     const active=render(state);
     assert.match(active, /<h3>实时记录内容<\/h3>/);
     assert.match(active, /至今/);
     assert.match(active, /原始摘录/);
-    assert.doesNotMatch(active, /历史粗转摘录/);
+    assert.match(active, /历史粗转摘录/);
     assert.match(render(state,false), /历史粗转摘录/);
-    for(const html of [render(null),render({...state,paused_intent:true}),render(state,true,new Date(now-86400000))]) {
+    for(const html of [render(null),render({...state,paused_intent:true})]) {
       assert.doesNotMatch(html, /<h3>实时记录内容<\/h3>/);
-      assert.match(html, /暂无有效事件/);
-      assert.doesNotMatch(html, /原始摘录/);
+      assert.match(html, /原始摘录/);
+      assert.match(html, /历史粗转摘录/);
     }
+    const emptyDay=render(state,true,new Date(now-86400000));
+    assert.match(emptyDay, /暂无有效事件/);
+    assert.doesNotMatch(emptyDay, /原始摘录|历史粗转摘录/);
   } finally { await server.close(); }
 });
 
-test('removing the coarse toggle preserves the default visible cards and excerpts', async () => {
+test('default timeline shows all saved transcripts and preserves the notes-only fallback', async () => {
   const { createServer } = await import('vite');
   const { createElement } = await import('react');
   const { renderToStaticMarkup } = await import('react-dom/server');
@@ -227,18 +230,19 @@ test('removing the coarse toggle preserves the default visible cards and excerpt
     const { TimelineView } = await server.ssrLoadModule('/src/TimelineView.tsx');
     const now=Date.now(), date=new Date(now);
     const make=(slot,text,extra={})=>({...item,title:null,sources:'microphone',started_ms:now-slot*60000,ended_ms:now-(slot-1)*60000,processing_state:'pending_fit',recording_sources:[],preview:{text,source:'microphone',is_precise:false},...extra});
-    const entries=[make(1,'实时摘录',{recording_sources:['microphone']}),make(2,'应收起的普通素材'),make(3,'命名原文',{id:'named',title:'命名事件',summary:'事件摘要'}),make(4,'手动范围摘录',{manual_range_id:'range'}),make(5,'失败原文',{processing_state:'fit_failed'}),make(6,'本地失败原文',{processing_state:'raw_audio',local_analysis_failures:2}),make(7,'笔记区间原文')];
+    const entries=[make(1,'实时摘录',{recording_sources:['microphone']}),make(2,'普通待整理素材'),make(3,'命名原文',{id:'named',title:'命名事件',summary:'事件摘要'}),make(4,'手动范围摘录',{manual_range_id:'range'}),make(5,'失败原文',{processing_state:'fit_failed'}),make(6,'本地失败原文',{processing_state:'raw_audio',local_analysis_failures:2}),make(7,'',{preview:null,processing_state:'moment_only'}),make(8,'',{preview:null})];
     const state={capture_state:'recording',paused_intent:false,storage_paused:false,microphone_phase:'recording',microphone_recording:true};
     const moments=[{id:'note',kind:'comment',anchor_ms:entries[6].started_ms+1000,text:'保留的现场笔记'}];
     const render=recordingState=>renderToStaticMarkup(createElement(TimelineView,{date,items:entries,gaps:[],moments,recordingState,loading:false,hideCoarse:true}));
     const html=render(state);
     assert.doesNotMatch(html,/coarse-filter|显示粗转|隐藏粗转/);
     assert.match(html,/create-event/);
-    assert.equal((html.match(/class="event-card /g)||[]).length,6);
-    for(const text of ['实时摘录','事件摘要','手动范围摘录','事件整理失败','部分本地分析失败 · 2 项','保留的现场笔记']) assert(html.includes(text),text);
-    for(const text of ['应收起的普通素材','命名原文','失败原文','本地失败原文','笔记区间原文']) assert(!html.includes(text),text);
+    assert.equal((html.match(/class="event-card /g)||[]).length,7);
+    for(const text of ['实时摘录','普通待整理素材','事件摘要','手动范围摘录','事件整理失败','失败原文','部分本地分析失败 · 2 项','本地失败原文','保留的现场笔记']) assert(html.includes(text),text);
+    assert.doesNotMatch(html,/命名原文/);
     const paused=render({...state,paused_intent:true});
-    assert.equal((paused.match(/class="event-card /g)||[]).length,5);
-    assert.doesNotMatch(paused,/实时摘录|recording-label|coarse-filter/);
+    assert.equal((paused.match(/class="event-card /g)||[]).length,7);
+    assert.match(paused,/实时摘录/);
+    assert.doesNotMatch(paused,/recording-label|coarse-filter/);
   } finally { await server.close(); }
 });
