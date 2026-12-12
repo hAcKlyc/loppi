@@ -1,0 +1,60 @@
+name: Probe release build inputs
+on:
+  push:
+    branches: [codex/probe-loppi-0.1.30-build-inputs]
+permissions:
+  contents: read
+jobs:
+  model_inputs:
+    uses: ./.github/workflows/build-inputs.yml
+    with:
+      include_models: true
+  windows_runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [windows-2025-vs2026, windows-2025]
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        with:
+          arch: x64
+      - name: Inspect the Microsoft x64 redistributable inputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $spec = Get-Content config/windows-assets.json -Raw | ConvertFrom-Json
+          $root = Join-Path $env:VCINSTALLDIR 'Redist/MSVC'
+          Write-Output ('Visual Studio version: ' + $env:VisualStudioVersion)
+          Write-Output ('Expected directory: ' + $spec.vc_runtime.version_directory)
+          $inputs = @(Get-ChildItem $root -Directory | ForEach-Object {
+            $versionDirectory = $_.Name
+            $x64 = Join-Path $_.FullName 'x64'
+            if (Test-Path $x64) {
+              Get-ChildItem $x64 -Recurse -File | Where-Object {
+                $_.DirectoryName -match 'Microsoft\.VC[0-9]+\.CRT$' -and $_.Name -in $spec.vc_runtime.files.name
+              } | ForEach-Object {
+                [ordered]@{
+                  version_directory = $versionDirectory
+                  name = $_.Name
+                  file_version = $_.VersionInfo.FileVersion
+                  bytes = $_.Length
+                  sha256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                  signature = [string](Get-AuthenticodeSignature -LiteralPath $_.FullName).Status
+                }
+              }
+            }
+          })
+          ConvertTo-Json -InputObject $inputs -Depth 4
+  intel_sdk:
+    runs-on: macos-15-intel
+    timeout-minutes: 6
+    steps:
+      - name: Check the pinned release SDK exists
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.0.1.app/Contents/Developer
+        run: xcodebuild -version && xcrun --sdk macosx --show-sdk-version
