@@ -31,7 +31,22 @@ pub fn init(db: &Connection) -> Result<(), String> {
     CREATE INDEX IF NOT EXISTS media_deletion_pending ON media_deletion_jobs(media_path)
       WHERE completed_ms IS NULL;",
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    crate::storage::migrate(
+        db,
+        "audio_recycle_physical_bytes_v1",
+        "ALTER TABLE media_deletion_jobs ADD COLUMN recycle_bytes INTEGER NOT NULL DEFAULT 0;
+         CREATE INDEX recycle_unlinks_pending ON media_deletion_jobs(created_ms)
+           WHERE completed_ms IS NULL AND recycle_bytes>0;
+         CREATE VIEW audio_capacity_usage AS
+           SELECT audio_bytes+orphan_bytes+pending.bytes AS used_bytes,
+                  pending.bytes AS pending_recycle_bytes, pending.failed_since_ms
+             FROM storage_usage
+             CROSS JOIN (SELECT coalesce(sum(recycle_bytes),0) AS bytes,
+               min(CASE WHEN error_code IS NOT NULL THEN created_ms END) AS failed_since_ms
+               FROM media_deletion_jobs WHERE completed_ms IS NULL AND recycle_bytes>0) pending
+             WHERE storage_usage.id=1;",
+    )
 }
 
 fn source_mask(sources: EventSources) -> i64 {
@@ -354,6 +369,98 @@ pub struct PreviewScope {
     pub mask: i64,
     pub mode: CleanupMode,
     pub signature: String,
+}
+
+/// A range is eligible only when the *whole* retained block is safe to
+/// evict. Keep prospective ASR input until the candidate and the workflow
+/// have made their decisions, even when there is no cloud task row yet.
+pub fn recyclable_block(
+    db: &Connection,
+    now: i64,
+    id: Option<&str>,
+) -> Result<Option<(String, PreviewScope, i64)>, String> {
+    let row: Option<(String,i64,i64,i64,i64)> = db.query_row(
+        "SELECT b.id,b.started_ms,b.ended_ms,CASE b.source WHEN 'microphone' THEN 1 ELSE 2 END,b.bytes
+         FROM audio_blocks b
+         WHERE b.media_path IS NOT NULL AND b.analysis_state='complete'
+           AND b.retention_decision!='pending_vad_v2' AND b.ended_ms<?1
+           AND (?2 IS NULL OR b.id=?2)
+           AND NOT EXISTS(SELECT 1 FROM audio_blocks other
+             WHERE other.source=b.source AND other.media_path IS NOT NULL AND other.id!=b.id
+             AND other.started_ms<b.ended_ms AND other.ended_ms>b.started_ms)
+           AND NOT EXISTS(SELECT 1 FROM coarse_jobs j WHERE j.source=b.source
+             AND j.started_ms<b.ended_ms AND j.ended_ms>b.started_ms AND j.state IN ('pending','processing','failed'))
+           AND NOT EXISTS(SELECT 1 FROM voice_observations v WHERE v.source=b.source
+             AND v.started_ms<b.ended_ms AND v.ended_ms>b.started_ms AND v.state IN ('pending','processing'))
+           AND NOT EXISTS(SELECT 1 FROM voice_enrollments v WHERE v.source=b.source
+             AND v.started_ms<b.ended_ms AND v.ended_ms>b.started_ms AND v.vector IS NULL
+             AND v.state IN ('pending','processing'))
+           AND NOT EXISTS(SELECT 1 FROM cloud_tasks j WHERE j.provider='asr'
+             AND (j.source=b.source OR j.source IS NULL) AND j.started_ms<b.ended_ms
+             AND j.ended_ms>b.started_ms AND j.state IN ('pending','submitted','processing','failed'))
+           AND NOT EXISTS(SELECT 1 FROM candidate_windows w WHERE w.started_ms<b.ended_ms
+             AND w.ended_ms>b.started_ms AND w.state!='complete')
+           AND NOT EXISTS(SELECT 1 FROM named_events e
+             LEFT JOIN event_asr_state a ON a.event_id=e.id
+             LEFT JOIN event_workflow w ON w.event_id=e.id
+             WHERE e.deleted_ms IS NULL AND e.started_ms<b.ended_ms AND e.ended_ms>b.started_ms
+             AND e.source_mask & (CASE b.source WHEN 'microphone' THEN 1 ELSE 2 END)!=0
+             AND coalesce(a.planned_version,'')!=printf('%d:%d:%d',e.source_mask,e.started_ms,e.ended_ms)
+             AND (w.auto_asr IS NULL OR w.auto_asr=1 OR
+                  coalesce(w.decided_version,'')!=printf('%d:%d:%d',e.source_mask,e.started_ms,e.ended_ms)))
+           AND (b.speech_active=0 OR EXISTS(SELECT 1 FROM candidate_windows w
+             WHERE w.started_ms<=b.started_ms AND w.ended_ms>=b.ended_ms AND w.state='complete')
+             OR EXISTS(SELECT 1 FROM named_events e WHERE e.deleted_ms IS NULL
+              AND e.started_ms<=b.started_ms AND e.ended_ms>=b.ended_ms
+              AND e.source_mask & (CASE b.source WHEN 'microphone' THEN 1 ELSE 2 END)!=0))
+         ORDER BY b.started_ms,b.id LIMIT 1",
+        params![now.saturating_sub(60_000),id],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+    ).optional().map_err(|e| e.to_string())?;
+    row.map(|(id, start, end, mask, bytes)| {
+        Ok((
+            id,
+            PreviewScope {
+                token: Uuid::new_v4(),
+                start,
+                end,
+                mask,
+                mode: CleanupMode::RawAudio,
+                signature: selection_signature(db, start, end, mask)?,
+            },
+            bytes,
+        ))
+    })
+    .transpose()
+}
+
+pub fn record_recycling(
+    tx: &Transaction<'_>,
+    start: i64,
+    end: i64,
+    bytes: i64,
+    media_path: &Path,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let path = loppi_protocol::platform::relative_key(media_path);
+    let updated = tx.execute(
+        "UPDATE media_deletion_jobs SET recycle_bytes=?1
+         WHERE media_path=?2 AND completed_ms IS NULL",
+        params![bytes, path],
+    )?;
+    if updated != 1 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    tx.execute(
+        "INSERT INTO audio_recycle_history(started_ms,ended_ms,committed_ms,bytes,media_path) VALUES(?1,?2,?3,?4,?5)",
+        params![start, end, now, bytes, path],
+    )?;
+    tx.execute(
+        "DELETE FROM audio_recycle_history WHERE id <=
+         (SELECT id FROM audio_recycle_history ORDER BY id DESC LIMIT 1 OFFSET 128)",
+        [],
+    )?;
+    Ok(())
 }
 
 pub fn verified_scope(
@@ -851,7 +958,7 @@ pub fn apply(
             return Err("audio manifest changed during cleanup".to_owned());
         }
         tx.execute(
-            "INSERT OR IGNORE INTO media_deletion_jobs VALUES (?1,?2,NULL,NULL)",
+            "INSERT OR IGNORE INTO media_deletion_jobs(media_path,created_ms) VALUES (?1,?2)",
             params![loppi_protocol::platform::relative_key(&row.path), now],
         )
         .map_err(|error| error.to_string())?;
@@ -1293,6 +1400,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recycling_preserves_candidate_input_before_asr_exists_and_selects_oldest_ready_block() {
+        let store = crate::Store::new(Connection::open_in_memory().unwrap()).unwrap();
+        store.db.execute_batch(
+            "INSERT INTO audio_blocks(id,session_id,source,started_ms,ended_ms,sample_start,
+              frames,bytes,media_path,retention_decision,analysis_state,speech_active)
+             VALUES ('waiting','s','microphone',0,5000,0,240000,100,'media/microphone/waiting.opus','retain_speech_v2','complete',1),
+                    ('oldest-ready','s','microphone',5000,10000,240000,240000,100,'media/microphone/oldest.opus','retain_speech_v2','complete',1),
+                    ('newer-ready','s','microphone',10000,15000,480000,240000,100,'media/microphone/newer.opus','retain_speech_v2','complete',1);
+             INSERT INTO candidate_windows(id,started_ms,ended_ms,input_hash,state)
+             VALUES ('waiting',0,1000,'1','complete'),('ready',5000,15000,'2','complete');",
+        ).unwrap();
+        assert!(
+            recyclable_block(&store.db, 120_000, Some("waiting"))
+                .unwrap()
+                .is_none()
+        );
+        let (id, scope, bytes) = recyclable_block(&store.db, 120_000, None).unwrap().unwrap();
+        assert_eq!(
+            (id.as_str(), scope.start, scope.end, bytes),
+            ("oldest-ready", 5000, 10000, 100)
+        );
+    }
+
+    #[test]
     fn queued_scope_and_terminal_result_survive_restart_without_extending_the_selection() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("test.sqlite3");
@@ -1654,7 +1785,7 @@ mod tests {
         fs::write(directory.path().join(good), b"audio").unwrap();
         for path in [bad, good] {
             db.execute(
-                "INSERT INTO media_deletion_jobs VALUES (?1,1,NULL,NULL)",
+                "INSERT INTO media_deletion_jobs(media_path,created_ms) VALUES (?1,1)",
                 [path],
             )
             .unwrap();
@@ -1688,7 +1819,7 @@ mod tests {
             let id = Uuid::new_v4();
             fs::write(media_dir.join(format!("{id}.opus")), b"x").unwrap();
             db.execute(
-                "INSERT INTO media_deletion_jobs VALUES (?1,1,NULL,NULL)",
+                "INSERT INTO media_deletion_jobs(media_path,created_ms) VALUES (?1,1)",
                 params![format!("media/microphone/{id}.opus")],
             )
             .unwrap();

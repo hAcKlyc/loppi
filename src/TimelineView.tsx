@@ -22,6 +22,7 @@ import { Button, Icon, IconButton } from "./Controls";
 import { DayMapCursor } from "./DayMapCursor";
 import { LoadBoundary } from "./LoadingState";
 import { RecordCalendar } from "./RecordCalendar";
+import { TimelineSearch } from "./TimelineSearch";
 import { cardExcerpt, dayMapPoint, daySpan, liveCard } from "./timeline-view";
 
 type Props = {
@@ -121,6 +122,7 @@ export function TimelineView({
 	const visible = sorted.filter(
 		(item) =>
 			!hideCoarse ||
+			Boolean(item.preview?.text) ||
 			item === activeItem ||
 			item.id !== null ||
 			item.manual_range_id !== null ||
@@ -411,6 +413,45 @@ export function TimelineView({
 					</Button>
 				</div>
 			</div>
+			<TimelineSearch
+				key={selectedKey}
+				from={from}
+				to={to}
+				select={(hit) => {
+					const item = visible.find(
+						(entry) =>
+							entry.started_ms < hit.ended_ms &&
+							entry.ended_ms > hit.started_ms &&
+							(!hit.source ||
+								entry.sources === "both" ||
+								entry.sources === hit.source),
+					);
+					if (item) onSelect(item, hit.started_ms);
+					else
+						onSelect(
+							{
+								id: null,
+								manual_range_id: null,
+								started_ms: hit.started_ms,
+								ended_ms: Math.max(hit.ended_ms, hit.started_ms + 1),
+								sources: hit.source ?? "both",
+								title: null,
+								summary: null,
+								revision: null,
+								processing_state: "unorganized",
+								local_analysis_failures: 0,
+								fit_state: null,
+								manual_asr_state: null,
+								manual_asr_started_ms: null,
+								manual_asr_ended_ms: null,
+								manual_asr_source: null,
+								coarse_segments: [],
+								precise_segments: [],
+							},
+							hit.started_ms,
+						);
+				}}
+			/>
 			<div className="event-list">
 				<LoadBoundary
 					ready={ready}
@@ -432,7 +473,7 @@ export function TimelineView({
 							const excerpt = cardExcerpt(
 								item,
 								itemMoments,
-								hideCoarse && !live,
+								hideCoarse && !live && !item.preview?.text,
 							);
 							const manualStatus = manualAsrSummary(item);
 							const fitIssue =
@@ -544,10 +585,14 @@ export function TimelineView({
 													? "实时记录内容"
 													: item.manual_range_id
 														? "未命名事件"
-														: (hideCoarse && !processingIssue && !localIssue) ||
-																item.processing_state === "moment_only"
-															? "现场记录"
-															: "未整理素材")}
+														: item.preview?.text
+															? "待整理素材"
+															: (hideCoarse &&
+																		!processingIssue &&
+																		!localIssue) ||
+																	item.processing_state === "moment_only"
+																? "现场记录"
+																: "未整理素材")}
 										</h3>
 										<p
 											className={excerpt.label ? "" : "event-card-placeholder"}

@@ -1449,8 +1449,8 @@ fn main() {
             level,
             correlation,
             limit,
-        } => Request::Logs {
-            filter: LogFilter {
+        } => {
+            let filter = LogFilter {
                 from_ms,
                 to_ms,
                 job_id,
@@ -1466,8 +1466,30 @@ fn main() {
                 correlation_id: correlation,
                 limit: Some(limit),
                 ..Default::default()
-            },
-        },
+            };
+            let window = match loppi_protocol::data_dir()
+                .and_then(|directory| loppi_protocol::log_files::read_window(&directory, &filter))
+            {
+                Ok(window) => window,
+                Err(error) => {
+                    eprintln!("loppi: logs_unavailable: {error}");
+                    std::process::exit(2);
+                }
+            };
+            if window.unavailable_files > 0 || window.malformed_lines > 0 {
+                eprintln!(
+                    "loppi: {} unreadable files, {} malformed lines",
+                    window.unavailable_files, window.malformed_lines
+                );
+            }
+            if window.rotation_observed {
+                eprintln!("loppi: logs rotated during the query; the result may be partial");
+            }
+            for record in window.entries {
+                println!("{}", serde_json::to_string(&record).unwrap());
+            }
+            return;
+        }
         Command::Source { source, enabled } => Request::SetSource {
             source: match source {
                 Source::Microphone => AudioSource::Microphone,

@@ -378,6 +378,22 @@ impl Governor {
             work,
         })
     }
+    /// A whole-block eviction borrows only the export exclusion slot. It
+    /// neither encodes audio nor allocates export buffers, and can relieve
+    /// the disk pressure that would prohibit a regular export.
+    pub fn try_reserve_recycling(self: &Arc<Self>) -> Option<Permit> {
+        let mut state = self.state.lock().unwrap();
+        let slot = &mut state.busy[Work::Export as usize];
+        if *slot != 0 {
+            return None;
+        }
+        *slot = 1;
+        Some(Permit {
+            governor: Arc::clone(self),
+            work: Work::Export,
+        })
+    }
+
     pub fn wait_admit(self: &Arc<Self>, work: Work, timeout: Duration) -> Result<Permit, String> {
         let deadline = Instant::now() + timeout;
         loop {

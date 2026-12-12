@@ -224,8 +224,8 @@ impl Scan {
         }
         tx.commit().map_err(|e| e.to_string())?;
         let state = locked.state()?;
-        if !state.storage_paused && state.audio_used_bytes >= state.audio_limit_bytes {
-            locked.pause_storage()?;
+        if !state.storage.audio_quota_reached && state.audio_used_bytes >= state.audio_limit_bytes {
+            locked.pause_storage_for(crate::capacity::Reason::Quota)?;
         }
         Ok(true)
     }

@@ -415,6 +415,7 @@ pub fn local_analysis_failures(
 pub fn refresh(db: &mut Connection, now: i64) -> Result<(), String> {
     let tx = db.transaction().map_err(|e| e.to_string())?;
     workflow::judge_due(&tx, now)?;
+    let cutover = super::recovery_cutover(&tx, loppi_protocol::CloudProvider::Asr)?;
     let events = {
         let mut stmt=tx.prepare("SELECT e.id,e.started_ms,e.ended_ms,e.source_mask FROM named_events e JOIN event_asr_state s ON s.event_id=e.id
         WHERE e.deleted_ms IS NULL AND coalesce(s.planned_version,'')!=printf('%d:%d:%d',e.source_mask,e.started_ms,e.ended_ms)
@@ -422,8 +423,8 @@ pub fn refresh(db: &mut Connection, now: i64) -> Result<(), String> {
         (w.auto_asr=0 OR coalesce(w.decided_version,'')<>printf('%d:%d:%d',e.source_mask,e.started_ms,e.ended_ms)))
         OR EXISTS(SELECT 1 FROM event_asr_refs r JOIN cloud_tasks t ON t.id=r.task_id
            WHERE r.event_id=e.id AND t.manual=1 AND t.state!='superseded'))
-        AND (e.completed_ms IS NOT NULL OR e.ended_ms<=?1 OR EXISTS(SELECT 1 FROM named_events n WHERE n.deleted_ms IS NULL AND n.started_ms>=e.ended_ms AND n.started_ms<=?2 AND n.source_mask&e.source_mask=e.source_mask)) ORDER BY e.ended_ms").map_err(|e|e.to_string())?;
-        stmt.query_map(params![now - SETTLE_MS, now], |r| {
+        AND (e.completed_ms IS NOT NULL OR e.ended_ms<=?1 OR EXISTS(SELECT 1 FROM named_events n WHERE n.deleted_ms IS NULL AND n.started_ms>=e.ended_ms AND n.started_ms<=?2 AND n.source_mask&e.source_mask=e.source_mask)) ORDER BY (?3 IS NOT NULL AND e.ended_ms>=?3) DESC,e.ended_ms").map_err(|e|e.to_string())?;
+        stmt.query_map(params![now - SETTLE_MS, now, cutover], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,

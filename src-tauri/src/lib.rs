@@ -15,6 +15,89 @@ use entry::{EntryRuntime, entry_action, entry_focus, entry_layout, entry_mode, e
 use std::sync::{Arc, Mutex};
 static PRIVACY_REQUEST: Mutex<()> = Mutex::new(());
 
+#[cfg(target_os = "macos")]
+fn legacy_audio_dir() -> Result<std::path::PathBuf, String> {
+    let data = loppi_protocol::data_dir()?;
+    let home = data.parent().ok_or("无法定位旧版目录")?;
+    Ok(home.join("hear"))
+}
+
+#[tauri::command]
+async fn legacy_audio_storage() -> Result<Option<serde_json::Value>, String> {
+    #[cfg(not(target_os = "macos"))]
+    return Ok(None);
+    #[cfg(target_os = "macos")]
+    tauri::async_runtime::spawn_blocking(|| {
+        let path = legacy_audio_dir()?;
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => metadata,
+            _ => return Ok(None),
+        };
+        let mut bytes = metadata.len();
+        let mut count = 0usize;
+        let mut complete = true;
+        let mut stack = vec![path];
+        let started = Instant::now();
+        'inventory: while let Some(directory) = stack.pop() {
+            let entries = match std::fs::read_dir(directory) {
+                Ok(entries) => entries,
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
+            };
+            for entry in entries {
+                count += 1;
+                if count > 20_000 || started.elapsed() >= Duration::from_secs(2) {
+                    complete = false;
+                    break 'inventory;
+                }
+                match entry.and_then(|entry| {
+                    std::fs::symlink_metadata(entry.path()).map(|metadata| (entry.path(), metadata))
+                }) {
+                    Ok((path, metadata)) if metadata.is_dir() => stack.push(path),
+                    Ok((_, metadata)) if metadata.is_file() => {
+                        bytes = bytes.saturating_add(metadata.len())
+                    }
+                    Ok(_) => {}
+                    Err(_) => complete = false,
+                }
+            }
+        }
+        Ok(Some(
+            serde_json::json!({"bytes": bytes, "complete": complete}),
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn open_local_diagnostics(legacy_directory: bool) -> Result<(), String> {
+    let path = if legacy_directory {
+        #[cfg(target_os = "macos")]
+        {
+            legacy_audio_dir()?
+        }
+        #[cfg(not(target_os = "macos"))]
+        return Err("此平台没有旧版 hear 目录".to_owned());
+    } else {
+        loppi_protocol::data_dir()?.join("logs")
+    };
+    if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err("本机目录目前不可用".to_owned());
+    }
+    #[cfg(windows)]
+    let viewer = "explorer.exe";
+    #[cfg(unix)]
+    let viewer = "/usr/bin/open";
+    loppi_protocol::platform::command(viewer)
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "不能打开本机目录".to_owned())
+}
+
 #[tauri::command]
 async fn core_request(
     app: tauri::AppHandle,
@@ -483,6 +566,8 @@ pub fn run() {
             onboarding::open_privacy_settings,
             onboarding::open_setup_help,
             core_request,
+            legacy_audio_storage,
+            open_local_diagnostics,
             cleanup_request,
             gui_ready,
             show_main,

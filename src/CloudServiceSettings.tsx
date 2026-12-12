@@ -39,7 +39,7 @@ export function CloudServiceSettings({
 					: "已配置 · 处理受阻";
 			queueNote =
 				queue.blocked_reason === "provider_http_402"
-					? "充值后，在智能分析中继续；失败项需手动重试。"
+					? "充值后请在智能分析中继续，符合条件的任务会自动补跑。"
 					: "请在智能分析中查看详情。";
 		} else if (queue.paused) {
 			status = "已配置 · 已暂停";

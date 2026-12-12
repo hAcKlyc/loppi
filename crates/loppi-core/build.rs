@@ -30,6 +30,7 @@ fn main() {
         }
         return;
     }
+    println!("cargo:rerun-if-changed=native/notices.m");
     println!("cargo:rerun-if-changed=native/schedule.m");
     println!("cargo:rerun-if-changed=native/system_audio.m");
     println!("cargo:rerun-if-changed=native/system_audio_tap.m");
@@ -40,6 +41,7 @@ fn main() {
     cc::Build::new()
         .file("native/system_audio.m")
         .file("native/schedule.m")
+        .file("native/notices.m")
         .file("native/system_audio_tap.m")
         .file("native/permissions.m")
         .file("native/resources.m")
@@ -61,4 +63,5 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=ImageIO");
     println!("cargo:rustc-link-lib=framework=CoreImage");
     println!("cargo:rustc-link-lib=framework=Vision");
+    println!("cargo:rustc-link-lib=framework=UserNotifications");
 }

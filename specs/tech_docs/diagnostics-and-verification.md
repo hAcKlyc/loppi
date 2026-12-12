@@ -4,7 +4,7 @@
 
 Core 仍是唯一业务状态 owner。`loppi diagnose` 通过当前版本配套协议的只读请求，使用 `reads::Pool` 的 3 秒查询快照。SQL 只选择 ID、状态、时间、数量、模型/策略标识和错误码，之后释放快照再读取轮转日志；两者有不同观察时间，报告不承诺跨文件原子快照。它不复制数据库、录音、文字、标题、截图、供应商正文或凭据，也不提交后台任务。
 
-报告是临时投影，不参与调度、重试或 UI 状态裁决。无需维护新的状态库、日志服务器或故障恢复框架。CLI 在 Core 未运行时直接失败，不能为了诊断悄悄启动处理服务。协议版本不匹配时应使用与安装包配套的 CLI。
+报告是临时投影，不参与调度、重试或 UI 状态裁决。无需维护新的状态库、日志服务器或故障恢复框架。`loppi diagnose` 在 Core 未运行时直接返回错误。`loppi logs` 可直接读取当前数据目录的保留日志，Core 等业务服务保持原状态。协议版本不匹配时应使用与安装包配套的 CLI。
 
 ## 使用
 
@@ -43,7 +43,7 @@ loppi logs --from-ms 1792339200000 --to-ms 1792425600000 --capture-span-id <uuid
 
 继续使用已有 `LogEvent`/`LogWorker`。字段为固定代码、UUID 或数值；禁止 `error.to_string()`、转录、请求/响应正文或路径直接进入事件。未知错误降为固定分类。`LogContext` 用 typed 字段，不能用任意 JSON map 加料。
 
-- `speech.vad_complete` 在日志线程汇总为 `vad_completed_summary`（按来源计数；读日志时也会刷新）。故障事件仍逐条保存。汇总不绑定单个 job/session，不据此反推某个 block 已完成。
+- `speech.vad_complete` 在日志线程汇总为 `vad_completed_summary`（按来源计数，按时冲刷）。故障事件仍逐条保存。汇总不绑定单个 job/session，不据此反推某个 block 已完成。
 - `speech.coarse_complete/coarse_failed` 只代表真实本地粗转阶段（当前X-ASR，历史SenseVoice）；清理或重复发布使结果未落库时记录 `coarse_not_published`，不冒充完成或故障；旧版本同名事件曾代表 VAD，分析旧日志须按构建版本和结果model_version区分。`context.count` 为该粗转任务真实的 16 kHz 样本数，便于定位极短尾段；具体权重及采用依据见[ASR评测与选型](local-asr-benchmark.md)。
 - IPC 读取超时/断连/超限、无效 JSON、执行异常和写回故障分别使用 `ipc_*` 固定错误码；已解析请求保留原 request/correlation ID，不输出原始异常/请求正文。
 - 声纹资源延期为 info，质量不合格或原声不可用只影响当前声纹观察。
@@ -51,6 +51,8 @@ loppi logs --from-ms 1792339200000 --to-ms 1792425600000 --capture-span-id <uuid
 - 云任务记录 provider、音频范围、尝试次数、单次处理耗时；不完整输出保留固定 finish_reason 分类，JSON 解析失败带行/列和字节数，不保存原输出。`fit_published` 的事件数写 `context.count`，不再冒充 duration_ms。
 - 采集失败保留原生阶段/整数错误、来源和已确认帧数；SCK discovery 错误与空显示器列表现在带 native 整数（后者为 -3815），不再只剩 stage 2；时钟保护同时记录 `clock_delta_ms`（观察/硬件时钟减映射时钟），另记录主显示器当时是否休眠。后者只是 [CGDisplayIsAsleep](https://developer.apple.com/documentation/coregraphics/cgdisplayisasleep(_:)) 的只读观察，不等于机器睡眠、不解释全部失败因果，也不控制是否录制。
 - 无需给所有成功高频事件逐条打日志；任务完成事实已有数据库。失败去重不跨 job 吞记录，以免下一次调查失去关联。
+
+本地日志使用 `logs/loppi.jsonl` 和四个编号归档，各最多 4 MiB。设置中的「打开日志目录」定位本机记录。读取器隔离坏行与不可读归档，轮转中观察到的结果标为可能不完整。日志工作线程先恢复写入再报告丢弃或写入不可用期间错过的记录。常规状态轮询和不改变状态的 ASR 查询不逐次写入成功日志。慢请求、首次失败、失败原因变化以及最终恢复仍可用于排查。
 
 ## 一个验证入口
 
@@ -127,7 +129,7 @@ python3 scripts/smoke_recognizer.py --worker target/debug/loppi-worker --models 
 
 Core 在建立日志线程前生成唯一 run_id；LogWorker/UniLogs 共用它，started 只保留带构建身份的一条。resources 模式变化与公开 IOKit 睡眠/完成唤醒写脱敏事件，diagnostics.json 保留当前 power 事实。采集失败事件增加当前容量阈值/可用磁盘、丢帧和排队时长；替换快照不会替代这些故障历史。声纹 backlog 同时包含观察和入库待办的有界下界；oldest_voice_ms 是所抽待办的原音频年龄，voice_last_success_ms 是 ready 观察的最近成功时刻，voice_deferred_reason 表示当前资源准入条件，不冒充故障发生时原因。音质拒绝记录当前解码片段的 RMS 百万分值、削波 ppm 和样本数，不含音频或人物信息。
 
-HTTP 402 在既有 cloud_queues.blocked_reason 表达账号阻塞，独立于用户 paused/configured；明确继续、有效目标的手动重试、成功保存已验证的新配置才解除。解除队列不批量重跑失败历史。供应商重试由既有 cloud_tasks.retry_failures 保留预算，凭据等待不消耗；网络失败最多 8 次，整份整理输出无效最多 3 次，显式重试重置预算且保留原付费请求身份。LLM 使用有界 SSE 流，忽略思考正文，收到完整终止和结束原因后才进入原发布流程；队列中的 LLM 单次尝试有 15 分钟总预算、60 秒网络超时和 8 MB 响应上限。故障日志区分 headers/body 阶段与耗时。普通 status/app_opened 客户端在写回时主动断开只记 request_cancelled info；其它执行和写回故障仍保留。
+HTTP 402 与已确认的 401 凭据拒绝在既有 cloud_queues.blocked_reason 表达账号阻塞，独立于用户 paused/configured；明确继续、有效目标的手动重试、成功保存已验证的新配置才解除。账户恢复后自动重排仍当前的账号阻塞失败项，新内容在规划与领取中保持优先，旧任务按剩余处理机会执行。供应商重试由既有 cloud_tasks.retry_failures 保留预算，凭据等待不消耗；网络失败最多 8 次，整份整理输出无效最多 3 次，显式重试重置预算且保留原付费请求身份。LLM 使用有界 SSE 流，忽略思考正文，收到完整终止和结束原因后才进入原发布流程；队列中的 LLM 单次尝试有 15 分钟总预算、60 秒网络超时和 8 MB 响应上限。故障日志区分 headers/body 阶段与耗时。普通 status/app_opened 客户端在写回时主动断开只记 request_cancelled info；其它执行和写回故障仍保留。
 
 离线 runner 显式传 LOPPI_TEST_PARENT_PID 并使用独立 LOPPI_DATA_DIR，Core 用 kqueue 绑定运行者生命周期；该模式禁止读取/写入 Keychain 与访问正式供应商端点。正式 Login 没有此环境，不改变后台驻留。默认 verify 设置此绑定；手动 runner 同样绑定自身。真实模型和录制验收使用合成数据/隔离副本，付费历史回放仍不自动运行。
 
@@ -153,3 +155,5 @@ CLI 的 `transcribe-range` 返回 `range_id` 和 `tasks`；每条任务有可用
 状态键是 OS 实现约定，不是公共稳定 schema；缺失、类型不符或读取失败保持睡眠，仍等待原通知。源依据：[Apple PowerManagement PMConnection.m](https://github.com/apple-oss-distributions/PowerManagement/blob/main/pmconfigd/PMConnection.m) 的 `SYSTEM_WILL_SLEEP` / `SYSTEM_DID_WAKE` 与 `setSystemSleepStateTracking`，[XNU IOPMrootDomain.cpp](https://github.com/apple-oss-distributions/xnu/blob/main/iokit/Kernel/IOPMrootDomain.cpp) 的 `gIOLastWakeAbsTime`。不调用私有链接符号、不创建电源 assertion。
 
 `test_native_power.m` 替换 OS 读取边界，直接执行生产回调/快照，覆盖遗漏通知、极短睡眠、DarkWake、上一轮能力、读取失败、重复通知及查询期间再次睡眠。自动模拟不等于真实合盖验收；发布前需同一构建验证合盖/开盖自动落盘、DarkWake 不新增采集以及手动/计划/容量暂停不误恢复。
+
+诊断报告的 `logs_available` 表示保留文件可读。在线报告和本机 `diagnostics.json` 的 `log_writer_healthy` 表示当前 Core 的日志写入状态，初始化期间为 `null`。归档仍可读时，此字段也能显示当前写入受阻。

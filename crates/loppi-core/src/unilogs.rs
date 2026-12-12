@@ -1,19 +1,21 @@
 use loppi_protocol::platform::OpenOptions;
-use loppi_protocol::{ClientKind, LogContext, LogEvent, LogFilter, LogLevel, LogRecord, LogWindow};
+use loppi_protocol::{ClientKind, LogContext, LogEvent, LogLevel, LogRecord};
+#[cfg(test)]
+use loppi_protocol::{LogFilter, LogWindow};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-const LOG_BYTES: u64 = 4 * 1024 * 1024;
-const ARCHIVES: usize = 4;
+pub(crate) use loppi_protocol::log_files::valid_event;
+use loppi_protocol::log_files::{ARCHIVES, LOG_BYTES, log_path};
 
 pub struct UniLogs {
     directory: PathBuf,
-    file: File,
+    file: Option<File>,
     run_id: Uuid,
     started: Instant,
     vad_counts: [u64; 3],
@@ -28,7 +30,7 @@ impl UniLogs {
         let file = Self::open_file(&directory)?;
         Ok(Self {
             directory,
-            file,
+            file: Some(file),
             run_id,
             started: Instant::now(),
             vad_counts: [0; 3],
@@ -37,7 +39,7 @@ impl UniLogs {
     }
 
     fn open_file(directory: &Path) -> Result<File, String> {
-        let path = directory.join("loppi.jsonl");
+        let path = log_path(directory, 0);
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -56,9 +58,9 @@ impl UniLogs {
         Ok(file)
     }
 
-    pub fn emit(&mut self, client: ClientKind, request_id: Uuid, event: LogEvent) {
+    pub fn emit(&mut self, client: ClientKind, request_id: Uuid, event: LogEvent) -> bool {
         if !valid_event(&event) {
-            return;
+            return false;
         }
         if self.summary_since.elapsed().as_secs() >= 60 {
             self.flush_summary();
@@ -73,14 +75,12 @@ impl UniLogs {
                 None => 2,
             };
             self.vad_counts[index] += 1;
-            return;
+            return true;
         }
-        if let Err(error) = self.try_emit(client, request_id, event) {
-            eprintln!("loppi-core unilogs unavailable: {error}");
-        }
+        self.try_emit(client, request_id, event).is_ok()
     }
 
-    pub fn flush_summary(&mut self) {
+    pub fn flush_summary(&mut self) -> bool {
         let counts = std::mem::take(&mut self.vad_counts);
         for (index, count) in counts.into_iter().enumerate().filter(|(_, n)| *n > 0) {
             let mut event = LogEvent::simple("speech", LogLevel::Info, "vad_completed_summary");
@@ -94,11 +94,15 @@ impl UniLogs {
                 ][index],
                 ..Default::default()
             });
-            if let Err(error) = self.try_emit(ClientKind::Core, Uuid::new_v4(), event) {
-                eprintln!("loppi-core unilogs unavailable: {error}");
+            if self
+                .try_emit(ClientKind::Core, Uuid::new_v4(), event)
+                .is_err()
+            {
+                self.vad_counts[index] = count;
             }
         }
         self.summary_since = Instant::now();
+        self.vad_counts == [0; 3]
     }
 
     fn try_emit(
@@ -120,169 +124,96 @@ impl UniLogs {
         };
         let mut encoded = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
         encoded.push(b'\n');
+        if self.file.is_none() {
+            self.file = Some(Self::open_file(&self.directory)?);
+        }
         if self
             .file
+            .as_ref()
+            .unwrap()
             .metadata()
-            .map_err(|error| error.to_string())?
+            .map_err(|e| e.to_string())?
             .len()
             + encoded.len() as u64
             > LOG_BYTES
         {
             self.rotate()?;
         }
-        self.file
-            .write_all(&encoded)
-            .map_err(|error| error.to_string())
+        let result = self.file.as_mut().unwrap().write_all(&encoded);
+        if result.is_err() {
+            self.file = None;
+        }
+        result.map_err(|error| error.to_string())
     }
 
     fn rotate(&mut self) -> Result<(), String> {
         for archive in (1..=ARCHIVES).rev() {
-            let previous = if archive == 1 {
-                self.directory.join("loppi.jsonl")
-            } else {
-                self.directory
-                    .join(format!("loppi.{:02}.jsonl", archive - 1))
-            };
-            let next = self.directory.join(format!("loppi.{archive:02}.jsonl"));
+            let previous = log_path(&self.directory, archive - 1);
+            let next = log_path(&self.directory, archive);
             if previous.exists() {
                 loppi_protocol::platform::rename(previous, next)
                     .map_err(|error| error.to_string())?;
             }
         }
-        self.file = Self::open_file(&self.directory)?;
+        // The old handle now denotes an archive, even if opening the new
+        // active file fails. A retry must reopen, not rotate the archive.
+        self.file = None;
+        self.file = Some(Self::open_file(&self.directory)?);
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn read(&self, filter: &LogFilter) -> Result<Vec<LogRecord>, String> {
         Ok(self.window(filter)?.entries)
     }
 
+    #[cfg(test)]
     pub fn window(&self, filter: &LogFilter) -> Result<LogWindow, String> {
-        let mut window = LogWindow::default();
-        for archive in (1..=ARCHIVES).rev() {
-            read_matching(
-                &self.directory.join(format!("loppi.{archive:02}.jsonl")),
-                filter,
-                &mut window,
-            )?;
-        }
-        read_matching(&self.directory.join("loppi.jsonl"), filter, &mut window)?;
-        window.truncated = window.matched > window.entries.len();
-        Ok(window)
+        loppi_protocol::log_files::read_window(self.directory.parent().unwrap(), filter)
     }
-}
-
-fn read_matching(path: &Path, filter: &LogFilter, window: &mut LogWindow) -> Result<(), String> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(loppi_protocol::platform::NOFOLLOW)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.to_string()),
-    };
-    let metadata = file.metadata().map_err(|e| e.to_string())?;
-    if !metadata.file_type().is_file() || metadata.len() > LOG_BYTES {
-        return Err("diagnostic log archive is not a bounded regular file".into());
-    }
-    for line in BufReader::new(file).lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        let record = match serde_json::from_str::<LogRecord>(&line) {
-            Ok(record) if valid_event(&record.event) => record,
-            _ => {
-                window.malformed_lines += 1;
-                continue;
-            }
-        };
-        window.retained_from_ms = Some(
-            window
-                .retained_from_ms
-                .map_or(record.timestamp_ms, |t| t.min(record.timestamp_ms)),
-        );
-        window.retained_to_ms = Some(
-            window
-                .retained_to_ms
-                .map_or(record.timestamp_ms, |t| t.max(record.timestamp_ms)),
-        );
-        if filter
-            .component
-            .as_ref()
-            .is_some_and(|v| *v != record.event.component)
-            || filter.level.is_some_and(|v| v != record.event.level)
-            || filter
-                .correlation_id
-                .is_some_and(|v| record.event.correlation_id != Some(v))
-            || filter
-                .job_id
-                .is_some_and(|v| record.event.job_id != Some(v))
-            || filter.event_id.is_some_and(|v| {
-                record.event.event_id != Some(v)
-                    && !filter
-                        .related_job_ids
-                        .as_ref()
-                        .is_some_and(|ids| record.event.job_id.is_some_and(|j| ids.contains(&j)))
-            })
-            || filter
-                .capture_span_id
-                .is_some_and(|v| record.event.capture_span_id != Some(v))
-            || filter.from_ms.is_some_and(|v| record.timestamp_ms < v)
-            || filter.to_ms.is_some_and(|v| record.timestamp_ms >= v)
-        {
-            continue;
-        }
-        window.matched += 1;
-        if matches!(record.event.level, LogLevel::Warn | LogLevel::Error) {
-            let key = format!(
-                "{}.{}.{}",
-                record.event.component,
-                record.event.event,
-                record.event.error_code.as_deref().unwrap_or("none")
-            );
-            if window.failure_counts.contains_key(&key) || window.failure_counts.len() < 128 {
-                *window.failure_counts.entry(key).or_default() += 1;
-            } else {
-                window.failure_groups_truncated = true;
-            }
-        }
-        let limit = filter.limit.unwrap_or(100).min(500);
-        if limit > 0 {
-            window.entries.push(record);
-            if window.entries.len() > limit {
-                window.entries.remove(0);
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn valid_event(event: &LogEvent) -> bool {
-    fn token(value: &str) -> bool {
-        !value.is_empty()
-            && value.len() <= 80
-            && value.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'.' || byte == b'_'
-            })
-    }
-    token(&event.component)
-        && token(&event.event)
-        && event.error_code.as_deref().is_none_or(token)
-        && event.context.as_ref().is_none_or(|c| {
-            c.command.as_deref().is_none_or(token) && c.cause.as_deref().is_none_or(token)
-        })
-        && event.build.as_ref().is_none_or(|b| {
-            matches!(b.component.as_str(), "core" | "cli" | "gui" | "worker")
-                && b.git_sha.len() <= 64
-                && b.git_sha.bytes().all(|c| c.is_ascii_alphanumeric())
-                && b.version.len() <= 32
-                && b.version.bytes().all(|c| c.is_ascii_digit() || c == b'.')
-        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use loppi_protocol::LogLevel;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn rotation_keeps_a_fixed_budget_and_skips_bad_archives() {
+        let root = tempfile::tempdir().unwrap();
+        let mut logs = UniLogs::open(root.path(), Uuid::new_v4()).unwrap();
+        for _ in 0..ARCHIVES + 2 {
+            // The log writer only has append rights on Windows. Size the
+            // fixture through a separate handle that can change the file length.
+            OpenOptions::new()
+                .write(true)
+                .open(log_path(&logs.directory, 0))
+                .unwrap()
+                .set_len(LOG_BYTES)
+                .unwrap();
+            assert!(logs.emit(
+                ClientKind::Core,
+                Uuid::new_v4(),
+                LogEvent::simple("core", LogLevel::Info, "recovered")
+            ));
+        }
+        let files = fs::read_dir(&logs.directory)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(files.len(), ARCHIVES + 1);
+        assert!(
+            files
+                .iter()
+                .all(|item| item.metadata().unwrap().len() <= LOG_BYTES)
+        );
+        fs::write(log_path(&logs.directory, ARCHIVES), [0xffu8, b'\n']).unwrap();
+        let window = logs.window(&LogFilter::default()).unwrap();
+        assert!(!window.entries.is_empty());
+        assert!(window.malformed_lines > 0);
+    }
 
     #[test]
     fn log_filter_and_validation_exclude_free_text() {

@@ -16,7 +16,7 @@ test('ASR mapping and response errors are distinguished from transport failures'
   provider_http_429: '自动重试已停止，请检查网络或服务后手动重试',
   provider_transport: '自动重试已停止，请检查网络或服务后手动重试',
   provider_http_503: '自动重试已停止，请检查网络或服务后手动重试',
-  provider_http_402: '云端余额不足，请充值后手动重试',
+  provider_http_402: '云端余额不足，充值并继续云端整理后，符合条件的任务会自动补跑',
   provider_invalid_utterance_text: '识别结果格式异常',
   credential_missing: '请检查云端配置',
   audio_unavailable: '原声不可用',

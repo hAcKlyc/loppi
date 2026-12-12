@@ -33,6 +33,8 @@ import { adjacentRecordedDay, monthBoundaries } from "./timeline-view";
 import { QueueView, SettingsView } from "./WorkspaceViews";
 import "./App.css";
 import "./analysis.css";
+
+import type { AttentionKind } from "./api";
 import { OnboardingView } from "./OnboardingView";
 import { RestartUpdate } from "./SoftwareUpdate";
 import type { ModelState, PrivacyStatus } from "./setup";
@@ -781,6 +783,34 @@ function App() {
 		};
 	}, [refreshTimeline]);
 
+	const openAttention = useCallback((kind: AttentionKind) => {
+		setSettingsProvider(
+			kind === "cloud_llm" ? "llm" : kind === "cloud_asr" ? "asr" : null,
+		);
+		setSelection(null);
+		setDataAction(null);
+		setPage("settings");
+	}, []);
+	const attentionNavigation = snapshot?.state?.attention_navigation;
+	const handledAttention = useRef(0);
+	useEffect(() => {
+		if (
+			!attentionNavigation ||
+			attentionNavigation.clicked_ms <= handledAttention.current
+		)
+			return;
+		handledAttention.current = attentionNavigation.clicked_ms;
+		openAttention(attentionNavigation.kind);
+	}, [attentionNavigation, openAttention]);
+	useEffect(() => {
+		const remove = listen<AttentionKind>("loppi-attention-open", (event) =>
+			openAttention(event.payload),
+		);
+		return () => {
+			void remove.then((unlisten) => unlisten());
+		};
+	}, [openAttention]);
+
 	const mutate = async (
 		request: { type: string; [key: string]: unknown },
 		success: string,
@@ -1136,13 +1166,67 @@ function App() {
 				)}
 				{state?.storage_warning && !state.storage_paused && (
 					<div className="connection-banner storage-banner">
-						音频空间即将不足 · 已用{" "}
+						存储空间即将不足 · 音频已用{" "}
 						{(state.audio_used_bytes / 1_073_741_824).toFixed(2)} GB
 						<button type="button" onClick={() => setPage("settings")}>
 							查看
 						</button>
 					</div>
 				)}
+				{queues
+					.filter((queue) => queue.blocked_reason)
+					.map((queue) => (
+						<div
+							className="connection-banner"
+							role="status"
+							key={queue.provider}
+						>
+							{queue.provider === "llm" ? "云端整理暂停" : "云端精转暂停"} ·{" "}
+							{queue.blocked_reason === "provider_http_402"
+								? "余额不足"
+								: "请检查账户和凭据"}
+							。 已保存的本地转写仍可查看。
+							<Button
+								type="button"
+								tone="quiet"
+								onClick={() => {
+									setSettingsProvider(queue.provider);
+									setDataAction(null);
+									setSelection(null);
+									setPage("settings");
+								}}
+							>
+								处理
+							</Button>
+						</div>
+					))}
+				{state?.system_enabled &&
+					state.system_phase === "unavailable" &&
+					state.microphone_recording && (
+						<div className="connection-banner" role="status">
+							仅麦克风录制中 · 电脑声音暂不可用
+							<Button
+								type="button"
+								tone="quiet"
+								disabled={busy}
+								onClick={() =>
+									void mutate(
+										{ type: "retry_system_audio" },
+										"正在重试电脑声音",
+									)
+								}
+							>
+								重试电脑声音
+							</Button>
+							<Button
+								type="button"
+								tone="quiet"
+								onClick={() => setPage("settings")}
+							>
+								检查权限
+							</Button>
+						</div>
+					)}
 				{page === "timeline" && dayMomentsError && (
 					<div className="detail-load-error" role="alert">
 						<span>现场记录读取失败：{dayMomentsError}</span>
