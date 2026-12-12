@@ -17,6 +17,18 @@ use tauri::{Emitter, Manager};
 use uuid::Uuid;
 
 static HOST: OnceLock<tauri::AppHandle> = OnceLock::new();
+#[cfg(windows)]
+unsafe extern "C" {
+    fn loppi_entry_attention(
+        window: *mut std::ffi::c_void,
+        title: *const u16,
+        body: *const u16,
+        action: i32,
+    ) -> i32;
+}
+#[cfg(windows)]
+static LAST_ATTENTION: Mutex<Option<Uuid>> = Mutex::new(None);
+
 unsafe extern "C" {
     fn loppi_entry_active() -> i32;
     fn loppi_entry_geometry(window: *mut std::ffi::c_void) -> Geometry;
@@ -246,7 +258,20 @@ fn presentation(s: Option<&ServiceState>) -> (Appearance, Option<String>, Option
         }
         return (
             Appearance::Interrupted,
-            Some("音频空间已满，请清理后继续".into()),
+            Some(
+                if s.storage.system_disk_low {
+                    if s.storage.disk_space_known {
+                        "系统盘空间不足，空间稳定恢复后会自动续录"
+                    } else {
+                        "暂时无法查询系统盘空间"
+                    }
+                } else if s.storage.recycle_audio && s.storage.can_recycle != Some(false) {
+                    "音频配额已满，正在等待循环清理"
+                } else {
+                    "音频空间已满，请清理后继续"
+                }
+                .into(),
+            ),
             control,
         );
     }
@@ -355,6 +380,45 @@ impl EntryRuntime {
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
+        #[cfg(windows)]
+        if let Some(notice) = snapshot
+            .state
+            .as_ref()
+            .and_then(|state| state.pending_attention.clone())
+        {
+            let host = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let mut last = LAST_ATTENTION.lock().unwrap();
+                let accepted = if *last == Some(notice.id) {
+                    true
+                } else {
+                    let (title, body) = notice.kind.message();
+                    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+                    let body: Vec<u16> = body.encode_utf16().chain(Some(0)).collect();
+                    host.get_webview_window("float")
+                        .and_then(|win| win.native_window().ok())
+                        .is_some_and(|pointer| unsafe {
+                            loppi_entry_attention(
+                                pointer,
+                                title.as_ptr(),
+                                body.as_ptr(),
+                                notice.kind.code(),
+                            ) == 1
+                        })
+                };
+                if accepted {
+                    *last = Some(notice.id);
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _ = loppi_protocol::send_existing(
+                            ClientKind::Gui,
+                            Request::AcknowledgeAttention {
+                                notice_id: notice.id,
+                            },
+                        );
+                    });
+                }
+            });
+        }
         // Hidden WebViews recover the current snapshot on foreground. The
         // always-visible entry only needs semantic capture/control changes;
         // changing disk byte counts must not wake its renderer every five seconds.
@@ -456,6 +520,16 @@ extern "C" fn native_event(kind: i32, value: i32, generation: u64) {
     }
     #[cfg(windows)]
     {
+        if kind == 14 {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+                if let Some(action) = loppi_protocol::AttentionKind::from_code(value) {
+                    let _ = app.emit_to("main", "loppi-attention-open", action);
+                }
+            }
+            return;
+        }
         if kind == 11 {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();

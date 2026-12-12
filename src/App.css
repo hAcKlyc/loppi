@@ -3083,3 +3083,32 @@ body.floating-body .float-wrap {
 	font-weight: var(--weight-semibold);
 	white-space: nowrap;
 }
+
+.transcript-search {
+	display: grid;
+	gap: 8px;
+	margin-bottom: 12px;
+}
+
+.transcript-search form {
+	display: flex;
+	gap: 8px;
+}
+
+.transcript-search form input[type="search"] {
+	flex: 1;
+	min-width: 0;
+	max-width: 32rem;
+}
+
+.transcript-search ul {
+	list-style: none;
+	padding: 0;
+	margin: 0;
+}
+
+.transcript-search li button {
+	display: block;
+	text-align: left;
+	width: 100%;
+}

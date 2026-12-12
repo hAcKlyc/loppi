@@ -263,6 +263,11 @@ pub fn init(db: &Connection) -> Result<(), String> {
     )?;
     crate::storage::migrate(
         db,
+        "cloud_recovery_priority_v1",
+        "ALTER TABLE cloud_queues ADD COLUMN recovery_cutover_ms INTEGER;",
+    )?;
+    crate::storage::migrate(
+        db,
         "cloud_retry_budget_v1",
         "ALTER TABLE cloud_tasks ADD COLUMN retry_failures INTEGER NOT NULL DEFAULT 0;",
     )?;
@@ -319,12 +324,88 @@ fn wake_credential_tasks(db: &Connection, provider: Option<CloudProvider>) -> Re
     Ok(())
 }
 
+/// A 401 from the authenticated provider endpoint is a credential failure.
+/// A task-level 403 can also be resource-specific, so it remains task-local.
+pub fn account_blocker(code: &str) -> bool {
+    matches!(code, "provider_http_401" | "provider_http_402")
+}
+
+pub fn recovery_cutover(db: &Connection, provider: CloudProvider) -> Result<Option<i64>, String> {
+    db.query_row(
+        "SELECT recovery_cutover_ms FROM cloud_queues WHERE provider=?1",
+        [provider_name(provider)],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn recover_account_tasks(
+    db: &Connection,
+    provider: CloudProvider,
+    now: i64,
+    exclude: Option<Uuid>,
+) -> Result<(), String> {
+    let name = provider_name(provider);
+    let blocked: Option<String> = db
+        .query_row(
+            "SELECT blocked_reason FROM cloud_queues WHERE provider=?1",
+            [name],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let Some(code) = blocked.filter(|code| account_blocker(code)) else {
+        return Ok(());
+    };
+    db.execute(
+        "UPDATE cloud_queues SET recovery_cutover_ms=?2 WHERE provider=?1",
+        params![name, now],
+    )
+    .map_err(|e| e.to_string())?;
+    let ids =
+        {
+            let mut statement = db.prepare(
+            "SELECT id FROM cloud_tasks WHERE provider=?1 AND state='failed' AND error_code=?2",
+        ).map_err(|e| e.to_string())?;
+            statement
+                .query_map(params![name, code], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+    for id in ids {
+        let id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
+        let task = cloud_task_by_id(db, id)?;
+        if Some(id) == exclude || !task_current(db, &task)? {
+            continue;
+        }
+        db.execute(
+            "UPDATE cloud_tasks SET state=CASE WHEN provider='asr' AND submit_attempts>0 THEN 'submitted' ELSE 'pending' END,
+             next_attempt_ms=?2,error_code=NULL WHERE id=?1",
+            params![id.to_string(), now],
+        ).map_err(|e| e.to_string())?;
+        if provider == CloudProvider::Llm && task.target_kind == "candidate" {
+            db.execute(
+                "UPDATE candidate_windows SET state='pending',error_code=NULL WHERE id=?1 AND input_hash=?2",
+                params![task.target_id, task.target_version],
+            ).map_err(|e| e.to_string())?;
+        }
+        if provider == CloudProvider::Llm && task.target_kind == "event" {
+            db.execute(
+                "UPDATE event_workflow SET tag_state='pending' WHERE event_id=?1 AND tag_state='failed' AND manual=0",
+                [task.target_id],
+            ).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 pub fn set_configured_with_credential(
     db: &Connection,
     provider: CloudProvider,
     model: &str,
     reference: &str,
 ) -> Result<(), String> {
+    recover_account_tasks(db, provider, crate::now_ms()?, None)?;
     db.execute(
         "UPDATE cloud_queues SET configured = 1, model = ?2,blocked_reason=NULL WHERE provider = ?1",
         params![provider_name(provider), model],
@@ -360,9 +441,15 @@ pub fn credential_reference(
 }
 
 pub fn set_paused(db: &Connection, provider: CloudProvider, paused: bool) -> Result<(), String> {
+    let now = crate::now_ms()?;
+    if !paused {
+        recover_account_tasks(db, provider, now, None)?;
+    }
     db.execute(
-        "UPDATE cloud_queues SET paused = ?2,blocked_reason=CASE WHEN ?2=0 THEN NULL ELSE blocked_reason END WHERE provider = ?1",
-        params![provider_name(provider), paused],
+        "UPDATE cloud_queues SET
+         recovery_cutover_ms=CASE WHEN ?2=0 AND paused=1 AND blocked_reason IS NULL THEN ?3 ELSE recovery_cutover_ms END,
+         paused=?2,blocked_reason=CASE WHEN ?2=0 THEN NULL ELSE blocked_reason END WHERE provider=?1",
+        params![provider_name(provider), paused, now],
     )
     .map_err(|error| error.to_string())?;
     Ok(())
@@ -2832,8 +2919,17 @@ pub fn take_task_fair(
         (_, 3) => "started_ms,created_ms",
         _ => "manual DESC,started_ms,created_ms",
     };
+    let cutover = recovery_cutover(&tx, provider)?;
     let row:Option<(String,String,String,String,String,i64,i64,Option<String>,String,i64,i64,i64,Option<String>)>=tx.query_row(
-        &format!("WITH local_work AS ({FIT_LOCAL_PENDING_RANGES})
+        &format!("WITH RECURSIVE local_work AS ({FIT_LOCAL_PENDING_RANGES}),
+         newest_chain(id,started_ms) AS (
+           SELECT id,started_ms FROM candidate_windows
+           WHERE ?1='llm' AND ?5 IS NOT NULL AND ended_ms>=?5 AND state IN ('pending','processing')
+           UNION
+           SELECT w.id,w.started_ms FROM candidate_windows w JOIN newest_chain n
+           ON w.started_ms<n.started_ms AND w.ended_ms>=n.started_ms-?3
+           WHERE w.state IN ('pending','processing')
+         )
          SELECT id,target_kind,target_id,target_version,model_id,started_ms,ended_ms,source,state,attempts,
             submit_attempts,updated_ms,remote_id
          FROM cloud_tasks AS task WHERE provider=?1 AND state IN ('pending','submitted') AND next_attempt_ms<=?2
@@ -2843,7 +2939,9 @@ pub fn take_task_fair(
              AND NOT EXISTS(SELECT 1 FROM candidate_windows older
                WHERE older.state IN ('pending','processing')
                  AND older.started_ms<task.started_ms AND older.ended_ms>=task.started_ms-?3)))
-         ORDER BY {order} LIMIT 1"),params![provider_name(provider),now,FIT_CONTINUATION_GAP_MS,CANDIDATE_POLICY.max_window_ms],
+         ORDER BY (?5 IS NOT NULL AND (manual=1 OR task.ended_ms>=?5 OR
+             (target_kind='candidate' AND EXISTS(SELECT 1 FROM newest_chain WHERE id=task.target_id)))) DESC,
+             {order} LIMIT 1"),params![provider_name(provider),now,FIT_CONTINUATION_GAP_MS,CANDIDATE_POLICY.max_window_ms,cutover],
         |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,
             row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?,row.get(10)?,row.get(11)?,row.get(12)?)))
         .optional().map_err(|e|e.to_string())?;
@@ -3023,10 +3121,11 @@ pub fn retry_task_in(tx: &Transaction<'_>, id: Uuid, now: i64) -> Result<(), Str
     if task.target_kind == "reorganization" {
         completion::prepare_retry(tx, &task.target_id)?;
     }
-    if error.as_deref() == Some("provider_http_402") {
+    if error.as_deref().is_some_and(account_blocker) {
+        recover_account_tasks(tx, task.provider, now, Some(id))?;
         tx.execute(
-            "UPDATE cloud_queues SET blocked_reason=NULL WHERE provider=?1",
-            [&provider],
+            "UPDATE cloud_queues SET blocked_reason=NULL WHERE provider=?1 AND blocked_reason=?2",
+            params![provider, error],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -3205,10 +3304,10 @@ pub fn task_failed_with_retry(
             ],
         )
         .map_err(|e| e.to_string())?;
-    if updated > 0 && error == "provider_http_402" {
+    if updated > 0 && account_blocker(error) {
         db.execute(
-            "UPDATE cloud_queues SET blocked_reason='provider_http_402' WHERE provider=?1",
-            [provider_name(task.provider)],
+            "UPDATE cloud_queues SET blocked_reason=?2 WHERE provider=?1",
+            params![provider_name(task.provider), error],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -5385,7 +5484,10 @@ mod tests {
         crate::knowledge::bind_speaker(&tx, unknown, person, true, 50_005).unwrap();
         tx.commit().unwrap();
         let detail = event_detail(&db, event, 0, 100).unwrap();
-        assert!(detail.precise_segments[4].speaker.is_some(), "explicit whole-speaker confirmation establishes stable human membership");
+        assert!(
+            detail.precise_segments[4].speaker.is_some(),
+            "explicit whole-speaker confirmation establishes stable human membership"
+        );
         assert_eq!(
             detail.precise_segments[4].person_name.as_deref(),
             Some("小林")
@@ -6624,18 +6726,19 @@ mod tests {
     }
 
     #[test]
-    fn account_block_survives_restart_and_explicit_resume_does_not_replay_failed_work() {
+    fn account_block_survives_restart_and_recovery_requeues_valid_work_behind_new_content() {
         let (mut db, task) = summary_fixture();
+        db.execute(
+            "UPDATE cloud_tasks SET manual=0 WHERE id=?1",
+            [task.id.to_string()],
+        )
+        .unwrap();
         task_failed(&db, &task, "provider_http_402", 100_001).unwrap();
         assert_eq!(
             queue_states(&db).unwrap()[0].blocked_reason.as_deref(),
             Some("provider_http_402")
         );
         init(&db).unwrap();
-        assert!(
-            configured(&db).unwrap_or(false) == false
-                || model(&db, CloudProvider::Llm).unwrap().is_some()
-        );
         assert!(
             take_task(&mut db, CloudProvider::Llm, 200_000)
                 .unwrap()
@@ -6644,26 +6747,23 @@ mod tests {
         set_paused(&db, CloudProvider::Llm, true).unwrap();
         set_paused(&db, CloudProvider::Llm, false).unwrap();
         assert!(queue_states(&db).unwrap()[0].blocked_reason.is_none());
-        assert_eq!(
-            db.query_row::<String, _, _>(
-                "SELECT state FROM cloud_tasks WHERE id=?1",
-                [task.id.to_string()],
-                |r| r.get(0)
-            )
-            .unwrap(),
-            "failed"
-        );
-        assert!(
-            take_task(&mut db, CloudProvider::Llm, 200_001)
-                .unwrap()
-                .is_none()
-        );
-        retry_task(&db, task.id, 200_002).unwrap();
-        let retried = take_task(&mut db, CloudProvider::Llm, 200_003)
+        let cutover = recovery_cutover(&db, CloudProvider::Llm).unwrap().unwrap();
+        let new = Uuid::new_v4().to_string();
+        db.execute(
+            "INSERT INTO cloud_tasks(id,provider,target_kind,target_id,target_version,model_id,started_ms,ended_ms,
+              state,attempts,next_attempt_ms,created_ms,updated_ms,processor_version)
+             VALUES(?1,'llm','event',?1,'new','deepseek-flash',?2,?3,'pending',0,0,?2,?2,'test')",
+            params![new, cutover + 1, cutover + 2],
+        ).unwrap();
+        let first = take_task(&mut db, CloudProvider::Llm, cutover + 5)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.id.to_string(), new);
+        let retried = take_task(&mut db, CloudProvider::Llm, cutover + 6)
             .unwrap()
             .unwrap();
         assert_eq!(retried.id, task.id);
-        assert_eq!(retried.attempts, 0);
+        assert_eq!(retried.attempts, 1);
     }
 
     #[test]

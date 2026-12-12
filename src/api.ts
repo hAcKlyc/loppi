@@ -182,6 +182,16 @@ export interface RecordingSchedule {
 	error: string | null;
 }
 
+export type AttentionKind =
+	| "audio_quota"
+	| "system_disk"
+	| "system_audio"
+	| "microphone"
+	| "cloud_llm"
+	| "cloud_asr"
+	| "setup"
+	| "models";
+
 export interface ServiceState {
 	recording_schedule: RecordingSchedule;
 	revision: number;
@@ -189,6 +199,23 @@ export interface ServiceState {
 	paused_intent: boolean;
 	storage_paused: boolean;
 	storage_recoverable?: boolean;
+	attention_navigation?: { clicked_ms: number; kind: AttentionKind };
+	storage?: {
+		system_disk_low: boolean;
+		audio_quota_reached: boolean;
+		recycle_audio: boolean;
+		disk_space_known: boolean;
+		can_recycle: boolean | null;
+		pending_recycle_bytes: number;
+		recycle_delete_failed: boolean;
+		last_recycled: {
+			started_ms: number;
+			ended_ms: number;
+			committed_ms: number;
+			bytes: number;
+			physical_deletion_pending: boolean;
+		} | null;
+	};
 	audio_used_bytes: number;
 	audio_limit_bytes: number;
 	disk_free_bytes: number;

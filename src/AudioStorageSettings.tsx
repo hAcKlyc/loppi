@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useState } from "react";
 import type { ServiceState } from "./api";
-import { Button, Modal } from "./Controls";
+import { Button, Modal, Switch } from "./Controls";
 import { LoadBoundary } from "./LoadingState";
 import { useSettingMutation } from "./useSettingMutation";
 
@@ -19,6 +20,34 @@ export function AudioStorageSettings({
 		revision?: number;
 	} | null>(null);
 	const mutation = useSettingMutation(refresh);
+	const [locationError, setLocationError] = useState("");
+	const [legacy, setLegacy] = useState<{
+		bytes: number | null;
+		complete: boolean;
+	} | null>(null);
+	useEffect(() => {
+		let active = true;
+		void invoke<{ bytes: number | null; complete: boolean } | null>(
+			"legacy_audio_storage",
+		)
+			.then((value) => {
+				if (active) setLegacy(value);
+			})
+			.catch(() => {});
+		return () => {
+			active = false;
+		};
+	}, []);
+	const storage = state?.storage;
+	const lastRecycled = storage?.last_recycled;
+	async function openStorage(legacyDirectory: boolean) {
+		setLocationError("");
+		try {
+			await invoke("open_local_diagnostics", { legacyDirectory });
+		} catch (cause) {
+			setLocationError(String(cause));
+		}
+	}
 	const locked = mutation.busy || mutation.uncertain;
 	const close = () => {
 		setDraft(null);
@@ -64,7 +93,19 @@ export function AudioStorageSettings({
 										: ""}
 							</span>
 						</div>
-						<p>达到上限后暂停录音；释放空间或提高上限后，请手动继续录音。</p>
+						<p>
+							{storage?.system_disk_low
+								? storage.disk_space_known
+									? "系统盘空间不足。空间稳定恢复后将继续录音。"
+									: "暂时无法读取磁盘空间。"
+								: storage?.audio_quota_reached
+									? storage.recycle_delete_failed
+										? "循环清理未能删除部分文件。请检查数据目录权限，或提高音频上限。"
+										: storage.recycle_audio && storage.can_recycle !== false
+											? "等待循环清理释放原声空间。"
+											: "音频存储已达上限，请释放空间或提高上限。"
+									: "音频配额与系统盘空间分别计算。"}
+						</p>
 					</div>
 					<Button
 						type="button"
@@ -82,6 +123,74 @@ export function AudioStorageSettings({
 					</Button>
 				</div>
 			</LoadBoundary>
+			<div className="setting-row">
+				<div>
+					<strong>循环清理原声</strong>
+					<p>
+						接近配额时清理最早且已完成处理的原声，保留转写、事件和笔记。关闭后满额将暂停录音并提醒。
+					</p>
+					{lastRecycled && (
+						<p role="status">
+							最近清理 1 块原声 ·{" "}
+							{new Date(lastRecycled.started_ms).toLocaleString()} 至{" "}
+							{new Date(lastRecycled.ended_ms).toLocaleTimeString()} ·{" "}
+							{(lastRecycled.bytes / 1_048_576).toFixed(2)} MB{" "}
+							{lastRecycled.physical_deletion_pending ? "待释放" : "已释放"}
+						</p>
+					)}
+				</div>
+				<Switch
+					label="循环清理原声"
+					checked={storage?.recycle_audio ?? false}
+					disabled={!storage || locked}
+					onChange={() => {
+						if (state && storage)
+							void mutation.submit({
+								type: "set_audio_recycling",
+								enabled: !storage.recycle_audio,
+								expected_revision: state.revision,
+							});
+					}}
+				/>
+			</div>
+			<div className="setting-row">
+				<div>
+					<strong>运行日志</strong>
+					<p>查看本机诊断日志，也可以执行 loppi logs 按时间和错误级别检索。</p>
+				</div>
+				<Button
+					type="button"
+					tone="quiet"
+					onClick={() => void openStorage(false)}
+				>
+					打开日志目录
+				</Button>
+			</div>
+			{legacy && (
+				<div className="setting-row">
+					<div>
+						<strong>旧版 hear 数据</strong>
+						<p>
+							{legacy.bytes === null
+								? "暂时无法读取大小"
+								: `${legacy.complete ? "" : "至少 "}${(legacy.bytes / GIB).toFixed(2)} GB`}
+							。归档前请先确认是否仍需要这些历史记录。
+						</p>
+					</div>
+					<Button
+						type="button"
+						tone="quiet"
+						onClick={() => void openStorage(true)}
+					>
+						查看旧版目录
+					</Button>
+				</div>
+			)}
+			{locationError && (
+				<p role="alert" className="schedule-error">
+					{locationError}
+				</p>
+			)}
 			{!draft && mutation.error && (
 				<p role="alert" className="schedule-error">
 					{mutation.error}
@@ -112,11 +221,11 @@ export function AudioStorageSettings({
 							/>
 						</label>
 						<p className="schedule-note">
-							范围为 0.0625 至 1024 GB。不会删除已有音频。
+							范围为 0.0625 至 1024 GB。新上限将用于当前原声留存策略。
 						</p>
 						{state && Number(draft.value) * GIB <= state.audio_used_bytes && (
 							<p className="warning-text">
-								新上限不高于当前用量，保存后将暂停录音。
+								新上限不高于当前用量。保存后会按当前留存策略清理原声或暂停录音。
 							</p>
 						)}
 						{mutation.error && (

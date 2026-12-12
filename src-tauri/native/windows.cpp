@@ -32,6 +32,7 @@ struct Entry {
   double anchor_x = 0, anchor_y = 0;
   HWND prior = nullptr;
   NOTIFYICONDATAW tray{};
+  int notification_action = 0;
   HPOWERNOTIFY power_notifications = nullptr;
 };
 static Entry *entry(HWND w) {
@@ -45,6 +46,18 @@ static double scale(HWND w) {
 static void notify(Entry *e, int kind, int value) {
   if (e && e->callback)
     e->callback(kind, value, e->generation);
+}
+extern "C" int loppi_entry_attention(void *window, const wchar_t *title, const wchar_t *body, int action) {
+  Entry *e = entry(static_cast<HWND>(window));
+  if (!e) return 0;
+  NOTIFYICONDATAW message = e->tray;
+  message.uFlags = NIF_INFO;
+  message.dwInfoFlags = NIIF_WARNING;
+  lstrcpynW(message.szInfoTitle, title, _countof(message.szInfoTitle));
+  lstrcpynW(message.szInfo, body, _countof(message.szInfo));
+  if (!Shell_NotifyIconW(NIM_MODIFY, &message)) return 0;
+  e->notification_action = action;
+  return 1;
 }
 static bool confirm_focus(Entry *e) {
   bool confirmed = e->comment_focus && e->mode == 0 && e->view != 0 &&
@@ -109,6 +122,10 @@ static LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp,
   }
   if (msg == WM_APP + 42) {
     UINT event = LOWORD(lp);
+    if (event == NIN_BALLOONUSERCLICK) {
+      notify(e, 14, e->notification_action);
+      return 0;
+    }
     if (event == WM_LBUTTONUP || event == NIN_SELECT ||
         event == NIN_KEYSELECT) {
       ShowWindow(w, SW_SHOWNOACTIVATE);

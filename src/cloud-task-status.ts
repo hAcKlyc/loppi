@@ -22,7 +22,7 @@ export function taskStatus(task: CloudTask): string {
 		return `${state} · 相关内容过多，请缩小时间范围后重新提交`;
 	if (reason === "no_coarse_text") return `${state} · 这段时间暂无可整理的文字`;
 	if (reason === "provider_http_402")
-		return `${state} · 云端余额不足，请充值后手动重试`;
+		return `${state} · 云端余额不足，充值并继续云端整理后，符合条件的任务会自动补跑`;
 	if (
 		task.state === "failed" &&
 		(reason === "provider_transport" ||

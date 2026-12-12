@@ -106,6 +106,10 @@ pub struct LogWindow {
     pub retained_to_ms: Option<u64>,
     pub matched: usize,
     pub malformed_lines: usize,
+    #[serde(default)]
+    pub unavailable_files: usize,
+    #[serde(default)]
+    pub rotation_observed: bool,
     pub truncated: bool,
     pub failure_counts: std::collections::BTreeMap<String, usize>,
     pub failure_groups_truncated: bool,
@@ -121,4 +125,7 @@ pub struct DiagnosticReport {
     pub facts: serde_json::Value,
     pub logs: LogWindow,
     pub logs_available: bool,
+    /// Health of the current Core writer, independent of archived log readability.
+    #[serde(default)]
+    pub log_writer_healthy: Option<bool>,
 }

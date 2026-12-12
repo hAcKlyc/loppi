@@ -59,8 +59,25 @@ export function captureStatusView(
 	if (snapshot.appearance === "interrupted") {
 		return {
 			tone: "warning",
-			label: state.storage_paused ? "空间不足" : "记录中断",
-			subtitle: state.storage_paused ? "清理空间后继续" : "检查权限或声音设备",
+			label: state.storage?.system_disk_low
+				? state.storage.disk_space_known
+					? "系统盘空间不足"
+					: "磁盘状态未知"
+				: state.storage?.audio_quota_reached
+					? "音频配额已满"
+					: state.storage_paused
+						? "空间不足"
+						: "记录中断",
+			subtitle: state.storage?.system_disk_low
+				? "空间稳定恢复后自动续录"
+				: state.storage?.audio_quota_reached &&
+						state.storage.recycle_audio &&
+						!state.storage.recycle_delete_failed &&
+						state.storage.can_recycle !== false
+					? "等待循环清理释放空间"
+					: state.storage_paused
+						? "清理空间后继续"
+						: "检查权限或声音设备",
 			detail,
 			action: "settings",
 		};

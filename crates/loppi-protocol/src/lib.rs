@@ -7,6 +7,7 @@ pub mod platform;
 pub mod vocabulary;
 pub mod workflow;
 pub use diagnostic::*;
+pub mod log_files;
 use ipc::Stream as UnixStream;
 pub use lifecycle::{quit_gui_core, resume_gui_core};
 use serde::{Deserialize, Serialize};
@@ -100,6 +101,14 @@ pub enum Request {
     },
     SetAudioLimit {
         limit_bytes: u64,
+        expected_revision: i64,
+    },
+    RetrySystemAudio,
+    AcknowledgeAttention {
+        notice_id: Uuid,
+    },
+    SetAudioRecycling {
+        enabled: bool,
         expected_revision: i64,
     },
     CloudStatus,
@@ -372,6 +381,9 @@ impl Request {
             Self::SetRecordingSchedule { .. } => "set_recording_schedule",
             Self::SetSource { .. } => "set_source",
             Self::SetAudioLimit { .. } => "set_audio_limit",
+            Self::SetAudioRecycling { .. } => "set_audio_recycling",
+            Self::RetrySystemAudio => "retry_system_audio",
+            Self::AcknowledgeAttention { .. } => "acknowledge_attention",
             Self::CloudStatus => "cloud_status",
             Self::UsageStatistics { .. } => "usage_statistics",
             Self::CloudTasks { .. } => "cloud_tasks",
@@ -1083,6 +1095,114 @@ impl Default for RecordingSchedule {
     }
 }
 
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionKind {
+    AudioQuota = 1,
+    SystemDisk = 2,
+    SystemAudio = 3,
+    Microphone = 4,
+    CloudLlm = 5,
+    CloudAsr = 6,
+    Setup = 7,
+    Models = 8,
+}
+
+impl AttentionKind {
+    pub fn from_code(code: i32) -> Option<Self> {
+        Some(match code {
+            1 => Self::AudioQuota,
+            2 => Self::SystemDisk,
+            3 => Self::SystemAudio,
+            4 => Self::Microphone,
+            5 => Self::CloudLlm,
+            6 => Self::CloudAsr,
+            7 => Self::Setup,
+            8 => Self::Models,
+            _ => return None,
+        })
+    }
+
+    pub fn code(self) -> i32 {
+        self as i32
+    }
+
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::AudioQuota => "audio_quota_reached",
+            Self::SystemDisk => "system_disk_low",
+            Self::SystemAudio => "system_audio_unavailable",
+            Self::Microphone => "microphone_unavailable",
+            Self::CloudLlm => "cloud_llm_blocked",
+            Self::CloudAsr => "cloud_asr_blocked",
+            Self::Setup => "setup_incomplete",
+            Self::Models => "model_not_ready",
+        }
+    }
+
+    pub fn message(self) -> (&'static str, &'static str) {
+        match self {
+            Self::AudioQuota => (
+                "音频配额已满",
+                "录音已暂停。请清理原声或在设置中提高存储上限。",
+            ),
+            Self::SystemDisk => (
+                "系统盘空间不足",
+                "录音已暂停。请释放磁盘空间或检查录音磁盘。",
+            ),
+            Self::SystemAudio => ("电脑声音持续不可用", "请检查电脑声音录制权限和输出设备。"),
+            Self::Microphone => ("麦克风持续不可用", "请检查麦克风访问权限及输入设备。"),
+            Self::CloudLlm => (
+                "云端整理已暂停",
+                "请检查服务余额或凭据。已保存的本地转写仍可查看。",
+            ),
+            Self::CloudAsr => (
+                "云端精转已暂停",
+                "请检查服务余额或凭据。已保存的本地转写仍可查看。",
+            ),
+            Self::Setup => ("录音等待准备", "请在设置中完成云服务配置后继续录音。"),
+            Self::Models => ("本地语音模型需要处理", "请在设置中准备本地模型。"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttentionNotice {
+    pub id: Uuid,
+    pub kind: AttentionKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttentionNavigation {
+    pub clicked_ms: u64,
+    pub kind: AttentionKind,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StorageStatus {
+    pub system_disk_low: bool,
+    pub audio_quota_reached: bool,
+    pub recycle_audio: bool,
+    pub disk_space_known: bool,
+    pub can_recycle: Option<bool>,
+    #[serde(default)]
+    pub pending_recycle_bytes: u64,
+    #[serde(default)]
+    pub recycle_delete_failed: bool,
+    pub last_recycled: Option<RecycledAudio>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecycledAudio {
+    pub started_ms: i64,
+    pub ended_ms: i64,
+    pub committed_ms: i64,
+    pub bytes: u64,
+    #[serde(default)]
+    pub physical_deletion_pending: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceState {
     #[serde(default)]
@@ -1091,6 +1211,12 @@ pub struct ServiceState {
     pub enabled_intent: bool,
     pub paused_intent: bool,
     pub storage_paused: bool,
+    #[serde(default)]
+    pub storage: StorageStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_attention: Option<AttentionNotice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_navigation: Option<AttentionNavigation>,
     #[serde(default)]
     pub storage_recoverable: bool,
     #[serde(default)]

@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -24,6 +24,7 @@ const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 const MAX_CLIENTS: usize = 32;
 mod analysis;
 mod archive;
+mod capacity;
 mod capture;
 mod cleanup;
 mod cloud;
@@ -42,6 +43,7 @@ mod media;
 mod microphone;
 mod model_pack;
 mod moments;
+mod notices;
 #[cfg(windows)]
 mod ocr;
 #[cfg(windows)]
@@ -241,6 +243,7 @@ fn run() -> Result<(), String> {
         models,
         microphone_busy: AtomicBool::new(false),
         system_busy: AtomicBool::new(false),
+        system_retry_requested: AtomicBool::new(false),
         capture: Mutex::new(CaptureRuntime::default()),
         allow_capture: AtomicBool::new(capture_after_launch),
         normal_run: AtomicBool::new(handoff.map(|v| v.1).unwrap_or(capture_after_launch)),
@@ -354,6 +357,7 @@ fn run() -> Result<(), String> {
         });
     }
     let _ = capture_thread.join();
+    shared.logs.shutdown();
     drop(listener);
     #[cfg(unix)]
     fs::remove_file(&socket).map_err(|error| error.to_string())?;
@@ -465,18 +469,12 @@ fn ingest_session_locked(
         )
         .map_err(|_| "ingestion_receipt_delete")?;
     }
-    let free = fs2::available_space(directory).map_err(|_| "ingestion_disk_space")?;
-    {
-        let mut store = store.lock().map_err(|_| "ingestion_store_lock")?;
-        let state = store.state().map_err(|_| "ingestion_storage_state")?;
-        if !state.storage_paused
-            && (state.audio_used_bytes >= state.audio_limit_bytes || free <= 1_073_741_824)
-        {
-            store
-                .pause_storage()
-                .map_err(|_| "ingestion_pause_storage")?;
-        }
-    }
+    let free = fs2::available_space(directory).ok();
+    store
+        .lock()
+        .map_err(|_| "ingestion_store_lock")?
+        .observe_storage_lows(free)
+        .map_err(|_| "ingestion_pause_storage")?;
     if let Some(code) = retry {
         return Err(code.into());
     }
@@ -495,6 +493,8 @@ fn ingest_session_locked(
 
 fn ingestion_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
     let mut after = String::new();
+    let mut recent_failures =
+        std::collections::HashMap::<uuid::Uuid, (String, Instant, u64)>::new();
     while !stop.load(Ordering::Acquire) {
         let sessions = shared
             .store
@@ -520,11 +520,51 @@ fn ingestion_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
                         .ok()
                     })
                     .unwrap_or(false);
-                if let Err(code) = ingest_session(&shared, session, closed) {
-                    let mut event = LogEvent::simple("capture", LogLevel::Warn, "ingestion_retry");
-                    event.capture_span_id = Some(session);
-                    event.error_code = Some(code);
-                    shared.logs.emit(ClientKind::Core, session, event);
+                match ingest_session(&shared, session, closed) {
+                    Err(code) => {
+                        let now = Instant::now();
+                        if recent_failures.len() >= 128 && !recent_failures.contains_key(&session) {
+                            recent_failures.retain(|_, (_, last, _)| {
+                                now.duration_since(*last) < Duration::from_secs(60)
+                            });
+                        }
+                        let mut event =
+                            LogEvent::simple("capture", LogLevel::Warn, "ingestion_retry");
+                        event.capture_span_id = Some(session);
+                        if let Some((previous, last, suppressed)) =
+                            recent_failures.get_mut(&session)
+                        {
+                            if previous == &code
+                                && now.duration_since(*last) < Duration::from_secs(60)
+                            {
+                                *suppressed = suppressed.saturating_add(1);
+                                continue;
+                            }
+                            event.context = Some(loppi_protocol::LogContext {
+                                count: Some(*suppressed),
+                                ..Default::default()
+                            });
+                            *last = now;
+                            *previous = code.clone();
+                            *suppressed = 0;
+                        } else if recent_failures.len() < 128 {
+                            recent_failures.insert(session, (code.clone(), now, 0));
+                        }
+                        event.error_code = Some(code);
+                        shared.logs.emit(ClientKind::Core, session, event);
+                    }
+                    Ok(()) => {
+                        if let Some((_, _, suppressed)) = recent_failures.remove(&session) {
+                            let mut event =
+                                LogEvent::simple("capture", LogLevel::Info, "ingestion_recovered");
+                            event.capture_span_id = Some(session);
+                            event.context = Some(loppi_protocol::LogContext {
+                                count: Some(suppressed),
+                                ..Default::default()
+                            });
+                            shared.logs.emit(ClientKind::Core, session, event);
+                        }
+                    }
                 }
             }
         }
@@ -620,13 +660,127 @@ fn advance_cleanup(shared: &CoreState) -> Result<(), String> {
     Ok(())
 }
 
+fn advance_audio_recycling(shared: &CoreState) -> Result<u64, String> {
+    if !shared.normal_run.load(Ordering::Acquire) {
+        return Ok(0);
+    }
+    let needs_space = |state: &ServiceState| {
+        state.storage.recycle_audio
+            && state
+                .audio_used_bytes
+                .saturating_sub(state.storage.pending_recycle_bytes)
+                >= capacity::recycling_watermark(state.audio_limit_bytes)
+    };
+    {
+        let store = shared.store.lock().map_err(|e| e.to_string())?;
+        if !needs_space(&store.state()?) || cleanup::next_job(&store.db)?.is_some() {
+            return Ok(0);
+        }
+    }
+    let Some(_export) = shared.resources.try_reserve_recycling() else {
+        return Ok(0);
+    };
+    let Ok(_llm) = shared.llm_outbound.try_lock() else {
+        return Ok(0);
+    };
+    let Ok(_asr) = shared.asr_outbound.try_lock() else {
+        return Ok(0);
+    };
+    let Ok(_voice) = shared.voice_outbound.try_lock() else {
+        return Ok(0);
+    };
+    let Ok(_media) = shared.cleanup_gate.try_lock() else {
+        return Ok(0);
+    };
+    let mut bytes_recycled: u64 = 0;
+    for _ in 0..8 {
+        let now = now_ms()?;
+        let Some((block_id, scope, bytes)) =
+            cleanup::recyclable_block(&*shared.readers.snapshot()?, now, None)?
+        else {
+            break;
+        };
+        let result = run_cleanup(shared, &scope, |store, prepared| {
+            if !shared.normal_run.load(Ordering::Acquire) || !needs_space(&store.state()?) {
+                return Err("audio_recycle_no_longer_needed".to_owned());
+            }
+            let tx = store.db.transaction().map_err(|e| e.to_string())?;
+            if cleanup::recyclable_block(&tx, now, Some(&block_id))?.is_none() {
+                return Err("audio_recycle_block_changed".to_owned());
+            }
+            let [original] = prepared.originals.as_slice() else {
+                return Err("audio_recycle_block_changed".to_owned());
+            };
+            if original.id != block_id || !prepared.replacements.is_empty() {
+                return Err("audio_recycle_block_changed".to_owned());
+            }
+            let response = complete_cleanup(&tx, scope.token, &scope, prepared)?;
+            cleanup::record_recycling(&tx, scope.start, scope.end, bytes, &original.path, now)
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(response)
+        });
+        match result {
+            Ok(_) => bytes_recycled = bytes_recycled.saturating_add(bytes.max(0) as u64),
+            Err(e)
+                if e == "audio_recycle_no_longer_needed" || e == "audio_recycle_block_changed" =>
+            {
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(bytes_recycled)
+}
+
 // The database owns deletion intent; filesystem latency never holds Store.
 // A cursor lets failed unlinks yield to later work, then retry next sweep.
 fn maintenance_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
     let mut after = String::new();
     let mut last_optimize = Instant::now();
+    let mut attention = notices::Monitor::default();
+    let mut recycle_failed = false;
+    let mut manual_cleanup_failed = false;
+    let mut last_delete_error = None;
+    let mut recycled_bytes = 0u64;
+    let mut last_recycle_report = Instant::now() - Duration::from_secs(60);
     while !stop.load(Ordering::Acquire) {
-        let _ = advance_cleanup(&shared);
+        let failed = advance_cleanup(&shared).is_err();
+        if failed && !manual_cleanup_failed {
+            shared.logs.emit(
+                ClientKind::Core,
+                uuid::Uuid::new_v4(),
+                LogEvent::simple("storage", LogLevel::Warn, "cleanup_receipt_failed"),
+            );
+        }
+        manual_cleanup_failed = failed;
+        let _ = attention.tick(&shared);
+        match advance_audio_recycling(&shared) {
+            Ok(bytes) => {
+                recycle_failed = false;
+                recycled_bytes = recycled_bytes.saturating_add(bytes);
+            }
+            Err(_) if !recycle_failed => {
+                recycle_failed = true;
+                shared.logs.emit(
+                    ClientKind::Core,
+                    uuid::Uuid::new_v4(),
+                    LogEvent::simple("storage", LogLevel::Warn, "audio_recycle_failed"),
+                );
+            }
+            Err(_) => {}
+        }
+        if recycled_bytes > 0 && last_recycle_report.elapsed() >= Duration::from_secs(60) {
+            let mut event = LogEvent::simple("storage", LogLevel::Info, "audio_recycled");
+            event.context = Some(loppi_protocol::LogContext {
+                used_bytes: Some(std::mem::take(&mut recycled_bytes)),
+                ..Default::default()
+            });
+            shared
+                .logs
+                .emit(ClientKind::Core, uuid::Uuid::new_v4(), event);
+            last_recycle_report = Instant::now();
+        }
         if let Ok(mut store) = shared.store.lock() {
             if last_optimize.elapsed() >= Duration::from_secs(3600) {
                 let _ = store.db.execute_batch("PRAGMA optimize;");
@@ -655,24 +809,38 @@ fn maintenance_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
                     let Ok(_media_guard) = shared.cleanup_gate.lock() else {
                         return;
                     };
-                    match cleanup::delete_file(&shared.directory, &path) {
-                        Ok(deleted) => {
-                            if let Ok(mut store) = shared.store.lock() {
-                                if let Ok(tx) = store.db.transaction() {
-                                    if cleanup::finish_deletion(
-                                        &tx,
-                                        &path,
-                                        deleted,
-                                        now_ms().unwrap_or(0),
-                                    )
-                                    .is_ok()
-                                    {
-                                        let _ = tx.commit();
-                                    }
-                                }
-                            }
+                    let deletion = cleanup::delete_file(&shared.directory, &path);
+                    let deleted = matches!(deletion, Ok(true));
+                    let result = (|| {
+                        let mut store = shared
+                            .store
+                            .lock()
+                            .map_err(|_| "deletion_store_unavailable")?;
+                        let tx = store
+                            .db
+                            .transaction()
+                            .map_err(|_| "deletion_transaction_failed")?;
+                        cleanup::finish_deletion(&tx, &path, deleted, now_ms().unwrap_or(0))
+                            .map_err(|_| "deletion_receipt_failed")?;
+                        tx.commit().map_err(|_| "deletion_commit_failed")?;
+                        if !deleted {
+                            return Err("media_unlink_failed");
                         }
-                        Err(_) => {}
+                        Ok(())
+                    })();
+                    if let Err(code) = result {
+                        let now = Instant::now();
+                        if last_delete_error.is_none_or(|last: Instant| {
+                            now.duration_since(last) >= Duration::from_secs(60)
+                        }) {
+                            let mut event =
+                                LogEvent::simple("storage", LogLevel::Warn, "media_deletion_retry");
+                            event.error_code = Some(code.to_owned());
+                            shared
+                                .logs
+                                .emit(ClientKind::Core, uuid::Uuid::new_v4(), event);
+                            last_delete_error = Some(now);
+                        }
                     }
                 }
                 thread::sleep(Duration::from_millis(25));
@@ -698,7 +866,22 @@ fn resource_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
         let now = now_ms().unwrap_or(0);
         if let Ok(store) = shared.store.try_lock() {
             blocked_since = None;
-            if let Ok(value)=store.db.query_row("SELECT audio_bytes,orphan_bytes FROM storage_usage WHERE id=1",[],|r|Ok(serde_json::json!({"logical_audio_bytes":r.get::<_,i64>(0)?,"orphan_bytes":r.get::<_,i64>(1)?}))) {storage_metrics=value;}
+            if let Ok((audio, orphan, pending)) = store.db.query_row(
+                "SELECT s.audio_bytes,s.orphan_bytes,u.pending_recycle_bytes
+                 FROM storage_usage s CROSS JOIN audio_capacity_usage u WHERE s.id=1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            ) {
+                storage_metrics = serde_json::json!({
+                    "logical_audio_bytes": audio, "orphan_bytes": orphan, "pending_recycle_bytes": pending
+                });
+            }
             storage_metrics["observed_ms"] = serde_json::json!(now);
             storage_metrics["control_transaction_histogram_ms"] =
                 serde_json::json!(store.transaction_ms.counts());
@@ -771,6 +954,7 @@ fn resource_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
         }
         let diagnostics = serde_json::json!({"schema":2,"build":loppi_protocol::build_info("core"),"run_id":shared.run_id,"pid":std::process::id(),"observed_ms":now,
             "resources":shared.resources.diagnostics(),"storage":storage_metrics,"power":power,
+            "log_writer_healthy":shared.logs.writer_healthy(),
             "wal_bytes":fs::metadata(shared.directory.join("loppi.sqlite-wal")).map(|m|m.len()).ok()});
         // A bounded, replace-only diagnostic snapshot; it is not durable
         // business state and contains no audio, text, people or credentials.
@@ -1327,6 +1511,23 @@ fn cloud_loop(
         let task_id = task.id;
         let started = Instant::now();
         let outcome = process_cloud_task(&shared, &task, now);
+        if outcome.is_ok()
+            && task.provider == loppi_protocol::CloudProvider::Asr
+            && task.submit_attempts > 0
+            && shared.store.lock().is_ok_and(|store| {
+                store
+                    .db
+                    .query_row(
+                        "SELECT state='submitted' FROM cloud_tasks WHERE id=?1",
+                        [task_id.to_string()],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false)
+            })
+        {
+            // Routine provider polls are not an additional transition.
+            continue;
+        }
         let mut event = LogEvent::simple(
             "cloud",
             if outcome.is_ok() {
@@ -1372,7 +1573,7 @@ fn cloud_loop(
             // Account failures were committed while their credential gate was
             // held. Reapplying one here could race an explicit ASR retry, whose
             // new state is already submitted, or a replacement configuration.
-            if error.code == "provider_http_402" {
+            if events::account_blocker(&error.code) {
                 continue;
             }
             if let Ok(store) = shared.store.lock() {
@@ -1782,9 +1983,15 @@ fn process_cloud_task(
                 };
                 let preview = shared.workflow_output.start(task.id, attempt)?;
                 let output = cloud::chat_markdown(
-                    &key, &task.model_id, &system, &input, deadline, &meter,
+                    &key,
+                    &task.model_id,
+                    &system,
+                    &input,
+                    deadline,
+                    &meter,
                     &mut |body| preview.update(body),
-                ).map_err(|error| record_account_failure(shared, task, error))?;
+                )
+                .map_err(|error| record_account_failure(shared, task, error))?;
                 drop(outbound);
                 let mut store = shared.store.lock().map_err(|e| e.to_string())?;
                 events::workflow::publish(&mut store.db, task, &output, now_ms()?)?;
@@ -1950,7 +2157,7 @@ fn record_account_failure(
     task: &events::CloudTask,
     mut error: cloud::Failure,
 ) -> cloud::Failure {
-    if error.code == "provider_http_402" {
+    if events::account_blocker(&error.code) {
         // Commit the account fact before releasing the credential's gate. A
         // newly verified configuration can then clear it without a late old
         // response blocking the replacement account. The outer task handler
@@ -2128,7 +2335,7 @@ fn start_source(shared: &Arc<CoreState>, source: AudioSource) -> SourceSlot {
         let completed = result.is_ok();
         if result.as_ref().is_err_and(|error| error == "storage_low") {
             if let Ok(mut store) = source_shared.store.lock() {
-                let _ = store.pause_storage();
+                let _ = store.pause_storage_for(capacity::Reason::Disk);
             }
         }
         let close_result = source_shared
@@ -2165,14 +2372,17 @@ fn start_source(shared: &Arc<CoreState>, source: AudioSource) -> SourceSlot {
                 .store(false, Ordering::Release),
             AudioSource::System => source_shared.system_busy.store(false, Ordering::Release),
         }
+        let session_closed = close_result.is_ok();
         let mut event = LogEvent::simple(
             "capture",
-            if completed {
+            if completed && session_closed {
                 LogLevel::Info
             } else {
                 LogLevel::Warn
             },
-            if completed {
+            if !session_closed {
+                "source_close_failed"
+            } else if completed {
                 "source_stopped"
             } else {
                 "source_failed"
@@ -2200,6 +2410,8 @@ fn start_source(shared: &Arc<CoreState>, source: AudioSource) -> SourceSlot {
         });
         if let Err(error) = &result {
             event.error_code = Some(source_process::error_code(error));
+        } else if !session_closed {
+            event.error_code = Some("recording_session_commit_failed".to_owned());
         }
         source_shared
             .logs
@@ -2242,6 +2454,9 @@ fn capture_supervisor(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
     let mut previous_wall = SystemTime::now();
     let mut previous_monotonic = Instant::now();
     let mut previous_power = resources::power();
+    let mut recovery = capacity::Recovery::default();
+    let mut logged_storage_blocks = (false, false);
+    let mut capacity_check = Instant::now() - Duration::from_secs(1);
     while !stop.load(Ordering::Acquire) {
         let wall = SystemTime::now();
         let monotonic = Instant::now();
@@ -2263,6 +2478,14 @@ fn capture_supervisor(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
         previous_wall = wall;
         previous_monotonic = monotonic;
 
+        let capacity_sample = (capacity_check.elapsed() >= Duration::from_secs(1)).then(|| {
+            capacity_check = monotonic;
+            fs2::available_space(&shared.directory).ok()
+        });
+        if slept || suspended {
+            recovery = capacity::Recovery::default();
+        }
+
         let state = shared
             .store
             .lock()
@@ -2272,6 +2495,54 @@ fn capture_supervisor(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
                     && store.settle_schedule().unwrap_or(false)
                 {
                     shared.allow_capture.store(true, Ordering::Release);
+                }
+                if let Some(free) = capacity_sample
+                    && shared.normal_run.load(Ordering::Acquire)
+                    && !suspended
+                {
+                    store.observe_storage_lows(free)?;
+                    let current = store.state()?;
+                    let (disk, quota) = recovery.observe(monotonic, free, &current, !slept);
+                    if disk || quota {
+                        let at = now_ms()?;
+                        let tx = store.db.transaction().map_err(|e| e.to_string())?;
+                        capacity::clear(&tx, disk, quota, at).map_err(|e| e.to_string())?;
+                        tx.commit().map_err(|e| e.to_string())?;
+                    }
+                    for (changed, event, code) in [
+                        (disk, "storage_recovered", "system_disk_low"),
+                        (quota, "storage_recovered", "audio_quota_reached"),
+                        (
+                            current.storage.system_disk_low && !logged_storage_blocks.0 && !disk,
+                            "storage_blocked",
+                            "system_disk_low",
+                        ),
+                        (
+                            current.storage.audio_quota_reached
+                                && !logged_storage_blocks.1
+                                && !quota,
+                            "storage_blocked",
+                            "audio_quota_reached",
+                        ),
+                    ] {
+                        if changed {
+                            let mut entry = LogEvent::simple("capture", LogLevel::Info, event);
+                            entry.error_code = Some(code.to_owned());
+                            entry.context = Some(loppi_protocol::LogContext {
+                                free_bytes: free,
+                                used_bytes: Some(current.audio_used_bytes),
+                                limit_bytes: Some(current.audio_limit_bytes),
+                                ..Default::default()
+                            });
+                            shared
+                                .logs
+                                .emit(ClientKind::Core, uuid::Uuid::new_v4(), entry);
+                        }
+                    }
+                    logged_storage_blocks = (
+                        current.storage.system_disk_low && !disk,
+                        current.storage.audio_quota_reached && !quota,
+                    );
                 }
                 if slept && power.available != 0 && power.sleep_ms > 0 {
                     // A helper may already have failed and left its slot
@@ -2298,6 +2569,11 @@ fn capture_supervisor(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
             Err(_) => (false, false),
         };
 
+        if !want_system {
+            shared
+                .system_retry_requested
+                .store(false, Ordering::Release);
+        }
         for (source, slot, wanted, was_wanted, retry_at, retry_delay, busy) in [
             (
                 AudioSource::Microphone,
@@ -2318,7 +2594,11 @@ fn capture_supervisor(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
                 &shared.system_busy,
             ),
         ] {
-            if slept {
+            let retry_requested = source == AudioSource::System
+                && wanted
+                && !suspended
+                && shared.system_retry_requested.swap(false, Ordering::AcqRel);
+            if slept || retry_requested {
                 reset_capture_retry(retry_at, retry_delay);
             }
             let should_stop = suspended || slept || !wanted;
@@ -2413,6 +2693,7 @@ struct CoreState {
     model_assets: model_pack::Assets,
     microphone_busy: AtomicBool,
     system_busy: AtomicBool,
+    system_retry_requested: AtomicBool,
     capture: Mutex<CaptureRuntime>,
     allow_capture: AtomicBool,
     // A live GUI may arm future actions without starting current capture.
@@ -2490,9 +2771,27 @@ impl CoreState {
         let store = self.store.lock().map_err(|error| error.to_string())?;
         let mut state = store.state()?;
         let cloud_ready = events::configured(&store.db)?;
+        state.attention_navigation = notices::navigation();
         drop(store);
-        state.disk_free_bytes = fs2::available_space(&self.directory).unwrap_or(0);
+        let free = fs2::available_space(&self.directory).ok();
+        if state.storage.recycle_audio
+            && state.storage.audio_quota_reached
+            && let Ok(snapshot) = self.readers.snapshot()
+        {
+            state.storage.can_recycle = if state.storage.pending_recycle_bytes > 0 {
+                Some(true)
+            } else {
+                cleanup::recyclable_block(&snapshot, now_ms()?, None)
+                    .ok()
+                    .map(|candidate| candidate.is_some())
+            };
+        }
+        state.storage.disk_space_known = free.is_some();
+        state.disk_free_bytes = free.unwrap_or(0);
         state.storage_recoverable = state.storage_paused
+            && (!state.storage.system_disk_low
+                || state.disk_free_bytes <= capacity::DISK_RESUME_BYTES)
+            && (!state.storage.audio_quota_reached || !state.storage.recycle_audio)
             && storage_has_capacity(
                 state.audio_used_bytes,
                 state.audio_limit_bytes,
@@ -2525,8 +2824,20 @@ impl CoreState {
             state.reason = None;
         } else if state.storage_paused {
             state.capture_state = CaptureState::Paused;
-            state.reason =
-                Some("recording paused because audio storage reached its safety limit".to_owned());
+            state.reason = Some(
+                if state.storage.system_disk_low {
+                    if state.storage.disk_space_known {
+                        "system disk is below the recording safety margin"
+                    } else {
+                        "system disk space could not be determined"
+                    }
+                } else if state.storage.audio_quota_reached {
+                    "audio storage quota reached"
+                } else {
+                    "recording paused because audio storage reached its safety limit"
+                }
+                .to_owned(),
+            );
         } else if state.paused_intent {
             state.capture_state = CaptureState::Paused;
             state.reason = Some(
@@ -2580,26 +2891,31 @@ impl CoreState {
             self.microphone_busy.load(Ordering::Acquire),
             self.system_busy.load(Ordering::Acquire),
         );
+        #[cfg(windows)]
+        if self.normal_run.load(Ordering::Acquire) {
+            let store = self.store.lock().map_err(|e| e.to_string())?;
+            let mask = notices::delivery_mask(self, &store.db, &state)?;
+            state.pending_attention = notices::pending(&store.db, mask)?;
+        }
         Ok(state)
     }
 }
 
-enum LogCommand {
-    Emit(ClientKind, uuid::Uuid, LogEvent),
-    Window(
-        LogFilter,
-        mpsc::Sender<Result<loppi_protocol::LogWindow, String>>,
-    ),
-    Read(
-        LogFilter,
-        mpsc::Sender<Result<Vec<loppi_protocol::LogRecord>, String>>,
-    ),
+enum PendingLog {
+    Event(ClientKind, uuid::Uuid, LogEvent),
+    Shutdown(mpsc::Sender<()>),
 }
+
+const LOG_WRITER_STARTING: u8 = 0;
+const LOG_WRITER_HEALTHY: u8 = 1;
+const LOG_WRITER_UNAVAILABLE: u8 = 2;
 
 #[derive(Clone)]
 struct LogWorker {
-    sender: SyncSender<LogCommand>,
+    sender: SyncSender<PendingLog>,
     dropped: Arc<AtomicU64>,
+    writer_state: Arc<AtomicU8>,
+    directory: std::path::PathBuf,
 }
 
 impl LogWorker {
@@ -2607,73 +2923,128 @@ impl LogWorker {
         let (sender, receiver) = mpsc::sync_channel(1024);
         let dropped = Arc::new(AtomicU64::new(0));
         let pending_drops = Arc::clone(&dropped);
+        let writer_state = Arc::new(AtomicU8::new(LOG_WRITER_STARTING));
+        let health = Arc::clone(&writer_state);
+        let data_directory = directory.clone();
         thread::spawn(move || {
-            let mut logs = match unilogs::UniLogs::open(&directory, run_id) {
-                Ok(logs) => Some(logs),
-                Err(error) => {
-                    eprintln!("loppi-core unilogs unavailable: {error}");
-                    None
-                }
-            };
-            if let Some(logs) = logs.as_mut() {
-                let mut event = LogEvent::simple("core", LogLevel::Info, "started");
-                event.build = Some(loppi_protocol::build_info("core"));
-                logs.emit(ClientKind::Core, uuid::Uuid::new_v4(), event);
-            }
+            let mut logs = None;
+            let mut next_attempt = Instant::now();
+            let mut lost_writes = 0u64;
+            let mut announced = false;
+            let mut last_sink_warning = None;
             loop {
-                let command = match receiver.recv_timeout(Duration::from_secs(60)) {
-                    Ok(command) => command,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if let Some(logs) = logs.as_mut() {
-                            logs.flush_summary();
-                        }
-                        continue;
+                let now = Instant::now();
+                if logs.is_none() && now >= next_attempt {
+                    logs = unilogs::UniLogs::open(&data_directory, run_id).ok();
+                    if logs.is_none() {
+                        next_attempt = now + Duration::from_secs(5);
                     }
-                    Err(_) => {
-                        if let Some(logs) = logs.as_mut() {
-                            logs.flush_summary();
+                }
+                let healthy = now >= next_attempt && logs.is_some();
+                if healthy {
+                    let sink = logs.as_mut().unwrap();
+                    if !announced {
+                        let mut event = LogEvent::simple("core", LogLevel::Info, "started");
+                        event.build = Some(loppi_protocol::build_info("core"));
+                        announced = sink.emit(ClientKind::Core, uuid::Uuid::new_v4(), event);
+                        if !announced {
+                            next_attempt = now + Duration::from_secs(5);
                         }
+                    }
+                    let lost = pending_drops.swap(0, Ordering::AcqRel);
+                    if lost > 0 {
+                        let mut event =
+                            LogEvent::simple("unilogs", LogLevel::Warn, "dropped_events");
+                        event.dropped_count = Some(lost);
+                        if !sink.emit(ClientKind::Core, uuid::Uuid::new_v4(), event) {
+                            pending_drops.fetch_add(lost, Ordering::Relaxed);
+                            next_attempt = now + Duration::from_secs(5);
+                        }
+                    }
+                    let was_unavailable = health.load(Ordering::Relaxed) == LOG_WRITER_UNAVAILABLE;
+                    if now >= next_attempt && (lost_writes > 0 || was_unavailable) {
+                        let mut event =
+                            LogEvent::simple("unilogs", LogLevel::Warn, "write_recovered");
+                        event.dropped_count = Some(lost_writes);
+                        if sink.emit(ClientKind::Core, uuid::Uuid::new_v4(), event) {
+                            lost_writes = 0;
+                        } else {
+                            next_attempt = now + Duration::from_secs(5);
+                        }
+                    }
+                }
+                let blocked = logs.is_none() || next_attempt > now;
+                health.store(
+                    if blocked {
+                        LOG_WRITER_UNAVAILABLE
+                    } else {
+                        LOG_WRITER_HEALTHY
+                    },
+                    Ordering::Relaxed,
+                );
+                if blocked
+                    && last_sink_warning.is_none_or(|last: Instant| {
+                        now.duration_since(last) >= Duration::from_secs(60)
+                    })
+                {
+                    eprintln!("loppi-core diagnostic log sink unavailable; retrying");
+                    last_sink_warning = Some(now);
+                }
+                match receiver.recv_timeout(Duration::from_secs(5)) {
+                    Ok(PendingLog::Event(client, id, event)) => {
+                        if Instant::now() >= next_attempt
+                            && let Some(sink) = logs.as_mut()
+                        {
+                            if sink.emit(client, id, event) {
+                                continue;
+                            }
+                            next_attempt = Instant::now() + Duration::from_secs(5);
+                        }
+                        lost_writes = lost_writes.saturating_add(1);
+                    }
+                    Ok(PendingLog::Shutdown(ack)) => {
+                        let sink = logs.as_mut().filter(|_| Instant::now() >= next_attempt);
+                        if let Some(sink) = sink {
+                            sink.flush_summary();
+                            let event = LogEvent::simple("core", LogLevel::Info, "stopped");
+                            if !sink.emit(ClientKind::Core, uuid::Uuid::new_v4(), event) {
+                                eprintln!("loppi-core could not persist its shutdown event");
+                            }
+                        }
+                        let _ = ack.send(());
                         break;
                     }
-                };
-                let lost = pending_drops.swap(0, Ordering::AcqRel);
-                if lost > 0
-                    && let Some(logs) = logs.as_mut()
-                {
-                    let mut event = LogEvent::simple("unilogs", LogLevel::Warn, "dropped_events");
-                    event.dropped_count = Some(lost);
-                    logs.emit(ClientKind::Core, uuid::Uuid::new_v4(), event);
-                }
-                match command {
-                    LogCommand::Emit(client, id, event) => {
-                        if let Some(logs) = logs.as_mut() {
-                            logs.emit(client, id, event);
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if healthy
+                            && let Some(sink) = logs.as_mut()
+                            && !sink.flush_summary()
+                        {
+                            next_attempt = Instant::now() + Duration::from_secs(5);
                         }
                     }
-                    LogCommand::Window(filter, reply) => {
-                        let result = logs
-                            .as_mut()
-                            .ok_or_else(|| "logs unavailable".to_owned())
-                            .and_then(|logs| {
-                                logs.flush_summary();
-                                logs.window(&filter)
-                            });
-                        let _ = reply.send(result);
-                    }
-                    LogCommand::Read(filter, reply) => {
-                        let result = logs
-                            .as_mut()
-                            .ok_or_else(|| "diagnostic logs are unavailable".to_owned())
-                            .and_then(|logs| {
-                                logs.flush_summary();
-                                logs.read(&filter)
-                            });
-                        let _ = reply.send(result);
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if let Some(sink) = logs.as_mut() {
+                            sink.flush_summary();
+                        }
+                        break;
                     }
                 }
             }
         });
-        Self { sender, dropped }
+        Self {
+            sender,
+            dropped,
+            writer_state,
+            directory,
+        }
+    }
+
+    fn writer_healthy(&self) -> Option<bool> {
+        match self.writer_state.load(Ordering::Relaxed) {
+            LOG_WRITER_STARTING => None,
+            LOG_WRITER_HEALTHY => Some(true),
+            _ => Some(false),
+        }
     }
 
     fn emit(&self, client: ClientKind, id: uuid::Uuid, event: LogEvent) {
@@ -2683,31 +3054,46 @@ impl LogWorker {
         }
         if self
             .sender
-            .try_send(LogCommand::Emit(client, id, event))
+            .try_send(PendingLog::Event(client, id, event))
             .is_err()
         {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
+    fn shutdown(&self) {
+        let deadline = Instant::now() + Duration::from_millis(750);
+        let (ack, receiver) = mpsc::channel();
+        let mut command = PendingLog::Shutdown(ack);
+        loop {
+            match self.sender.try_send(command) {
+                Ok(()) => {
+                    if receiver
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .is_err()
+                    {
+                        eprintln!("loppi-core diagnostic log shutdown timed out");
+                    }
+                    return;
+                }
+                Err(mpsc::TrySendError::Full(returned)) if Instant::now() < deadline => {
+                    command = returned;
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    eprintln!("loppi-core diagnostic log shutdown could not be queued");
+                    return;
+                }
+            }
+        }
+    }
+
     fn window(&self, filter: LogFilter) -> Result<loppi_protocol::LogWindow, String> {
-        let (reply, receiver) = mpsc::channel();
-        self.sender
-            .try_send(LogCommand::Window(filter, reply))
-            .map_err(|_| "logs busy".to_owned())?;
-        receiver
-            .recv_timeout(Duration::from_secs(3))
-            .map_err(|_| "logs timed out".to_owned())?
+        loppi_protocol::log_files::read_window(&self.directory, &filter)
     }
 
     fn read(&self, filter: LogFilter) -> Result<Vec<loppi_protocol::LogRecord>, String> {
-        let (reply, receiver) = mpsc::channel();
-        self.sender
-            .try_send(LogCommand::Read(filter, reply))
-            .map_err(|_| "diagnostic logs are busy".to_owned())?;
-        receiver
-            .recv_timeout(Duration::from_secs(3))
-            .map_err(|_| "diagnostic logs did not respond".to_owned())?
+        Ok(self.window(filter)?.entries)
     }
 }
 
@@ -3030,7 +3416,19 @@ fn handle_request(
     let request_name = envelope.request.name();
     let log_request = !matches!(
         request_name,
-        "status" | "app_opened" | "logs" | "log" | "playback_valid" | "cleanup_result"
+        "status"
+            | "app_opened"
+            | "logs"
+            | "log"
+            | "playback_valid"
+            | "cleanup_result"
+            | "cloud_status"
+            | "people"
+            | "models"
+            | "timeline"
+            | "calendar_days"
+            | "calendar_adjacent"
+            | "moments"
     ) && !matches!(
         &envelope.request,
         Request::Workflow {
@@ -3058,6 +3456,38 @@ fn handle_request(
         }
     } else {
         match envelope.request {
+            Request::AcknowledgeAttention { notice_id } => {
+                let store = shared.store.lock().map_err(|e| e.to_string())?;
+                if let Some(notice) = notices::for_acknowledgement(&store.db, notice_id)? {
+                    notices::acknowledge(&store.db, notice_id)?;
+                    notices::log_delivery(shared, &notice);
+                }
+                Response::Accepted {
+                    id: envelope.id,
+                    object_id: notice_id,
+                }
+            }
+            Request::RetrySystemAudio => {
+                let state = shared.service_state()?;
+                if state.system_enabled
+                    && state.enabled_intent
+                    && !state.paused_intent
+                    && state.system_phase == loppi_protocol::SourcePhase::Unavailable
+                {
+                    shared.system_retry_requested.store(true, Ordering::Release);
+                    Response::Accepted {
+                        id: envelope.id,
+                        object_id: envelope.id,
+                    }
+                } else {
+                    Response::Error {
+                        id: envelope.id,
+                        code: "system_audio_retry_unavailable".into(),
+                        message: "the currently enabled system source is not waiting for recovery"
+                            .into(),
+                    }
+                }
+            }
             Request::Context { query } => {
                 let result = match shared.readers.snapshot() {
                     Ok(reader) => {
@@ -3263,9 +3693,20 @@ fn handle_request(
                 }
             }
             Request::Workflow { action } => {
-                if let loppi_protocol::workflow::Action::Output { event_id, run_id, cursor } = &action {
+                if let loppi_protocol::workflow::Action::Output {
+                    event_id,
+                    run_id,
+                    cursor,
+                } = &action
+                {
                     let result = shared.readers.snapshot().and_then(|db| {
-                        events::workflow::read_output(&db, &shared.workflow_output, *event_id, *run_id, cursor.as_deref())
+                        events::workflow::read_output(
+                            &db,
+                            &shared.workflow_output,
+                            *event_id,
+                            *run_id,
+                            cursor.as_deref(),
+                        )
                     });
                     workflow_reply(envelope.id, result)
                 } else if action.read_only() {
@@ -4155,10 +4596,20 @@ fn handle_request(
                     },
                     None => {
                         let result = cleanup::recorded_rejection(&reader, preview_token)?;
-                        if result.is_some() || cleanup::preview_is_available(&reader, preview_token, now_ms()?)? {
-                            Response::CleanupResult { id: envelope.id, accepted: false, result }
+                        if result.is_some()
+                            || cleanup::preview_is_available(&reader, preview_token, now_ms()?)?
+                        {
+                            Response::CleanupResult {
+                                id: envelope.id,
+                                accepted: false,
+                                result,
+                            }
                         } else {
-                            Response::Error { id: envelope.id, code: "cleanup_not_found".into(), message: "cleanup request not found".into() }
+                            Response::Error {
+                                id: envelope.id,
+                                code: "cleanup_not_found".into(),
+                                message: "cleanup request not found".into(),
+                            }
                         }
                     }
                 }
@@ -4660,13 +5111,14 @@ fn handle_request(
                 });
                 match facts {
                     Ok(facts) => {
-                        // Release the DB snapshot before waiting on the log worker.
+                        // Read persisted logs without waiting on the writer.
                         let logs = shared.logs.window(LogFilter { from_ms: Some(filter.from_ms as u64), to_ms: Some(filter.to_ms as u64),
                             job_id: filter.job_id, event_id: filter.event_id,
                             related_job_ids: Some(facts["cloud_tasks"].as_array().into_iter().flatten().filter_map(|t| t["job_id"].as_str()?.parse().ok()).collect()), limit: Some(500), ..Default::default() });
                         Response::Diagnostic { id: envelope.id, report: loppi_protocol::DiagnosticReport {
                             schema: 1, observed_ms: now_ms()?, core_build: loppi_protocol::build_info("core"), filter, facts,
                             logs_available: logs.is_ok(), logs: logs.unwrap_or_default(),
+                            log_writer_healthy: shared.logs.writer_healthy(),
                         }}
                     }
                     Err(_) => Response::Error { id: envelope.id, code: "diagnostics_unavailable".into(),
@@ -4783,7 +5235,7 @@ fn handle_request(
         }
         _ => None,
     };
-    if failure.is_some() || log_request {
+    if failure.is_some() || log_request || request_started.elapsed() > Duration::from_millis(750) {
         let mut event = LogEvent::simple(
             "ipc",
             if failure.is_some() {
@@ -5000,7 +5452,7 @@ impl Store {
                audio_limit_bytes INTEGER NOT NULL,
                pause_reason TEXT
              );
-             INSERT OR IGNORE INTO capture_guard VALUES (1, 10737418240, NULL);
+             INSERT OR IGNORE INTO capture_guard(id, audio_limit_bytes, pause_reason) VALUES (1, 10737418240, NULL);
              CREATE TABLE IF NOT EXISTS mutation_receipts (
                request_id TEXT PRIMARY KEY,
                fingerprint TEXT NOT NULL,
@@ -5067,6 +5519,8 @@ impl Store {
         )
         .map_err(|error| error.to_string())?;
         storage::init(&db)?;
+        capacity::init(&db)?;
+        notices::init(&db)?;
         events::init(&db)?;
         usage::init(&db, now_ms()?)?;
         moments::init(&db)?;
@@ -5193,9 +5647,7 @@ impl Store {
         coarse::recover(&recovery)?;
         recovery.commit().map_err(|error| error.to_string())?;
 
-        if !self.storage_available(directory)? {
-            self.pause_storage()?;
-        }
+        self.observe_storage_lows(fs2::available_space(directory).ok())?;
         let intent = self.state()?;
         if !intent.enabled_intent || intent.paused_intent || intent.storage_paused {
             self.close_open_gaps(AudioSource::Microphone)?;
@@ -5473,9 +5925,7 @@ impl Store {
         )
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
-        if !matches!(self.storage_available(directory), Ok(true)) {
-            self.pause_storage()?;
-        }
+        self.observe_storage_lows(fs2::available_space(directory).ok())?;
         Ok(())
     }
 
@@ -5483,7 +5933,7 @@ impl Store {
         let (used, limit): (i64, i64) = self
             .db
             .query_row(
-                "SELECT (SELECT audio_bytes+orphan_bytes FROM storage_usage WHERE id=1), audio_limit_bytes
+                "SELECT (SELECT used_bytes FROM audio_capacity_usage), audio_limit_bytes
              FROM capture_guard WHERE id = 1",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -5497,6 +5947,51 @@ impl Store {
         ))
     }
 
+    fn observe_storage_lows(&mut self, free: Option<u64>) -> Result<(), String> {
+        let state = self.state()?;
+        let quota = state.audio_used_bytes >= state.audio_limit_bytes;
+        let disk = free.is_none_or(|free| free <= capacity::DISK_STOP_BYTES);
+        let known = quota || free.is_some_and(|free| free <= capacity::DISK_STOP_BYTES);
+        let legacy = known
+            && state.storage_paused
+            && self
+                .db
+                .query_row(
+                    "SELECT coalesce(pause_reason='storage_limit',0) FROM capture_guard WHERE id=1",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|e| e.to_string())?;
+        if !(quota && !state.storage.audio_quota_reached
+            || disk && !state.storage.system_disk_low
+            || legacy)
+        {
+            return Ok(());
+        }
+
+        let at = now_ms()?;
+        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        if quota {
+            capacity::set_block(&tx, capacity::Reason::Quota, at).map_err(|e| e.to_string())?;
+        }
+        if disk {
+            capacity::set_block(&tx, capacity::Reason::Disk, at).map_err(|e| e.to_string())?;
+        }
+        if legacy {
+            tx.execute("UPDATE capture_guard SET pause_reason=NULL WHERE id=1 AND pause_reason='storage_limit'", [])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    fn pause_storage_for(&mut self, reason: capacity::Reason) -> Result<(), String> {
+        let at = now_ms()?;
+        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        capacity::set_block(&tx, reason, at).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
     fn pause_storage(&mut self) -> Result<(), String> {
         let at = now_ms()?;
         let tx = self.db.transaction().map_err(|error| error.to_string())?;
@@ -5737,7 +6232,7 @@ impl Store {
                     schedule::manual(tx, at)?;
                     close_intent_gaps(tx, "manual_pause", at)?;
                     close_intent_gaps(tx, "storage_limit", at)?;
-                    tx.execute("UPDATE capture_guard SET pause_reason = NULL WHERE id = 1", [])?;
+                    tx.execute("UPDATE capture_guard SET pause_reason = NULL,system_disk_low=0,audio_quota_reached=0 WHERE id = 1", [])?;
                     tx.execute("UPDATE service_state SET paused_intent = 0, revision = revision + 1 WHERE id = 1", [])
                 })
             }
@@ -5808,21 +6303,16 @@ impl Store {
                 let at = now_ms()?;
                 self.mutate(id, expected_revision, fingerprint, |tx| {
                     tx.execute(
-                        "UPDATE capture_guard SET audio_limit_bytes=?1,
-                         pause_reason=CASE WHEN
-                           (SELECT audio_bytes+orphan_bytes FROM storage_usage WHERE id=1) >= ?1
-                           THEN 'storage_limit' ELSE pause_reason END
-                         WHERE id=1",
+                        "UPDATE capture_guard SET audio_limit_bytes=?1 WHERE id=1",
                         params![limit_bytes as i64],
                     )?;
-                    let paused: bool = tx.query_row(
-                        "SELECT pause_reason IS NOT NULL FROM capture_guard WHERE id=1",
-                        [],
+                    let full: bool = tx.query_row(
+                        "SELECT used_bytes>=?1 FROM audio_capacity_usage",
+                        [limit_bytes as i64],
                         |row| row.get(0),
                     )?;
-                    if paused {
-                        open_intent_gap(tx, "microphone", "storage_limit", at)?;
-                        open_intent_gap(tx, "system", "storage_limit", at)?;
+                    if full {
+                        capacity::set_block(tx, capacity::Reason::Quota, at)?;
                     }
                     tx.execute(
                         "UPDATE service_state SET revision=revision+1 WHERE id=1",
@@ -5830,7 +6320,22 @@ impl Store {
                     )
                 })
             }
-            Request::Context { .. }
+            Request::SetAudioRecycling {
+                enabled,
+                expected_revision,
+            } => self.mutate(id, expected_revision, fingerprint, |tx| {
+                tx.execute(
+                    "UPDATE capture_guard SET recycle_audio=?1 WHERE id=1",
+                    [enabled],
+                )?;
+                tx.execute(
+                    "UPDATE service_state SET revision=revision+1 WHERE id=1",
+                    [],
+                )
+            }),
+            Request::RetrySystemAudio
+            | Request::AcknowledgeAttention { .. }
+            | Request::Context { .. }
             | Request::Workflow { .. }
             | Request::Lifecycle { .. }
             | Request::Models
@@ -6026,11 +6531,22 @@ fn read_state(db: &Connection) -> Result<ServiceState, String> {
     let recording_schedule = schedule::view(db)?;
     db.query_row(
         "SELECT revision, enabled_intent, paused_intent, microphone_enabled, system_enabled,
-                (SELECT pause_reason IS NOT NULL FROM capture_guard WHERE id = 1),
-                (SELECT audio_bytes+orphan_bytes FROM storage_usage WHERE id=1),
-                (SELECT audio_limit_bytes FROM capture_guard WHERE id=1)
-         FROM service_state WHERE id = 1",
-        [],
+                (SELECT pause_reason IS NOT NULL OR system_disk_low OR audio_quota_reached FROM capture_guard WHERE id = 1),
+                usage.used_bytes,
+                (SELECT audio_limit_bytes FROM capture_guard WHERE id=1),
+                (SELECT system_disk_low FROM capture_guard WHERE id=1),
+                (SELECT audio_quota_reached FROM capture_guard WHERE id=1),
+                (SELECT recycle_audio FROM capture_guard WHERE id=1),
+                (SELECT started_ms FROM audio_recycle_history ORDER BY id DESC LIMIT 1),
+                (SELECT ended_ms FROM audio_recycle_history ORDER BY id DESC LIMIT 1),
+                (SELECT committed_ms FROM audio_recycle_history ORDER BY id DESC LIMIT 1),
+                (SELECT bytes FROM audio_recycle_history ORDER BY id DESC LIMIT 1),
+                EXISTS(SELECT 1 FROM media_deletion_jobs WHERE completed_ms IS NULL AND media_path=
+                    (SELECT media_path FROM audio_recycle_history ORDER BY id DESC LIMIT 1)),
+                usage.pending_recycle_bytes,
+                coalesce(usage.failed_since_ms<=?1,0)
+         FROM service_state CROSS JOIN audio_capacity_usage usage WHERE service_state.id = 1",
+        [now_ms()?.saturating_sub(120_000)],
         |row| {
             Ok(ServiceState {
                 recording_schedule: recording_schedule.clone(),
@@ -6038,6 +6554,27 @@ fn read_state(db: &Connection) -> Result<ServiceState, String> {
                 enabled_intent: row.get(1)?,
                 paused_intent: row.get(2)?,
                 storage_paused: row.get(5)?,
+                storage: loppi_protocol::StorageStatus {
+                    system_disk_low: row.get(8)?,
+                    audio_quota_reached: row.get(9)?,
+                    recycle_audio: row.get(10)?,
+                    pending_recycle_bytes: row.get::<_, i64>(16)?.max(0) as u64,
+                    recycle_delete_failed: row.get(17)?,
+                    last_recycled: if let Some(started_ms) = row.get(11)? {
+                        Some(loppi_protocol::RecycledAudio {
+                            started_ms,
+                            ended_ms: row.get(12)?,
+                            committed_ms: row.get(13)?,
+                            bytes: row.get::<_, i64>(14)?.max(0) as u64,
+                            physical_deletion_pending: row.get(15)?,
+                        })
+                    } else {
+                        None
+                    },
+                    ..Default::default()
+                },
+                pending_attention: None,
+                attention_navigation: None,
                 storage_recoverable: false,
                 audio_used_bytes: row.get::<_, i64>(6)?.max(0) as u64,
                 audio_limit_bytes: row.get::<_, i64>(7)?.max(0) as u64,
@@ -7226,11 +7763,33 @@ mod tests {
     }
 
     #[test]
+    fn logging_shutdown_persists_queued_events_and_exit() {
+        let directory = tempfile::tempdir().unwrap();
+        let logs = LogWorker::start(directory.path().to_path_buf(), Uuid::new_v4());
+        logs.emit(
+            ClientKind::Core,
+            Uuid::new_v4(),
+            LogEvent::simple("ipc", LogLevel::Info, "before_exit"),
+        );
+        logs.shutdown();
+        let events: Vec<_> = logs
+            .read(LogFilter::default())
+            .unwrap()
+            .into_iter()
+            .map(|record| record.event.event)
+            .collect();
+        assert!(events.iter().any(|event| event == "before_exit"));
+        assert_eq!(events.last().map(String::as_str), Some("stopped"));
+    }
+
+    #[test]
     fn logging_queue_drops_oversized_and_full_events_without_blocking() {
         let (sender, _receiver) = mpsc::sync_channel(1);
         let logs = LogWorker {
             sender,
             dropped: Arc::new(AtomicU64::new(0)),
+            writer_state: Arc::new(AtomicU8::new(LOG_WRITER_STARTING)),
+            directory: std::path::PathBuf::new(),
         };
         logs.emit(
             ClientKind::Core,

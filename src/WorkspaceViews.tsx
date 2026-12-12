@@ -291,7 +291,7 @@ export function QueueView({
 													{!queue.configured
 														? "尚未配置"
 														: queue.blocked_reason === "provider_http_402"
-															? "余额不足，充值后继续；失败项需手动重试"
+															? "余额不足。充值后继续，符合条件的任务会自动补跑"
 															: "处理受阻，请检查服务配置后继续"}
 												</p>
 											)}
