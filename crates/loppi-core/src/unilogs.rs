@@ -185,7 +185,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut logs = UniLogs::open(root.path(), Uuid::new_v4()).unwrap();
         for _ in 0..ARCHIVES + 2 {
-            logs.file.as_ref().unwrap().set_len(LOG_BYTES).unwrap();
+            // The log writer only has append rights on Windows. Size the
+            // fixture through a separate handle that can change the file length.
+            OpenOptions::new()
+                .write(true)
+                .open(log_path(&logs.directory, 0))
+                .unwrap()
+                .set_len(LOG_BYTES)
+                .unwrap();
             assert!(logs.emit(
                 ClientKind::Core,
                 Uuid::new_v4(),
