@@ -100,11 +100,13 @@ def main() -> None:
             archive_fifo = Path(directory, "logs/loppi.01.jsonl")
             os.mkfifo(archive_fifo)
             try:
-                unreadable_logs = subprocess.run(
-                    (str(CLI), "logs"), env=environment, text=True,
-                    capture_output=True, timeout=5,
+                partial_logs = subprocess.run(
+                    (str(CLI), "logs", "--component", "ipc"), env=environment,
+                    text=True, capture_output=True, timeout=5,
                 )
-                assert unreadable_logs.returncode == 2
+                assert partial_logs.returncode == 0, partial_logs.stderr
+                assert "1 unreadable files" in partial_logs.stderr
+                assert [json.loads(line) for line in partial_logs.stdout.splitlines()] == entries
                 assert json.loads(command("status"))["state"]["revision"] == 2
             finally:
                 archive_fifo.unlink()

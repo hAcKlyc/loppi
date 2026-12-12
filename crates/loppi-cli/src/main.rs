@@ -1472,8 +1472,8 @@ fn main() {
             {
                 Ok(window) => window,
                 Err(error) => {
-                    eprintln!("loppi: {error}");
-                    std::process::exit(1);
+                    eprintln!("loppi: logs_unavailable: {error}");
+                    std::process::exit(2);
                 }
             };
             if window.unavailable_files > 0 || window.malformed_lines > 0 {
