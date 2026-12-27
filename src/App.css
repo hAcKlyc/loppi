@@ -2619,9 +2619,6 @@ body.floating-body .float-wrap {
 .settings-page .setting-row > .quiet-button {
 	flex: none;
 }
-.source-permission-action {
-	margin-top: var(--space-4);
-}
 .settings-page .setup-help {
 	padding-bottom: var(--space-7);
 }

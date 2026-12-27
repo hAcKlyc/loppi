@@ -4,7 +4,7 @@
 import React,{useState} from 'react';import{createRoot}from'react-dom/client';import{mockIPC}from'@tauri-apps/api/mocks';import{SettingsView}from'/src/WorkspaceViews.tsx';import'/src/App.css';
 const h=React.createElement,wait=ms=>new Promise(r=>setTimeout(r,ms));if(!window.isTauri)window.isTauri=true;
 let state={revision:1,enabled_intent:false,paused_intent:false,microphone_enabled:true,system_enabled:true,microphone_phase:'idle',system_phase:'idle',audio_limit_bytes:10*1073741824,audio_used_bytes:1073741824,disk_free_bytes:10*1073741824,storage_paused:false,recording_schedule:{enabled:false,start_minute:480,stop_minute:1380,paused_by_schedule:false,next_at_ms:null,next_action:null,error:null}};
-let privacy={microphone:3,microphone_available:true,tap_required:true,tap_ready:false,screen_and_system_audio:0},queues=[{provider:'llm',configured:true},{provider:'asr',configured:false}],login=0,mode='ok',cloudMode='ok',calls=[],refresh,delay=0;
+let privacy={microphone:0,microphone_available:true,tap_required:true,tap_ready:false,screen_and_system_audio:0},queues=[{provider:'llm',configured:true},{provider:'asr',configured:false}],login=0,mode='ok',cloudMode='ok',calls=[],refresh,delay=0;
 let previewDelay=0;
 const receipts=new Map(),cloudReceipts=new Map();
 mockIPC(async(command,args)=>{
@@ -49,6 +49,14 @@ const reqs=type=>calls.filter(c=>c.args?.request?.type===type);
 const dialog=()=>document.querySelector('dialog[open]');
 window.runRegression=async()=>{let n=0;const out=document.getElementById('result'),check=(ok,message)=>{if(!ok)throw Error(message);n++};try{
  await wait(120);check([...document.querySelectorAll('.settings-page>h2')].map(e=>e.textContent).join('|')==='通用|录制|识别与整理|存储与数据','四个设置分组');check(document.querySelectorAll('[role=switch]').length===5,'五项布尔设置统一开关');check(!document.querySelector('.settings-page input:not([type=radio])')&&!button('保存'),'主页面没有编辑表单');check(document.querySelectorAll('.segmented-options input').length===2,'仅入口模式互斥');
+ for(const name of ['麦克风','电脑声音']){
+  const row=document.querySelector(`[aria-label="${name}"]`).closest('.setting-row');
+  const status=row.querySelector('.setting-status').getBoundingClientRect();
+  const permission=button('允许访问',row).getBoundingClientRect();
+  const toggle=row.querySelector('[role=switch]').getBoundingClientRect();
+  const center=rect=>rect.top+rect.height/2;
+  check(status.right<permission.left&&permission.right<toggle.left&&Math.abs(center(status)-center(permission))<1,`${name}授权紧跟同一行的状态，开关在最右`);
+ }
  await click(document.querySelector('[aria-label="登录时启动"]'));check(login===1&&document.querySelector('[aria-label="登录时启动"]').getAttribute('aria-checked')==='true','登录开关立即调用');
  await click(document.querySelector('[aria-label="麦克风"]'));check(!state.microphone_enabled&&document.querySelector('[aria-label="麦克风"]').getAttribute('aria-checked')==='false','来源即时提交');mode='fail';await click(document.querySelector('[aria-label="麦克风"]'));check(!state.microphone_enabled&&document.querySelector('[role=alert]'),'来源失败保持原值');mode='lost';await click(document.querySelector('[aria-label="麦克风"]'));let lost=reqs('set_source').at(-1);check(document.querySelector('[aria-label="麦克风"]').disabled&&button('确认上次结果'),'未知来源结果禁止继续提交');await click(button('确认上次结果'));check(reqs('set_source').at(-1).args.requestId===lost.args.requestId&&state.microphone_enabled,'来源确认复用请求');mode='ok';
  let system=document.querySelector('[aria-label="电脑声音"]').closest('.setting-row');check(system.textContent.includes('尚不能录制')&&system.querySelectorAll('button:not([role=switch])').length===1,'权限与启用区分且只有一个主要操作');await click(button('允许访问',system));check(system.textContent.includes('已完成授权准备'),'权限准备不夸大实际可用性');

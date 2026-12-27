@@ -346,6 +346,34 @@ export function SourcePreparation({
 															? "已完成授权准备"
 															: readyLabel}
 										</span>
+										{enabled && (!ready || unavailable) && (
+											<Button
+												type="button"
+												tone="quiet"
+												size="compact"
+												disabled={sourceLocked}
+												onClick={() =>
+													void perform(source, () =>
+														invoke(
+															denied || unavailable
+																? "open_privacy_settings"
+																: mic
+																	? "request_microphone_permission"
+																	: "request_system_audio_permission",
+															{ source },
+														),
+													)
+												}
+											>
+												{busy === source
+													? "正在处理…"
+													: denied || unavailable
+														? "打开系统设置"
+														: windows && !mic
+															? "检查电脑声音"
+															: "允许访问"}
+											</Button>
+										)}
 									</div>
 									<p>
 										{mic ? "你和身边的声音" : "会议、课程和电脑播放的声音"}
@@ -359,34 +387,6 @@ export function SourcePreparation({
 									</p>
 									{enabled && sourceStatus(progress) && (
 										<p>{sourceStatus(progress)}</p>
-									)}
-									{enabled && (!ready || unavailable) && (
-										<Button
-											type="button"
-											tone="quiet"
-											className="source-permission-action"
-											disabled={sourceLocked}
-											onClick={() =>
-												void perform(source, () =>
-													invoke(
-														denied || unavailable
-															? "open_privacy_settings"
-															: mic
-																? "request_microphone_permission"
-																: "request_system_audio_permission",
-														{ source },
-													),
-												)
-											}
-										>
-											{busy === source
-												? "正在处理…"
-												: denied || unavailable
-													? "打开系统设置"
-													: windows && !mic
-														? "检查电脑声音"
-														: "允许访问"}
-										</Button>
 									)}
 								</div>
 								<Switch
