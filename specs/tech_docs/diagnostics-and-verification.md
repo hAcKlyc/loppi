@@ -6,6 +6,20 @@ Core 仍是唯一业务状态 owner。`loppi diagnose` 通过当前版本配套�
 
 报告是临时投影，不参与调度、重试或 UI 状态裁决。无需维护新的状态库、日志服务器或故障恢复框架。`loppi diagnose` 在 Core 未运行时直接返回错误。`loppi logs` 可直接读取当前数据目录的保留日志，Core 等业务服务保持原状态。协议版本不匹配时应使用与安装包配套的 CLI。
 
+## 0.1.31 声源与模型验证
+
+`microphone_progress` 与 `system_progress` 分别返回当前阶段、最近日志封存时间、当前会话数据库确认时间和清醒应录期间无进展的毫秒数。`callback_frames` 包含拒收帧。`accepted_frames` 只包括通过格式和时钟检查且已进入组装器的输入。`saved_until_ms` 对应已发布的非准备态块，包含有效数字静音。`confirmed_until_ms` 指当前会话入库事务确认的位置，不能用启动初值、上一会话或另一来源代替。最后保存的时间点仍需结合历史缺口判读。
+
+采集诊断增加 `first_lost_frame`、`pcm_bytes`、`descriptor_bytes` 和 `capacity_ms`。首个拒收位置从 0 计，按原始输入帧计数。容量按配置的采样格式计算，短回调还受描述符数量约束。封存队列和入库日志的上限独立。`waiting_resources` 表示模型等待资源并自动重试，缺失和校验失败单列。
+
+仅使用合成数据进行以下回归。真实权限、物理设备恢复、睡眠唤醒和桌面通知展示需在对应平台另验。
+
+```sh
+cargo test -p loppi-core --locked -- capture_health:: notices:: source_process:: record:: model_checks:: bundled_model capture:: retry_gaps ingestion:: diagnostics::
+cargo test -p loppi-desktop --lib --locked -- entry::tests::
+node --test scripts/test_capture_status.mjs scripts/test_onboarding.mjs
+```
+
 ## 使用
 
 ```sh
@@ -157,3 +171,20 @@ CLI 的 `transcribe-range` 返回 `range_id` 和 `tasks`；每条任务有可用
 `test_native_power.m` 替换 OS 读取边界，直接执行生产回调/快照，覆盖遗漏通知、极短睡眠、DarkWake、上一轮能力、读取失败、重复通知及查询期间再次睡眠。自动模拟不等于真实合盖验收；发布前需同一构建验证合盖/开盖自动落盘、DarkWake 不新增采集以及手动/计划/容量暂停不误恢复。
 
 诊断报告的 `logs_available` 表示保留文件可读。在线报告和本机 `diagnostics.json` 的 `log_writer_healthy` 表示当前 Core 的日志写入状态，初始化期间为 `null`。归档仍可读时，此字段也能显示当前写入受阻。
+
+## 0.1.31 隔离验收
+
+只在隔离目录和专用设备采集。记录版本、SHA、构建身份、系统和供电条件，禁止写入内容和凭据。下列工具的结果需与 [RFC §5](../prd/tech_rfc_0.1.31_stability-performance.md) 的采样、故障矩阵和平台要求共同判断。
+
+- 使用 `cargo test -p loppi-core --release --locked recycling::tests::recycling_scale -- --exact --ignored --nocapture` 检查保护前缀、末项解锁及全保护。用 `python3 scripts/verify_recycling.py target/release/loppi-core` 检查满额 IPC 和账目，加 `--files` 创建真实 5 秒合成 Opus 文件。每个临时库约需 1.2 GB，默认各做三轮，每轮检查完整 60 秒，发布测量期间不要同时编译。
+- 用同一 LOPPI_BUILD_EPOCH 构建 Core 与协议示例 gui_lifecycle，运行 `python3 scripts/test_upgrade_lifecycle.py`。并发、就绪后断连、已停止、回执丢失和模拟交接与实际升级分开记录。桌面事件测试衡量合成消息至 DOM，原生点击和可见帧需另测。
+- 用 `clang scripts/macos_rusage.c -o target/loppi-rusage` 生成采样器。对已经进入相应工况的测试安装包运行 `python3 scripts/verify_residency.py --app "$APP" --scenario hidden --condition "$RIG"`，重定向到单轮 JSON。工况为 disabled、silence、meeting、playback、hidden。RIG 记录同一测试机、供电和热状态，另附电池和温度读数。按原版/候选、候选/原版、原版/候选交错运行，再用 `--compare` 按时间顺序传入各轮文件。以中断唤醒数作为主计数，包唤醒单列。进程归属不完整、进程变更、采样缺口或构建未固定时不得签收。仅用 `--core` 时在临时目录启动查询进程做归因，无法签收整机表现。
+- 使用 `python3 scripts/verify_coverage.py --synthetic-hours 8` 复核算法，真实验收须传入预先登记计划与现场核验区间构成的 JSON。按毫秒左闭右开，各来源保留应录、确认、已知缺口和未知时间。与产品 health_7d 分开。长稳还须附空闲段物理足迹、句柄、线程、WAL 检查点、退出与故障恢复时间线。
+
+### 0.1.31 Apple Silicon 短时集成复测
+
+在独立验收工作树下运行。各夹具使用生成的输入与临时目录。设备权限、系统通知到达、服务商协议和签名安装另行验收。
+
+- S2 可用 `python3 -B scripts/verify_continuous_recycling.py "$CORE"` 检查双路合成 Opus 经 Journal 入库及清理。默认 30 分钟。短跑只验证夹具能否运转。
+- S3 先完成 macOS debug 和开发包构建。执行 `python3 -B scripts/verify_synthetic_capture.py build --optimized-hash`，再把构建参数换成 `pressure`、`resident`、`episode`、`heal`、`voice` 或 `warning` 分别测量。使用 `python3 -B scripts/verify_synthetic_capture_coverage.py new-window --seconds 180` 复查预登记短窗。单路故障注入先用 `build-faults`，再用 `cycles`、`delays`。不触碰现场声音，保留实钟与生产处理链。具体命令和证据见[短时记录](../research/2026-12-27-0.1.31-mac-integration.md)。
+- S4 从 `cargo test --locked -p loppi-core --no-run` 的输出取本次测试可执行文件，传给 `python3 -B scripts/verify_queue_integration.py --broker "$TEST_BIN"`。另加 `--ipc-only` 单测 IPC。使用测试用户界面桥接与本地传输，不能据此确认外部计费。

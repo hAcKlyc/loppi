@@ -35,7 +35,8 @@ int main(int argc, char **argv) {
   if (mach_timebase_info(&timebase) != KERN_SUCCESS || timebase.denom == 0) {
     return 1;
   }
-  for (int i = 1; i < argc; ++i) {
+  int detailed = argc > 1 && strcmp(argv[1], "--counters") == 0;
+  for (int i = detailed ? 2 : 1; i < argc; ++i) {
     char *end = NULL;
     long pid = strtol(argv[i], &end, 10);
     if (!end || *end != '\0' || pid <= 0 || pid > INT32_MAX) {
@@ -51,7 +52,7 @@ int main(int argc, char **argv) {
     }
     uint64_t user_ns = (uint64_t)(((__uint128_t)usage.ri_user_time * timebase.numer) / timebase.denom);
     uint64_t system_ns = (uint64_t)(((__uint128_t)usage.ri_system_time * timebase.numer) / timebase.denom);
-    printf("%ld,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", pid,
+    printf("%ld,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu", pid,
            (unsigned long long)user_ns,
            (unsigned long long)system_ns,
            (unsigned long long)usage.ri_resident_size,
@@ -61,6 +62,17 @@ int main(int argc, char **argv) {
            (unsigned long long)usage.ri_energy_nj,
            (unsigned long long)usage.ri_penergy_nj,
            (unsigned long long)usage.ri_lifetime_max_phys_footprint);
+    if (detailed) {
+      struct proc_taskinfo info = {0};
+      struct proc_fdinfo fds[4096];
+      int bytes = proc_pidinfo((int)pid, PROC_PIDLISTFDS, 0, fds, sizeof(fds));
+      if (proc_pidinfo((int)pid, PROC_PIDTASKINFO, 0, &info, sizeof(info)) == sizeof(info)) {
+        int open_count = bytes > 0 && bytes < (int)sizeof(fds) ? bytes / (int)sizeof(fds[0]) : -1;
+        printf(",%llu,%llu,%d,%d", (unsigned long long)usage.ri_interrupt_wkups,
+               (unsigned long long)usage.ri_pkg_idle_wkups, info.pti_threadnum, open_count);
+      }
+    }
+    putchar('\n');
   }
   return 0;
 }

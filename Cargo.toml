@@ -1,9 +1,10 @@
 [workspace]
 members = ["crates/loppi-protocol", "crates/loppi-core", "crates/loppi-cli", "crates/loppi-worker", "src-tauri"]
+exclude = ["vendor/tauri-plugin-single-instance"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.30"
+version = "0.1.31"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Ethan L <myagents.io@gmail.com>"]

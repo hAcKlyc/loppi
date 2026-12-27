@@ -23,6 +23,7 @@ export function Icon({
 		| "delete"
 		| "close"
 		| "plus"
+		| "search"
 		| "more"
 		| "pause"
 		| "settings";
@@ -36,6 +37,7 @@ export function Icon({
 		delete: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7M14 10v7",
 		close: "m6 6 12 12M6 18 18 6",
 		plus: "M12 5v14M5 12h14",
+		search: "M17.5 10.5a7 7 0 1 1-14 0 7 7 0 1 1 14 0ZM16 16l5 5",
 		more: "M5 12h.01M12 12h.01M19 12h.01",
 		pause: "M9 5v14M15 5v14",
 		settings:

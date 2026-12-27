@@ -75,7 +75,11 @@ export function RecordingScheduleSettings({
 	const stop = draft && scheduleMinute(draft.stop);
 	const overnight = start !== null && stop !== null && stop < start;
 	return (
-		<div className="panel-card setting-panel recording-schedule-panel">
+		<div
+			className="panel-card setting-panel recording-schedule-panel"
+			data-capture-target="schedule"
+			tabIndex={-1}
+		>
 			<LoadBoundary
 				ready={!!saved}
 				error={loadError}

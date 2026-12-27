@@ -131,12 +131,16 @@ export function MomentList({
 	moments,
 	formatTime,
 	onPlay,
+	hasAudio = true,
+	newNote,
 	onScreenshot,
 	loadingImage,
 }: {
 	moments: Moment[];
 	formatTime: (at: number) => string;
 	onPlay: (at: number) => void;
+	hasAudio?: boolean;
+	newNote?: string;
 	onScreenshot: (id: string, trigger: HTMLButtonElement) => void;
 	loadingImage: string | null;
 }) {
@@ -153,7 +157,10 @@ export function MomentList({
 				</li>
 			)}
 			{moments.map((moment) => (
-				<li className={`moment-record ${moment.kind}`} key={moment.id}>
+				<li
+					className={`moment-record ${moment.kind}${newNote === moment.id ? " just-saved" : ""}`}
+					key={moment.id}
+				>
 					<div className="moment-meta">
 						<span className="moment-kind">
 							<MomentIcon kind={moment.kind} />
@@ -162,8 +169,12 @@ export function MomentList({
 						<button
 							className="note-time"
 							type="button"
-							title="从此刻回听"
-							aria-label={`从 ${formatTime(moment.anchor_ms)} 回听`}
+							title={hasAudio ? "从此刻回听" : "定位到此刻"}
+							aria-label={
+								hasAudio
+									? `从 ${formatTime(moment.anchor_ms)} 回听`
+									: `定位到 ${formatTime(moment.anchor_ms)}`
+							}
 							onClick={() => onPlay(moment.anchor_ms)}
 						>
 							{formatTime(moment.anchor_ms)}

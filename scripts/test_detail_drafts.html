@@ -1,0 +1,38 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>笔记与草稿 · 合成数据</title>
+<div id="root"></div>
+<aside style="position:fixed;left:6px;bottom:5px;padding:3px;background:white;font:11px system-ui;z-index:2000">
+<button id="quit">模拟完全退出</button><button id="drop">丢失下次保存回执</button><span>关详情后模拟外部变更</span><button id="move">将结束时间提前至 17:08</button>
+<button id="conflict">模拟他人校对首句</button>
+<output id="host">合成数据</output>
+</aside>
+<script type="module">
+import React from 'react';
+import {createRoot} from 'react-dom/client';
+import {mockIPC} from '@tauri-apps/api/mocks';
+import {emit} from '@tauri-apps/api/event';
+import {makeDraftFixture} from './detail_drafts_fixture.mjs';
+import App from '/src/App.tsx';
+window.isTauri=true;
+const fixture=makeDraftFixture();
+mockIPC((command,args)=>{
+ if(command==='quit_after_drafts')document.querySelector('#host').textContent='已触发退出';
+ return fixture.respond(command,args);
+},{shouldMockEvents:true});
+document.querySelector('#quit').onclick=()=>void emit('loppi-quit-request');
+document.querySelector('#drop').onclick=()=>{fixture.dropNext=true};
+document.querySelector('#move').onclick=()=>{
+ fixture.event.ended_ms=fixture.at-60000;
+ fixture.event.revision++;
+ fixture.event.has_moments=false;
+ fixture.rows.splice(1);
+ fixture.moments.length=0;
+ document.querySelector('#host').textContent='重新打开详情核对时间';
+};
+document.querySelector('#conflict').onclick=()=>{
+ fixture.rows[0].revision++;
+ fixture.rows[0].text='其他人校对的首句';
+ document.querySelector('#host').textContent='首句已被其他人校对';
+};
+createRoot(document.getElementById('root')).render(React.createElement(App));
+</script></html>

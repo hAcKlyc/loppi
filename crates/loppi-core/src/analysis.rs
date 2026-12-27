@@ -10,12 +10,12 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::time::{Duration, Instant};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct SpeechRegion {
     pub start_sample: u64,
     pub end_sample: u64,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct VadResult {
     pub segments: Vec<SpeechRegion>,
     pub speech_active: bool,

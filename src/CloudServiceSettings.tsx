@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { CloudProvider, CloudQueue } from "./api";
 import { CloudKeyInput } from "./CloudKeyInput";
 import { Button, Modal } from "./Controls";
+import { queueNote as progressNote } from "./cloud-queue";
 import { recognitionServices } from "./recognition-services";
 import { cloudOperation } from "./setup";
 
@@ -32,6 +33,7 @@ export function CloudServiceSettings({
 	if (operation) status = "配置结果待确认";
 	else if (queue) {
 		if (!queue.configured) status = "未配置";
+		else if (queue.checking) status = "正在核对暂停状态";
 		else if (queue.blocked_reason) {
 			status =
 				queue.blocked_reason === "provider_http_402"
@@ -43,7 +45,8 @@ export function CloudServiceSettings({
 					: "请在智能分析中查看详情。";
 		} else if (queue.paused) {
 			status = "已配置 · 已暂停";
-			queueNote = "录音与云端处理分别控制，请在智能分析中继续。";
+			queueNote =
+				progressNote(queue) || "录音与云端处理分别控制，请在智能分析中继续。";
 		} else if (queue.processing > 0)
 			status = `已配置 · ${queue.processing} 项处理中`;
 		else if (queue.pending > 0) status = `已配置 · ${queue.pending} 项待处理`;
@@ -87,9 +90,9 @@ export function CloudServiceSettings({
 				<Modal title={title} busy={busy} onClose={close}>
 					<p className="schedule-note">
 						{provider === "llm"
-							? "配置后，新截图会发送给 DeepSeek，生成图片摘要和文字转录；事件文字会用于自动整理。"
+							? "配置后，DeepSeek 接收事件文字、时间、来源和主动保存的新截图原图，用于整理事件、生成图片摘要和提取文字。"
 							: "配置后，需要精转的音频会发送给火山引擎进行语音识别。"}
-						验证会连接服务商，可能产生费用。
+						验证会发送测试文字或合成音频。验证和实际使用都可能产生费用。
 					</p>
 					<CloudKeyInput
 						provider={provider}

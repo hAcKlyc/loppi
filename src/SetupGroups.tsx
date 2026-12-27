@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useRef, useState } from "react";
 import { core, type ServiceState, userError } from "./api";
 import { Button, Switch } from "./Controls";
+import { sourceStatus } from "./capture-status";
 import { LoadBoundary } from "./LoadingState";
 import { audioPermissionHelp, desktopPlatform } from "./platform";
 import {
@@ -82,7 +83,7 @@ export function ModelPreparation({
 										: "重新检查"}
 						</Button>
 					)}
-					{models?.error && (
+					{models?.error && models.phase !== "waiting_resources" && (
 						<p className="error" role="alert">
 							{modelErrors[models.error] ?? "组件准备失败，请重试"}
 						</p>
@@ -150,7 +151,7 @@ export function ModelPreparation({
 						</span>
 					</div>
 					<p>组件已包含在应用中，启动时自动检查，无需额外下载。</p>
-					{models?.error && (
+					{models?.error && models.phase !== "waiting_resources" && (
 						<p className="error">
 							{modelErrors[models.error] ?? "组件准备失败，请重试"}
 						</p>
@@ -258,6 +259,9 @@ export function SourcePreparation({
 						const enabled = mic
 							? state?.microphone_enabled
 							: state?.system_enabled;
+						const progress = mic
+							? state?.microphone_progress
+							: state?.system_progress;
 						const ready = mic
 							? privacy?.microphone === 3
 							: systemAudioPrepared(privacy);
@@ -320,7 +324,12 @@ export function SourcePreparation({
 							);
 						}
 						return (
-							<div className="setting-row" key={source}>
+							<div
+								className="setting-row"
+								key={source}
+								data-capture-target={source}
+								tabIndex={-1}
+							>
 								<div>
 									<div className="setting-heading">
 										<strong>{label}</strong>
@@ -337,6 +346,34 @@ export function SourcePreparation({
 															? "已完成授权准备"
 															: readyLabel}
 										</span>
+										{enabled && (!ready || unavailable) && (
+											<Button
+												type="button"
+												tone="quiet"
+												size="compact"
+												disabled={sourceLocked}
+												onClick={() =>
+													void perform(source, () =>
+														invoke(
+															denied || unavailable
+																? "open_privacy_settings"
+																: mic
+																	? "request_microphone_permission"
+																	: "request_system_audio_permission",
+															{ source },
+														),
+													)
+												}
+											>
+												{busy === source
+													? "正在处理…"
+													: denied || unavailable
+														? "打开系统设置"
+														: windows && !mic
+															? "检查电脑声音"
+															: "允许访问"}
+											</Button>
+										)}
 									</div>
 									<p>
 										{mic ? "你和身边的声音" : "会议、课程和电脑播放的声音"}
@@ -348,33 +385,8 @@ export function SourcePreparation({
 											? "；实际可用性以开始录制为准"
 											: ""}
 									</p>
-									{enabled && (!ready || unavailable) && (
-										<Button
-											type="button"
-											tone="quiet"
-											className="source-permission-action"
-											disabled={sourceLocked}
-											onClick={() =>
-												void perform(source, () =>
-													invoke(
-														denied || unavailable
-															? "open_privacy_settings"
-															: mic
-																? "request_microphone_permission"
-																: "request_system_audio_permission",
-														{ source },
-													),
-												)
-											}
-										>
-											{busy === source
-												? "正在处理…"
-												: denied || unavailable
-													? "打开系统设置"
-													: windows && !mic
-														? "检查电脑声音"
-														: "允许访问"}
-										</Button>
+									{enabled && sourceStatus(progress) && (
+										<p>{sourceStatus(progress)}</p>
 									)}
 								</div>
 								<Switch

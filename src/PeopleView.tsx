@@ -11,6 +11,7 @@ type Mutation = (
 	success: string,
 ) => Promise<boolean>;
 type PeopleViewProps = {
+	onPeopleActive?: (active: boolean) => void;
 	people: Person[];
 	ready?: boolean;
 	loadError?: string;
@@ -21,6 +22,12 @@ type PeopleViewProps = {
 
 export function PeopleView(props: PeopleViewProps) {
 	const [tab, setTab] = useState<"people" | "vocabulary">("people");
+	const onPeopleActive = props.onPeopleActive;
+	useEffect(() => {
+		if (tab !== "people") return;
+		onPeopleActive?.(true);
+		return () => onPeopleActive?.(false);
+	}, [tab, onPeopleActive]);
 	return (
 		<section className="page-container people-page">
 			<header className="library-heading" data-tauri-drag-region>
@@ -50,6 +57,8 @@ export function PeopleView(props: PeopleViewProps) {
 	);
 }
 
+type RenameDraft = { id: string; name: string; revision: Person["revision"] };
+
 function PeopleContent({
 	people,
 	ready = true,
@@ -67,16 +76,32 @@ function PeopleContent({
 }) {
 	const [selected, setSelected] = useState<string | null>(null);
 	const [creating, setCreating] = useState(false);
+	// Directory invalidation may temporarily remove PersonDetail. Keep the
+	// user input and the original optimistic revision outside that projection.
+	const [draft, setDraft] = useState<RenameDraft | null>(null);
 	const person = people.find((p) => p.id === selected);
 	return (
 		<div className="people-content">
+			{person && loadError && (
+				<div role="alert" className="detail-load-error">
+					<span>{loadError}</span>
+					<Button type="button" tone="quiet" onClick={onRetry}>
+						重试
+					</Button>
+				</div>
+			)}
 			{person ? (
 				<PersonDetail
 					key={person.id}
 					person={person}
 					busy={busy}
 					onMutate={onMutate}
-					onBack={() => setSelected(null)}
+					draft={draft?.id === person.id ? draft : null}
+					setDraft={setDraft}
+					onBack={() => {
+						setSelected(null);
+						setDraft(null);
+					}}
 				/>
 			) : (
 				<>
@@ -109,7 +134,10 @@ function PeopleContent({
 									type="button"
 									className="people-list-row"
 									key={p.id}
-									onClick={() => setSelected(p.id)}
+									onClick={() => {
+										setSelected(p.id);
+										setDraft(null);
+									}}
 								>
 									<span className="person-avatar">
 										{Array.from(p.display_name)[0]}
@@ -212,6 +240,8 @@ function CreatePerson({
 }
 
 function PersonDetail({
+	draft,
+	setDraft,
 	person,
 	busy,
 	onMutate,
@@ -221,9 +251,12 @@ function PersonDetail({
 	busy: boolean;
 	onMutate: Mutation;
 	onBack: () => void;
+	draft: RenameDraft | null;
+	setDraft: (draft: RenameDraft | null) => void;
 }) {
-	const [editing, setEditing] = useState(false);
-	const [name, setName] = useState(person.display_name);
+	const editing = draft !== null;
+	const name = draft?.name ?? person.display_name;
+	const deleteRevision = useRef(person.revision);
 	const [samples, setSamples] = useState<VoiceSample[] | null>(null);
 	const [loadError, setLoadError] = useState("");
 	const [error, setError] = useState("");
@@ -291,9 +324,9 @@ function PersonDetail({
 		}
 	}, [editing]);
 	const rename = async () => {
-		if (submitting.current || !name.trim()) return;
+		if (!draft || submitting.current || !name.trim()) return;
 		if (name.trim() === person.display_name) {
-			setEditing(false);
+			setDraft(null);
 			return;
 		}
 		submitting.current = true;
@@ -305,13 +338,13 @@ function PersonDetail({
 						type: "rename_person",
 						person_id: person.id,
 						display_name: name.trim(),
-						expected_revision: person.revision,
+						expected_revision: draft.revision,
 					},
 					"姓名已更新",
 				)
 			)
-				setEditing(false);
-			else setError("姓名未保存，请重试");
+				setDraft(null);
+			else setError("姓名未保存。若资料已更新，请取消并核对后重新编辑。");
 		} finally {
 			submitting.current = false;
 		}
@@ -351,9 +384,9 @@ function PersonDetail({
 								value={name}
 								maxLength={80}
 								disabled={busy}
-								onChange={(e) => setName(e.target.value)}
+								onChange={(e) => setDraft({ ...draft, name: e.target.value })}
 								onKeyDown={(e) => {
-									if (e.key === "Escape" && !busy) setEditing(false);
+									if (e.key === "Escape" && !busy) setDraft(null);
 								}}
 							/>
 							<Button
@@ -367,7 +400,7 @@ function PersonDetail({
 								type="button"
 								className="text-action"
 								disabled={busy}
-								onClick={() => setEditing(false)}
+								onClick={() => setDraft(null)}
 							>
 								取消
 							</button>
@@ -379,8 +412,11 @@ function PersonDetail({
 							aria-label={`修改${person.display_name}的姓名`}
 							disabled={busy}
 							onClick={() => {
-								setName(person.display_name);
-								setEditing(true);
+								setDraft({
+									id: person.id,
+									name: person.display_name,
+									revision: person.revision,
+								});
 								setError("");
 							}}
 						>
@@ -401,6 +437,7 @@ function PersonDetail({
 					className="text-action destructive button-with-icon"
 					disabled={busy}
 					onClick={() => {
+						deleteRevision.current = person.revision;
 						setConfirm("person");
 						setError("");
 					}}
@@ -544,7 +581,7 @@ function PersonDetail({
 											? {
 													type: "delete_person",
 													person_id: person.id,
-													expected_revision: person.revision,
+													expected_revision: deleteRevision.current,
 												}
 											: {
 													type: "remove_voice_sample",

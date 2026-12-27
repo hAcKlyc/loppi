@@ -1,5 +1,6 @@
 export type UsageSeries = {
 	requests: number;
+	submissions?: number;
 	count: number;
 	input_tokens: number;
 	output_tokens: number;

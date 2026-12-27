@@ -4,12 +4,24 @@ import { Button } from "./Controls";
 import { cloudOperation, confirmCloud, saveCloud } from "./setup";
 
 const SAVED_MASK = "••••••••••••";
+
+// Provider and transport messages may echo input. Only show mapped codes.
+function validationError(error: unknown) {
+	const code = /^([a-z_0-9]+):/.exec(
+		error instanceof Error ? error.message : String(error),
+	)?.[1];
+	const fallback = "验证未通过，请检查密钥或网络后重试";
+	if (!code) return fallback;
+	const safe = userError(`${code}:`);
+	return safe === `${code}:` ? fallback : safe;
+}
 export function CloudKeyInput({
 	provider,
 	configured,
 	onRefresh,
 	onActivity,
 	onSaved,
+	onDirty,
 	onCancel,
 	compact = false,
 }: {
@@ -18,6 +30,7 @@ export function CloudKeyInput({
 	onRefresh: () => Promise<void>;
 	onActivity?: (busy: boolean) => void;
 	onSaved?: () => void;
+	onDirty?: (dirty: boolean) => void;
 	onCancel?: () => void;
 	compact?: boolean;
 }) {
@@ -27,6 +40,11 @@ export function CloudKeyInput({
 	const [uncertain, setUncertain] = useState(!!cloudOperation(provider));
 	const pending = useRef(false);
 	const id = useId();
+	const dirty = Boolean(draft?.trim()) && !saving && !uncertain;
+	useEffect(() => {
+		onDirty?.(dirty);
+		return () => onDirty?.(false);
+	}, [onDirty, dirty]);
 	useEffect(() => {
 		onActivity?.(saving || uncertain);
 		return () => onActivity?.(false);
@@ -46,12 +64,14 @@ export function CloudKeyInput({
 			} else if (result === "pending") setError("验证仍在进行，请稍后再次确认");
 			else {
 				setUncertain(false);
-				setError(
-					"上次结果未确认，请核对已保存状态；需要时主动重新验证，可能产生费用",
-				);
+				setError("上次结果未确认，请核对已保存状态。再次验证可能产生费用");
 			}
 		} catch (e) {
-			setError(userError(e));
+			setError(
+				cloudOperation(provider)
+					? "暂时无法核对，请稍后重试"
+					: validationError(e),
+			);
 			setUncertain(!!cloudOperation(provider));
 		} finally {
 			try {
@@ -70,9 +90,8 @@ export function CloudKeyInput({
 			}
 		}
 	};
-	const commit = async (retry = false) => {
-		if (draft === null || pending.current || uncertain || (error && !retry))
-			return;
+	const commit = async () => {
+		if (draft === null || pending.current || uncertain) return;
 		const key = draft.trim();
 		if (!key) {
 			setDraft(null);
@@ -92,7 +111,7 @@ export function CloudKeyInput({
 			setError(
 				cloudOperation(provider)
 					? "验证结果待确认，请先查询上次结果"
-					: `${userError(e)}${configured ? " · 原配置仍保留" : ""}`,
+					: `${validationError(e)}${configured ? " · 原配置仍保留" : ""}`,
 			);
 		} finally {
 			try {
@@ -144,67 +163,82 @@ export function CloudKeyInput({
 					onFocus={(e) => {
 						if (draft === null && configured) e.currentTarget.select();
 					}}
+					onBlur={() => {
+						if (!draft?.trim()) setDraft(null);
+					}}
 					onChange={(e) => {
 						setDraft(e.target.value.replace(/•/g, ""));
 						setError("");
 					}}
 					onKeyDown={(e) => {
-						if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+						if (e.key === "Enter" && !e.nativeEvent.isComposing)
 							e.preventDefault();
-							if (compact) e.currentTarget.blur();
-							else void commit(true);
-						}
-						if (e.key === "Escape") {
+						if (e.key === "Escape" && !e.nativeEvent.isComposing) {
 							setDraft(null);
 							setError("");
 						}
 					}}
-					onBlur={compact ? () => void commit() : undefined}
 				/>
-				{compact && (
-					<span className="setup-key-state" aria-hidden="true">
+				{compact && !uncertain && (
+					<Button
+						type="button"
+						tone="secondary"
+						size="compact"
+						disabled={saving || !draft?.trim() || configured === undefined}
+						onClick={() => void commit()}
+					>
 						{saving
 							? "验证中…"
-							: configured && draft === null && !error && !uncertain
-								? "✓"
-								: ""}
-					</span>
+							: error && draft?.trim()
+								? "重新验证"
+								: "验证并保存"}
+					</Button>
+				)}
+				{uncertain && (
+					<Button
+						type="button"
+						tone="quiet"
+						disabled={saving}
+						onClick={() => void confirm()}
+					>
+						{saving ? "核对中…" : "核对上次结果"}
+					</Button>
 				)}
 			</div>
-			<span
-				id={`${id}-status`}
-				className={`cloud-key-feedback${error ? " error" : ""}${compact && !error ? " setup-visually-hidden" : ""}`}
-				aria-live="polite"
-			>
-				{saving
-					? "正在验证或确认…"
-					: error ||
-						(configured && draft === null
-							? "已保存 · 选中后输入可替换"
-							: compact
-								? "按回车或离开输入框后验证"
-								: "输入新密钥后，点击验证并保存")}
-			</span>
-			{uncertain && (
-				<Button
-					type="button"
-					tone="quiet"
-					disabled={saving}
-					onClick={() => void confirm()}
+			<div className="cloud-key-result">
+				<span
+					id={`${id}-status`}
+					className={`cloud-key-feedback${error ? " error" : ""}${configured && !dirty && !error && !uncertain ? " is-saved" : ""}`}
+					aria-live="polite"
 				>
-					确认上次结果
-				</Button>
-			)}
-			{compact && error && !uncertain && draft && (
-				<Button
-					type="button"
-					tone="quiet"
-					disabled={saving}
-					onClick={() => void commit(true)}
-				>
-					重新验证
-				</Button>
-			)}
+					{saving
+						? uncertain
+							? "正在核对上次结果…"
+							: "正在验证…"
+						: error ||
+							(uncertain
+								? "验证结果待确认"
+								: dirty
+									? "未保存"
+									: configured
+										? "已保存 · 选中后输入可替换"
+										: compact
+											? "未配置"
+											: "输入新密钥后，点击验证并保存")}
+				</span>
+				{compact && configured && dirty && (
+					<button
+						type="button"
+						className="setup-text-button"
+						onClick={() => {
+							setDraft(null);
+							setError("");
+						}}
+					>
+						放弃更改，使用原配置
+					</button>
+				)}
+			</div>
 			{!compact && (
 				<div className="modal-actions">
 					<Button
@@ -220,7 +254,7 @@ export function CloudKeyInput({
 							type="button"
 							tone="primary"
 							disabled={saving || !draft?.trim()}
-							onClick={() => void commit(true)}
+							onClick={() => void commit()}
 						>
 							{saving ? "正在验证…" : "验证并保存"}
 						</Button>

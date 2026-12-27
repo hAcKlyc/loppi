@@ -188,7 +188,8 @@ pub(super) fn apply(
             .map_err(|_| "invalid_fit_event_source")?;
         let mask = source_mask(sources);
         let title = event["title"].as_str().ok_or("invalid_fit_schema")?;
-        validate_title(title)?;
+        // A malformed proposal is a model error, never a disk outage.
+        validate_title(title).map_err(|_| "invalid_fit_schema")?;
         let existing = match event.get("event_id") {
             None | Some(Value::Null) => None,
             Some(Value::String(id)) => Some(id.as_str()),
@@ -289,7 +290,9 @@ pub(super) fn apply(
     }
     // Check the final event set after all explicit edits, not intermediate overlaps.
     for (id, start, end, mask, _) in &published {
-        ensure_nonoverlap(tx, *start, *end, *mask, Some(id))?;
+        if !fit_nonoverlap(tx, *start, *end, *mask, Some(id))? {
+            return Err("invalid_fit_boundary_overlap".into());
+        }
     }
     for (id, start, end, mask, _) in &published {
         for p in old.iter().filter(|p| {

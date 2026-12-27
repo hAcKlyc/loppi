@@ -53,6 +53,8 @@ fn callback_stalled(last_callback_at: Instant, now: Instant) -> bool {
 enum Device {
     Microphone(Microphone),
     System(SystemAudio, AudioReceiver),
+    #[cfg(test)]
+    Synthetic(AudioReceiver),
 }
 
 impl Device {
@@ -70,6 +72,8 @@ impl Device {
         match self {
             Self::Microphone(device) => &mut device.receiver,
             Self::System(_, receiver) => receiver,
+            #[cfg(test)]
+            Self::Synthetic(receiver) => receiver,
         }
     }
 
@@ -82,6 +86,8 @@ impl Device {
                 )
             }),
             Self::System(device, _) => device.error(),
+            #[cfg(test)]
+            Self::Synthetic(_) => None,
         }
     }
 
@@ -89,6 +95,8 @@ impl Device {
         match self {
             Self::Microphone(device) => device.dropped_packets.load(Ordering::Relaxed),
             Self::System(device, _) => device.dropped.load(Ordering::Relaxed),
+            #[cfg(test)]
+            Self::Synthetic(receiver) => u64::from(receiver.overflowed()),
         }
     }
 }
@@ -117,9 +125,7 @@ struct Assembler<F: FnMut(SealInput) -> Result<(), String>> {
 
 impl<F: FnMut(SealInput) -> Result<(), String>> Assembler<F> {
     fn push(&mut self, samples: &[f32], sample_start_ms: i64) -> Result<(), String> {
-        if self.last_packet_end_ms.is_none()
-            && sample_start_ms.saturating_sub(self.session_started_ms) > 250
-        {
+        if self.last_packet_end_ms.is_none() && sample_start_ms > self.session_started_ms {
             (self.persist)(SealInput::Gap(RecordGap {
                 source: self.source,
                 started_ms: self.session_started_ms,
@@ -151,9 +157,17 @@ impl<F: FnMut(SealInput) -> Result<(), String>> Assembler<F> {
         self.last_packet_end_ms =
             Some(sample_start_ms.saturating_add(samples.len() as i64 * 1000 / RATE as i64));
         let mut consumed = 0;
+        // Only carry an endpoint within this callback. Truncating the packet
+        // timestamp and the elapsed frames separately can otherwise put the
+        // next block 1 ms inside its predecessor, then leave a phantom hole.
+        let mut sealed_end = None;
         while consumed < samples.len() {
             if self.started_ms.is_none() {
-                self.started_ms = Some(sample_start_ms + consumed as i64 * 1000 / RATE as i64);
+                let start = sample_start_ms + consumed as i64 * 1000 / RATE as i64;
+                self.started_ms = Some(match sealed_end {
+                    Some(end) if start.checked_add(1) == Some(end) => end,
+                    _ => start,
+                });
             }
             let available = BLOCK_FRAMES - self.samples.len();
             let take = available.min(samples.len() - consumed);
@@ -161,6 +175,9 @@ impl<F: FnMut(SealInput) -> Result<(), String>> Assembler<F> {
                 .extend_from_slice(&samples[consumed..consumed + take]);
             consumed += take;
             if self.samples.len() == BLOCK_FRAMES {
+                sealed_end = self
+                    .started_ms
+                    .map(|start| start + BLOCK_FRAMES as i64 * 1000 / RATE as i64);
                 self.seal()?;
             }
         }
@@ -433,9 +450,12 @@ fn consume_source(
     // A wall-clock adjustment must not move later samples before earlier ones.
     // The first callback anchors this source session; subsequent coordinates
     // are derived only from callback monotonic time.
+    let metrics = device.receiver().metrics();
     let mut previous_packet_at: Option<Instant> = None;
     let mut last_callback_at = Instant::now();
-    while !stop.load(Ordering::Acquire) && deadline.is_none_or(|at| Instant::now() < at) {
+    while device.receiver().overflowed()
+        || (!stop.load(Ordering::Acquire) && deadline.is_none_or(|at| Instant::now() < at))
+    {
         let wait = deadline
             .map(|at| at.saturating_duration_since(Instant::now()))
             .unwrap_or(Duration::from_millis(250))
@@ -443,7 +463,7 @@ fn consume_source(
         match device.receiver().recv_timeout(wait) {
             Ok(packet) => {
                 last_callback_at = Instant::now();
-                if device.dropped() != 0 {
+                if device.dropped() != 0 && !device.receiver().overflowed() {
                     assembler.seal()?;
                     return Err("audio callback queue overflowed; source stopped".to_owned());
                 }
@@ -493,8 +513,10 @@ fn consume_source(
                 } else {
                     assembler.push(mono, start_ms)?;
                 }
+                metrics.accepted(frames);
                 device.receiver().recycle(packet);
             }
+            Err(mpsc::RecvTimeoutError::Disconnected) if device.receiver().overflowed() => break,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 assembler.seal()?;
                 return Err("audio callback stream disconnected".to_owned());
@@ -518,6 +540,9 @@ fn consume_source(
         assembler.push(&resampler.resample(&[], true), final_start)?;
     }
     assembler.seal()?;
+    if device.receiver().overflowed() {
+        return Err("audio callback queue overflowed; source stopped".to_owned());
+    }
     Ok(RecordResult {
         blocks: assembler.blocks,
         frames: assembler.captured_frames,
@@ -528,6 +553,87 @@ fn consume_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_simultaneous_pause_and_overflow_seals_only_the_pre_loss_prefix() {
+        let clock = ClockAnchor::now().unwrap();
+        let (mut tx, rx) = capture::channel(RATE as u32, 1).unwrap();
+        let metrics = tx.metrics();
+        let data = [0.; 128];
+        std::thread::sleep(Duration::from_millis(25));
+        // Timestamps identify the exact first sample and prove that a
+        // callback cannot bridge the initial sub-250 ms startup gap.
+        for n in 0..750 {
+            let captured = clock.monotonic_ns + 20_000_000 + n * 128 * 1_000_000_000 / RATE as i64;
+            assert!(tx.enqueue(&data, RATE as u32, 1, Some(captured), |v| v));
+        }
+        assert!(!tx.enqueue(&data, RATE as u32, 1, None, |v| v));
+        let mut saved = Vec::new();
+        let mut gaps = Vec::new();
+        let result = consume_source(
+            Device::Synthetic(rx),
+            AudioSource::Microphone,
+            None,
+            &AtomicBool::new(true),
+            clock,
+            |input| {
+                match input {
+                    SealInput::Block(b) => saved.push(b.record),
+                    SealInput::Gap(g) => gaps.push(g),
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(
+            result.err().as_deref(),
+            Some("audio callback queue overflowed; source stopped")
+        );
+        assert_eq!(metrics.view().first_lost_frame, Some(96_000));
+        assert_eq!(metrics.view().accepted_frames, 96_000);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].frames, 96_000);
+        assert_eq!(saved[0].decision, Retention::DiscardDigitalSilence.code());
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].ended_ms - gaps[0].started_ms, 20);
+    }
+
+    #[test]
+    fn split_packet_preserves_frame_boundaries_without_filling_gaps() {
+        for (offset, expected) in [(0, 6000), (2, 6001), (-1, 5998)] {
+            let mut blocks = Vec::new();
+            let mut assembler = Assembler {
+                source: AudioSource::Microphone,
+                persist: |input| {
+                    if let SealInput::Block(block) = input {
+                        blocks.push(block.record);
+                    }
+                    Ok(())
+                },
+                started_ms: None,
+                samples: Vec::new(),
+                blocks: 0,
+                frames: 0,
+                captured_frames: 0,
+                last_packet_end_ms: None,
+                session_started_ms: 1000,
+            };
+            // The last 64 frames take 1.333 ms. 4998 + 1 would put
+            // the next block at 4999 ms instead of 5000 ms.
+            assembler.push(&vec![0.0; BLOCK_FRAMES - 64], 1000).unwrap();
+            assembler.push(&[0.0; 128], 5998 + offset).unwrap();
+            assembler
+                .push(&vec![0.0; BLOCK_FRAMES - 64], 6001 + offset)
+                .unwrap();
+            assembler.push(&[0.0; 64], 11001 + offset).unwrap();
+            assembler.seal().unwrap();
+            assert_eq!(blocks[0].ended_ms, 6000);
+            assert_eq!(blocks[1].started_ms, expected);
+            assert_eq!(blocks[1].sample_start, BLOCK_FRAMES as u64);
+            assert_eq!(blocks[1].ended_ms, expected + 5000);
+            // A new callback has its own clock, even across a one-ms gap.
+            assert_eq!(blocks[2].started_ms, 11001 + offset);
+        }
+    }
 
     #[test]
     fn absent_callbacks_leave_a_time_gap_without_inventing_recorded_audio() {

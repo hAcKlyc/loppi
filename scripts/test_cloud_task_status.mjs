@@ -37,10 +37,10 @@ test('queued retries expose credential and transport failures instead of looking
   assert.match(taskStatus({state,error_code:'keychain_read_-25308'}), /重新打开 loppi/);
   assert.match(taskStatus({state,error_code:'credential_read_1168'}), /本机安全存储/);
  }
- assert.equal(taskStatus({state:'pending',error_code:'provider_transport'}),'等待重试 · 云端服务异常');
- assert.equal(taskStatus({state:'pending',error_code:'provider_http_429'}),'等待重试 · 服务繁忙，请稍后重试');
+ assert.equal(taskStatus({state:'pending',error_code:'provider_transport'}),'将自动重试 · 云端服务异常');
+ assert.equal(taskStatus({state:'pending',error_code:'provider_http_429'}),'将自动重试 · 服务繁忙，请稍后重试');
  assert.equal(taskStatus({state:'pending',error_code:null}),'等待处理');
- assert.equal(taskStatus({state:'submitted',error_code:null}),'等待识别结果');
+ assert.equal(taskStatus({state:'submitted',error_code:null}),'正在找回结果');
 });
 
 test('only rejected ASR results offer an explicit paid recognition', async () => {
@@ -112,4 +112,68 @@ test('completed partial results distinguish empty audio and cropped text, with l
   assert.equal(processingLabel('transcribing',{empty:2,boundary_clipped:false}),'精转中');
   assert.equal(processingLabel('partial_asr_failed'),'部分精转失败 · 已完成文字保留');
  } finally {await server.close();}
+});
+
+test('lost pause acknowledgement keeps original id, rejects toggles and merges the newest state', async () => {
+ const {QueueIntents,queueNote}=await import('../src/cloud-queue.ts');
+ const intents=new QueueIntents();
+ const requests=[];
+ const queue=(revision,paused)=>({provider:'llm',paused,progress:{revision,in_flight:true,oldest_wait_ms:null}});
+ const send=async(request,id)=>{
+  requests.push({request,id});
+  if(requests.length===1)throw Error('core_transport: receipt lost');
+  return {type:'cloud_status',queues:[queue(11,true)]};
+ };
+ const pause={type:'set_cloud_paused',provider:'llm',paused:true,expected_revision:10};
+ assert.equal(await intents.set(send,pause),undefined);
+ assert.equal(queueNote(intents.merge([],[queue(10,false)])[0]),'正在核对暂停状态');
+ const result=await intents.read(send);
+ assert.deepEqual(requests[0],requests[1]);
+ assert.equal(requests[2].request.type,'cloud_status');
+ assert.match(queueNote(result[0]),/新请求已暂停.*1.*可能产生费用/);
+ assert.equal(intents.merge(result,[queue(10,false)])[0].paused,true);
+ assert.equal(intents.merge([queue(12,false)],result)[0].paused,false);
+});
+
+test('pause with a committed receipt and failed status read keeps its ID until confirmed', async () => {
+ const {QueueIntents,queueNote}=await import('../src/cloud-queue.ts');
+ const pause={type:'set_cloud_paused',provider:'llm',paused:true,expected_revision:10};
+ for(const code of ['cloud_pause_unconfirmed','read_busy','query_timeout','query_failed','db_locked']){
+  const intents=new QueueIntents();
+  const writes=[];
+  const queue={provider:'llm',paused:true,progress:{revision:11,oldest_wait_ms:null}};
+  const send=async(request,id)=>{
+   if(request.type==='set_cloud_paused'){
+    writes.push({request,id});
+    if(writes.length===1)throw Error(code+': status read failed');
+   }
+   return {type:'cloud_status',queues:[queue]};
+  };
+  assert.equal(await intents.set(send,pause),undefined);
+  assert.equal(queueNote(intents.merge([],[queue])[0]),'正在核对暂停状态');
+  const result=await intents.read(send);
+  assert.equal(writes.length,2);
+  assert.ok(writes[0].id);
+  assert.deepEqual(writes[0],writes[1]);
+  assert.equal(intents.merge([],result)[0].checking,false);
+  await intents.read(send);
+  assert.equal(writes.length,2);
+ }
+});
+
+test('explicit pause revision conflict reads the latest state and never replays the stale intent', async () => {
+ const {QueueIntents}=await import('../src/cloud-queue.ts');
+ const intents=new QueueIntents();
+ const requests=[];
+ const queue={provider:'llm',paused:false,progress:{revision:12}};
+ const send=async(request)=>{
+  requests.push(request.type);
+  if(request.type==='set_cloud_paused')throw Error('cloud_revision_conflict: queue state changed');
+  return {type:'cloud_status',queues:[queue]};
+ };
+ const result=await intents.set(send,{type:'set_cloud_paused',provider:'llm',paused:true,expected_revision:10});
+ assert.equal(intents.merge([],result)[0].checking,false);
+ assert.equal(result[0].paused,false);
+ await intents.read(send);
+ assert.deepEqual(requests,['set_cloud_paused','cloud_status','cloud_status']);
 });

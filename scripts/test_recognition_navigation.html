@@ -58,6 +58,7 @@ window.runRegression=async()=>{
    await click(button(title+'设置'));
    const row=document.querySelector(`[data-cloud-provider="${provider}"]`),main=document.querySelector('main');
    check(document.activeElement===row,'目标行获得键盘焦点');
+   check(getComputedStyle(row).outlineStyle==='none','跳转后不应给整行绘制焦点框');
    check(document.getElementById(row.getAttribute('aria-labelledby')).textContent===title,'标题一致');
    check(document.getElementById(row.getAttribute('aria-describedby')).textContent===description,'说明一致');
    check(!document.querySelector('dialog[open],input[type=password]'),'直达不会打开密钥');
@@ -68,6 +69,11 @@ window.runRegression=async()=>{
   check(!requests.slice(before).some(r=>['configure_cloud','cloud_configuration_receipt','set_cloud_paused'].includes(r.type)),'导航无付费或队列写入');
   await click(button('时间线'));await click(button('设置'));
   check(!document.activeElement?.dataset.cloudProvider,'普通设置入口清除定位目标');
+  for(const target of ['microphone','system','schedule']){
+   const row=document.querySelector(`[data-capture-target="${target}"]`);
+   row.focus({preventScroll:true});
+   check(document.activeElement===row&&getComputedStyle(row).outlineStyle==='none','声源和定时计划可定位且不显示整行焦点框');
+  }
   await click(button('智能分析'));
   result.textContent=`PASS · ${checked} 项 · ${scenario}`;
   return{passed:checked,scenario};

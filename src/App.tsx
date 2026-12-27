@@ -1,17 +1,21 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useRef,
+	useState,
+} from "react";
 import { AgentAccess } from "./AgentAccess";
 import {
 	type CloudProvider,
 	type CloudQueue,
 	type CloudTask,
-	cleanupResult,
 	core,
 	dayBounds,
 	isEventStale,
 	type Moment,
-	type Person,
 	type ReviewItem,
 	type ServiceState,
 	type Sources,
@@ -24,12 +28,30 @@ import wordmark from "./assets/brand/wordmark.svg";
 import appIcon from "./assets/rabbit/app-icon-square.png";
 import { CaptureStatus, useCaptureControl } from "./CaptureStatus";
 import { Button, Field, Modal } from "./Controls";
+import type { CaptureTarget } from "./capture-status";
+import { QueueIntents } from "./cloud-queue";
 import { DetailDrawer } from "./DetailDrawer";
+import { DraftDialogs, useDraftControls } from "./DraftControls";
+import {
+	contains,
+	type DetailDraft,
+	draftHidden,
+	draftMatches,
+	getDrafts,
+	intersectsCleanup,
+	locationItem,
+	onCleanup,
+	type ReturnPoint,
+	sameSource,
+	verifyDrafts,
+} from "./detail-drafts";
 import { type EntrySnapshot, getEntrySnapshot } from "./entry-api";
 import { PeopleView } from "./PeopleView";
 import { desktopPlatform } from "./platform";
+import type { DetailHit } from "./TimelineSearch";
 import { TimelineView } from "./TimelineView";
 import { adjacentRecordedDay, monthBoundaries } from "./timeline-view";
+import { usePeople } from "./usePeople";
 import { QueueView, SettingsView } from "./WorkspaceViews";
 import "./App.css";
 import "./analysis.css";
@@ -39,6 +61,7 @@ import { OnboardingView } from "./OnboardingView";
 import { RestartUpdate } from "./SoftwareUpdate";
 import type { ModelState, PrivacyStatus } from "./setup";
 import { useAppUpdate } from "./useAppUpdate";
+import { useCleanupReceipts } from "./useCleanupReceipts";
 import type { WorkflowSection } from "./WorkflowSettings";
 
 type Page =
@@ -52,26 +75,6 @@ type EventForm = { mode: "create" | "edit"; item?: TimelineItem };
 type EventTool = { item: TimelineItem; mode: "split" | "merge" | "delete" };
 type DataAction = { kind: "export" | "cleanup"; item: TimelineItem };
 
-const cleanupNotificationsKey = "loppi.pendingCleanupNotifications";
-type CleanupWatch = { token: string; announced: boolean };
-
-function pendingCleanupNotifications(): CleanupWatch[] {
-	try {
-		const saved: unknown = JSON.parse(
-			window.localStorage.getItem(cleanupNotificationsKey) ?? "[]",
-		);
-		return Array.isArray(saved)
-			? saved.filter(
-					(value): value is CleanupWatch =>
-						typeof value?.token === "string" &&
-						typeof value.announced === "boolean",
-				)
-			: [];
-	} catch {
-		return [];
-	}
-}
-
 function localInput(timestamp: number): string {
 	const d = new Date(timestamp);
 	return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}T${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
@@ -83,13 +86,23 @@ function errorText(error: unknown): string {
 
 function App() {
 	const update = useAppUpdate();
+	const draftControl = useDraftControls();
+	const [returnPoint, setReturnPoint] = useState<ReturnPoint>();
+	const currentPosition = useRef<number | undefined>(undefined);
+	const rememberPosition = useCallback((at: number) => {
+		currentPosition.current = at;
+	}, []);
 	const [page, setPage] = useState<Page>("timeline");
 	const [analysisEntrySection, setAnalysisEntrySection] =
 		useState<WorkflowSection>();
 	const [settingsProvider, setSettingsProvider] =
 		useState<CloudProvider | null>(null);
+	const [captureTarget, setCaptureTarget] = useState<{ row: CaptureTarget }>();
 	useEffect(() => {
-		if (page !== "settings") setSettingsProvider(null);
+		if (page !== "settings") {
+			setSettingsProvider(null);
+			setCaptureTarget(undefined);
+		}
 	}, [page]);
 	const [setupCompleted, setSetupCompleted] = useState<boolean | null>(null);
 	const [setupError, setSetupError] = useState("");
@@ -132,16 +145,34 @@ function App() {
 	const [privacy, setPrivacy] = useState<PrivacyStatus | null>(null);
 	const [loginStatus, setLoginStatus] = useState<number | null>(null);
 	const [queues, setQueues] = useState<CloudQueue[]>([]);
+	const queueIntents = useRef(new QueueIntents());
+	const latestQueues = useRef<CloudQueue[]>([]);
+	// Polls and mutation receipts can arrive out of order. Keep the toast
+	// and rendered controls on the same revision, even before React commits.
+	const mergeQueues = useCallback((incoming?: CloudQueue[]) => {
+		const previous = latestQueues.current;
+		const merged = queueIntents.current.merge(previous, incoming ?? previous);
+		latestQueues.current = merged;
+		setQueues(merged);
+		return merged;
+	}, []);
 	const [tasks, setTasks] = useState<CloudTask[]>([]);
 	const [reviews, setReviews] = useState<ReviewItem[]>([]);
-	const [people, setPeople] = useState<Person[]>([]);
+	const [libraryActive, setLibraryActive] = useState(false);
+	const [pickerActive, setPickerActive] = useState(false);
+	const [localCleanup, setLocalCleanup] = useState(0);
+	// An unavailable status carries no new evidence of a cleanup.
+	const lastGeneration = useRef(0);
+	const cleanupGeneration = state?.cleanup_generation ?? lastGeneration.current;
+	useEffect(() => {
+		lastGeneration.current = cleanupGeneration;
+	}, [cleanupGeneration]);
+	const cleanupKey = `${cleanupGeneration}-${localCleanup}`;
 	const [contextReady, setContextReady] = useState({
 		queues: false,
-		people: false,
 	});
 	const [contextErrors, setContextErrors] = useState({
 		queues: "",
-		people: "",
 		models: "",
 		privacy: "",
 		login: "",
@@ -155,8 +186,16 @@ function App() {
 	const [selection, setSelection] = useState<{
 		item: TimelineItem;
 		initialAt?: number;
+		hit?: DetailHit;
+		restore?: ReturnPoint;
+		draftKey?: string;
 	} | null>(null);
 	const selected = selection?.item ?? null;
+	const directory = usePeople(
+		(page === "people" && libraryActive) || (!!selected && pickerActive),
+		cleanupKey,
+		models?.speaker_phase,
+	);
 	const [form, setForm] = useState<EventForm | null>(null);
 	const eventSubmission = useRef<{ id: string; key: string } | null>(null);
 	const [tool, setTool] = useState<EventTool | null>(null);
@@ -171,8 +210,6 @@ function App() {
 	const [sources, setSources] = useState<Sources>("both");
 	const [dialogError, setDialogError] = useState("");
 	const [toast, setToast] = useState<string | null>(null);
-	const [cleanupJobs, setCleanupJobs] = useState(pendingCleanupNotifications);
-	const cleanupJobsRef = useRef(cleanupJobs);
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState(false);
 	const [commentOpen, setCommentOpen] = useState(false);
@@ -225,6 +262,7 @@ function App() {
 		if (nextDay === selectedDay.current) return;
 		const previous = new Date(selectedDay.current);
 		selectedDay.current = nextDay;
+		setReturnPoint(undefined);
 		++timelineRequest.current;
 		setAdjacentDays(null);
 		// Month navigation survives a day change; it is not day-content state.
@@ -246,13 +284,47 @@ function App() {
 		setDate(next);
 	}, []);
 
+	const openDraft = (draft: DetailDraft, item: TimelineItem) => {
+		setDataAction(null);
+		setReturnPoint(undefined);
+		setForm(null);
+		setTool(null);
+		setCommentOpen(false);
+		selectDate(new Date(draft.at));
+		setPage("timeline");
+		currentPosition.current = draft.at;
+		setSelection({ item, initialAt: draft.at, draftKey: draft.key });
+	};
+	const locateDraft = (draft: DetailDraft) => {
+		const target = items.find(
+			(i) => contains(i, draft.at) && sameSource(i.sources, draft.item.sources),
+		);
+		if (target) openDraft(draft, target);
+		else draftControl.setMode("list");
+	};
+	const restoreDetail = async (point: ReturnPoint) => {
+		let removed = false;
+		const unsubscribe = onCleanup((ranges) => {
+			removed ||= intersectsCleanup(point.item, ranges);
+		});
+		const verified = await verifyDrafts(true);
+		unsubscribe();
+		if (!verified || removed) return;
+		setDataAction(null);
+		setReturnPoint(undefined);
+		setPage("timeline");
+		currentPosition.current = point.at;
+		setSelection({ item: point.item, initialAt: point.at, restore: point });
+	};
 	const readTimeline = useCallback(
 		async (showLoading = false) => {
 			// An old focus/poll callback must not claim a newer navigation request.
 			if (dayBounds(date)[0] !== selectedDay.current) return;
 			const request = ++timelineRequest.current;
-			setTimelineError("");
-			if (showLoading) setLoading(true);
+			if (showLoading) {
+				setTimelineError("");
+				setLoading(true);
+			}
 			let timelineLoaded = false;
 			try {
 				const [from_ms, to_ms] = dayBounds(date);
@@ -277,6 +349,7 @@ function App() {
 				}>({ type: "timeline", from_ms, to_ms });
 				if (request !== timelineRequest.current) return;
 				timelineLoaded = true;
+				setTimelineError("");
 				setItems(response.items);
 				setTimelineReady(
 					response.items.length > 0 || !initialDatePending.current,
@@ -286,7 +359,7 @@ function App() {
 				setSelection((currentSelection) => {
 					const current = currentSelection?.item;
 					const preserveEntry = (item: TimelineItem | null) =>
-						item ? { item, initialAt: currentSelection?.initialAt } : null;
+						item ? { ...currentSelection, item } : null;
 					if (manualSelection.current) {
 						const preferred = response.items.find(
 							(next) => next.manual_range_id === manualSelection.current,
@@ -295,39 +368,47 @@ function App() {
 						if (preferred) return { item: preferred };
 					}
 					if (!current) return null;
-					if (current.id) {
-						return preserveEntry(
-							response.items.find((next) => next.id === current.id) ?? null,
-						);
-					}
-					if (current.manual_range_id) {
-						return preserveEntry(
-							response.items.find(
-								(next) =>
-									next.manual_range_id === current.manual_range_id &&
-									next.started_ms <=
-										(current.started_ms + current.ended_ms) / 2 &&
-									next.ended_ms > (current.started_ms + current.ended_ms) / 2,
-							) ?? null,
-						);
-					}
-					const remaining = response.items.find(
+					// A precise hit may belong to a manual run hidden by an overlapping
+					// named event. Keep its owner until a cleanup invalidates the hit.
+					if (
+						current.manual_range_id &&
+						currentSelection?.hit?.kind === "precise"
+					)
+						return currentSelection;
+					const note = getDrafts().find(
+						(d) => !d.sentence && !draftHidden(d) && draftMatches(d, current),
+					);
+					const at =
+						note?.at ??
+						currentPosition.current ??
+						currentSelection?.initialAt ??
+						current.started_ms;
+					const original = response.items.find((next) =>
+						current.id
+							? next.id === current.id
+							: current.manual_range_id
+								? next.manual_range_id === current.manual_range_id &&
+									contains(next, at)
+								: !next.id &&
+									!next.manual_range_id &&
+									next.sources === current.sources &&
+									next.started_ms <= current.started_ms &&
+									next.ended_ms >= current.ended_ms,
+					);
+					if (original) return preserveEntry(original);
+					const near = response.items.filter(
 						(next) =>
-							!next.id &&
-							next.sources === current.sources &&
-							next.started_ms <= current.started_ms &&
-							next.ended_ms >= current.ended_ms,
+							contains(next, at) && sameSource(next.sources, current.sources),
 					);
-					if (remaining) return preserveEntry(remaining);
-					const midpoint = (current.started_ms + current.ended_ms) / 2;
-					return preserveEntry(
-						response.items.find(
-							(next) =>
-								next.started_ms <= midpoint &&
-								next.ended_ms > midpoint &&
-								next.sources === current.sources,
-						) ?? null,
-					);
+					const target =
+						near.find((next) => next.sources === current.sources) ?? near[0];
+					return target
+						? {
+								item: target,
+								initialAt: at,
+								draftKey: note?.key ?? currentSelection?.draftKey,
+							}
+						: null;
 				});
 				const moments = (async () => {
 					const all: Moment[] = [];
@@ -424,6 +505,25 @@ function App() {
 		dirty: boolean;
 		promise: Promise<void>;
 	} | null>(null);
+	// Revoke the whole day before the next paint, including notes, previews
+	// and click targets. A stalled old read must not block the new generation.
+	// The open drawer checks its own time range and retains unrelated edits.
+	const timelineGeneration = useRef(cleanupKey);
+	useLayoutEffect(() => {
+		if (timelineGeneration.current === cleanupKey) return;
+		timelineGeneration.current = cleanupKey;
+		++timelineRequest.current;
+		timelineInFlight.current = null;
+		setItems([]);
+		setGaps([]);
+		setDayMoments([]);
+		setDayMomentsError("");
+		setTimelineReady(false);
+		setTimelineError("");
+		setAdjacentDays(null);
+		setRecordedDays(null);
+		setLoading(true);
+	}, [cleanupKey]);
 	const refreshTimeline = useCallback(
 		(showLoading = false, invalidate = false): Promise<void> => {
 			const day = dayBounds(date)[0];
@@ -443,7 +543,11 @@ function App() {
 					do {
 						flight.dirty = false;
 						await readTimeline(showLoading);
-					} while (flight.dirty && selectedDay.current === day);
+					} while (
+						flight.dirty &&
+						selectedDay.current === day &&
+						timelineInFlight.current === flight
+					);
 				} finally {
 					if (timelineInFlight.current === flight)
 						timelineInFlight.current = null;
@@ -452,6 +556,43 @@ function App() {
 			return flight.promise;
 		},
 		[date, readTimeline],
+	);
+
+	useLayoutEffect(
+		() =>
+			onCleanup((ranges) => {
+				setReturnPoint((point) =>
+					point && intersectsCleanup(point.item, ranges) ? undefined : point,
+				);
+				setSelection((current) =>
+					current && intersectsCleanup(current.item, ranges)
+						? {
+								...current,
+								restore: undefined,
+								hit: undefined,
+								item: { ...locationItem(current.item), title: null },
+							}
+						: current,
+				);
+				const [from, to] = dayBounds(date);
+				if (!ranges.some((r) => r.from_ms < to && r.to_ms > from)) return;
+				++timelineRequest.current;
+				setItems((current) =>
+					current.filter((item) => !intersectsCleanup(item, ranges)),
+				);
+				setDayMoments((current) =>
+					current.filter(
+						(m) =>
+							!ranges.some(
+								(r) => m.anchor_ms >= r.from_ms && m.anchor_ms < r.to_ms,
+							),
+					),
+				);
+				setRecordedDays(null);
+				setAdjacentDays(null);
+				void refreshTimeline(false, true);
+			}),
+		[refreshTimeline, date],
 	);
 
 	const contextInFlight = useRef<Promise<void> | null>(null);
@@ -468,24 +609,14 @@ function App() {
 					[key]: errorText(cause),
 				}));
 			await Promise.all([
-				core<{ type: "cloud_status"; id: string; queues: CloudQueue[] }>({
-					type: "cloud_status",
-				})
+				queueIntents.current
+					.read(core)
 					.then((result) => {
-						setQueues(result.queues);
+						mergeQueues(result);
 						succeeded("queues");
 						setContextReady((current) => ({ ...current, queues: true }));
 					})
 					.catch((cause) => failed("queues", cause)),
-				core<{ type: "people"; id: string; people: Person[] }>({
-					type: "people",
-				})
-					.then((result) => {
-						setPeople(result.people);
-						succeeded("people");
-						setContextReady((current) => ({ ...current, people: true }));
-					})
-					.catch((cause) => failed("people", cause)),
 				core<{
 					type: "models";
 					id: string;
@@ -515,7 +646,7 @@ function App() {
 			if (contextInFlight.current === request) contextInFlight.current = null;
 		});
 		return request;
-	}, []);
+	}, [mergeQueues]);
 
 	const refreshTasks = useCallback(async () => {
 		const token = ++tasksRequest.current;
@@ -568,101 +699,40 @@ function App() {
 		]);
 	}, []);
 
-	const updateCleanupWatches = useCallback(
-		(update: (jobs: CleanupWatch[]) => CleanupWatch[]) => {
-			const next = update(cleanupJobsRef.current);
-			cleanupJobsRef.current = next;
-			try {
-				window.localStorage.setItem(
-					cleanupNotificationsKey,
-					JSON.stringify(next),
-				);
-			} catch {
-				// The Core job is durable even if the view cannot persist notifications.
-			}
-			setCleanupJobs(next);
-		},
-		[],
-	);
-	const watchCleanup = (token: string, watch: boolean) => {
-		updateCleanupWatches((jobs) =>
-			watch
-				? jobs.some((job) => job.token === token)
-					? jobs
-					: [...jobs, { token, announced: false }]
-				: jobs.filter((job) => job.token !== token),
-		);
-	};
-	useEffect(() => {
-		if (!cleanupJobs.length || !isTauri()) return;
-		let active = true;
-		let timer: number | undefined;
-		const poll = async () => {
-			const finished = new Set<string>();
-			const accepted = new Set<string>();
-			let notice = "";
-			let changed = false;
-			for (const { token, announced } of cleanupJobs) {
-				try {
-					const observation = await cleanupResult(token);
-					if (!active) return;
-					if (observation.accepted && !announced) accepted.add(token);
-					const { result } = observation;
-					if (!result) continue;
-					finished.add(token);
-					if (result.type === "cleanup_complete") changed = true;
-					if (result.type === "error")
-						notice = `清理未完成 · ${userError(String(result.message))}`;
-				} catch (error) {
-					if (!active) return;
-					if (String(error).includes("cleanup_not_found:")) {
-						finished.add(token);
-						notice = "未能确认清理，请重新查看清理范围";
-					}
-				}
-			}
-			if (notice || accepted.size) message(notice || "已受理，将在后台清理");
-			if (changed)
-				void Promise.all([
-					refreshStatus(),
-					refreshTimeline(false, true),
-					refreshContext(),
-				]);
-			if (finished.size || accepted.size) {
-				updateCleanupWatches((jobs) =>
-					jobs
-						.filter(({ token }) => !finished.has(token))
-						.map((job) =>
-							accepted.has(job.token) ? { ...job, announced: true } : job,
-						),
-				);
-			} else if (active) {
-				timer = window.setTimeout(poll, 1000);
-			}
-		};
-		void poll();
-		return () => {
-			active = false;
-			window.clearTimeout(timer);
-		};
-	}, [
-		cleanupJobs,
+	const { watchCleanup, notices: cleanupNotices } = useCleanupReceipts(
+		date,
 		message,
-		refreshContext,
-		refreshStatus,
-		refreshTimeline,
-		updateCleanupWatches,
-	]);
+		() => {
+			setLocalCleanup((current) => current + 1);
+			setMomentVersion((value) => value + 1);
+			void Promise.all([
+				refreshStatus(),
+				refreshTimeline(false, true),
+				refreshContext(),
+			]);
+		},
+	);
 
+	const openCaptureSettings = useCallback(
+		(row?: CaptureTarget) => {
+			setCaptureTarget(row ? { row } : undefined);
+			setSettingsProvider(null);
+			setDataAction(null);
+			setSelection(null);
+			setPage(setupCompleted === false && !row ? "onboarding" : "settings");
+		},
+		[setupCompleted],
+	);
 	useEffect(() => {
 		if (!isTauri()) return;
-		const subscription = listen("loppi-open-settings", () =>
-			setPage(setupCompleted === false ? "onboarding" : "settings"),
+		const subscription = listen<CaptureTarget | null>(
+			"loppi-open-settings",
+			(event) => openCaptureSettings(event.payload ?? undefined),
 		);
 		return () => {
 			void subscription.then((unlisten) => unlisten());
 		};
-	}, [setupCompleted]);
+	}, [openCaptureSettings]);
 	useEffect(() => {
 		if (!isTauri()) return;
 		let disposed = false;
@@ -701,6 +771,7 @@ function App() {
 	// request sequence; the status snapshot alone cannot re-light an old card.
 	const recordingObservation = JSON.stringify([
 		snapshot?.error,
+		cleanupKey,
 		state?.revision,
 		state?.capture_state,
 		state?.microphone_phase,
@@ -784,6 +855,13 @@ function App() {
 	}, [refreshTimeline]);
 
 	const openAttention = useCallback((kind: AttentionKind) => {
+		setCaptureTarget(
+			kind === "system_audio"
+				? { row: "system" }
+				: kind === "microphone"
+					? { row: "microphone" }
+					: undefined,
+		);
 		setSettingsProvider(
 			kind === "cloud_llm" ? "llm" : kind === "cloud_asr" ? "asr" : null,
 		);
@@ -819,7 +897,32 @@ function App() {
 		setDialogError("");
 		setBusy(true);
 		try {
-			await core(request, requestId);
+			if (request.type === "set_cloud_paused") {
+				const result = await queueIntents.current.set(core, request);
+				const merged = mergeQueues(result);
+				if (!result) {
+					message("正在核对暂停状态");
+					return false;
+				}
+				const actual = merged.find((q) => q.provider === request.provider);
+				if (!actual || actual.paused !== request.paused) {
+					message("队列状态已更新，请查看当前状态");
+					return false;
+				}
+				if (!actual.configured) {
+					message("服务尚未配置，请检查服务设置");
+					return false;
+				}
+				// A revision conflict can return the latest unpaused intent
+				// while the provider is still blocking new work.
+				if (!actual.paused && actual.blocked_reason) {
+					message("队列仍受阻，请查看服务提示");
+					return false;
+				}
+			} else {
+				await core(request, requestId);
+				await directory.refresh(true);
+			}
 			message(success);
 			await Promise.all([
 				refreshStatus(),
@@ -983,27 +1086,22 @@ function App() {
 	};
 
 	const addMoment = async (
-		kind: "mark" | "comment" | "screenshot",
+		kind: "mark" | "comment",
 		anchor: number,
 		text?: string,
 	) => {
 		setDialogError("");
 		setBusy(true);
 		try {
-			await core(
-				kind === "screenshot"
-					? { type: "capture_screenshot" }
-					: { type: "add_moment", kind, anchor_ms: anchor, text: text ?? null },
-			);
+			await core({
+				type: "add_moment",
+				kind,
+				anchor_ms: anchor,
+				text: text ?? null,
+			});
 			setMomentVersion((value) => value + 1);
 			await refreshTimeline(false, true);
-			message(
-				kind === "mark"
-					? "已标记重点"
-					: kind === "screenshot"
-						? "截屏已保存"
-						: "评论已保存",
-			);
+			message(kind === "mark" ? "已标记重点" : "评论已保存");
 			setCommentOpen(false);
 			setCommentDraft("");
 		} catch (cause) {
@@ -1017,17 +1115,24 @@ function App() {
 	const captureControl = useCaptureControl({
 		snapshot,
 		onRefresh: refreshStatus,
-		onSettings: () =>
-			setPage(setupCompleted === false ? "onboarding" : "settings"),
+		onSettings: openCaptureSettings,
 	});
 	const refreshSetup = async () => {
 		// Finish any older poll, then fetch observations begun after mutations.
 		await refreshContext();
 		await Promise.all([refreshStatus(), refreshContext()]);
 	};
+	const draftDialogs = (
+		<DraftDialogs
+			control={draftControl}
+			open={openDraft}
+			install={update.install}
+		/>
+	);
 	if (setupCompleted === null)
 		return (
 			<main className="onboarding-loading">
+				{draftDialogs}
 				<h1>准备 loppi</h1>
 				<p role="status">{setupError || "正在读取设置…"}</p>
 				{setupError && (
@@ -1049,25 +1154,28 @@ function App() {
 		);
 	if (page === "onboarding")
 		return (
-			<OnboardingView
-				state={state}
-				privacy={privacy}
-				models={models}
-				queues={queues}
-				queuesReady={contextReady.queues}
-				errors={{
-					models: contextErrors.models,
-					privacy: contextErrors.privacy,
-					queues: contextErrors.queues,
-					state: statusError || snapshot?.error || "",
-				}}
-				onRefresh={refreshSetup}
-				onComplete={() => {
-					setSetupCompleted(true);
-					setPage("timeline");
-				}}
-				onLater={() => setPage("timeline")}
-			/>
+			<>
+				<OnboardingView
+					state={state}
+					privacy={privacy}
+					models={models}
+					queues={queues}
+					queuesReady={contextReady.queues}
+					errors={{
+						models: contextErrors.models,
+						privacy: contextErrors.privacy,
+						queues: contextErrors.queues,
+						state: statusError || snapshot?.error || "",
+					}}
+					onRefresh={refreshSetup}
+					onComplete={() => {
+						setSetupCompleted(true);
+						setPage("timeline");
+					}}
+					onLater={() => setPage("timeline")}
+				/>
+				{draftDialogs}
+			</>
 		);
 	return (
 		<div className="app-shell" data-platform={desktopPlatform()}>
@@ -1145,9 +1253,26 @@ function App() {
 						</button>
 					))}
 				</nav>
-				<RestartUpdate update={update} />
+				<RestartUpdate
+					update={{
+						...update,
+						install: async () => {
+							if (getDrafts().length) draftControl.setMode("restart");
+							else await update.install();
+						},
+					}}
+				/>
 			</aside>
 			<main key={page} className="main-area" tabIndex={-1} data-focus-fallback>
+				{returnPoint && (
+					<Button
+						className="draft-return"
+						tone="quiet"
+						onClick={() => void restoreDetail(returnPoint)}
+					>
+						‹ 返回〈{returnPoint.item.title || "未整理素材"}〉
+					</Button>
+				)}
 				{setupCompleted === false && (
 					<div className="connection-banner">
 						首次准备尚未完成
@@ -1200,33 +1325,9 @@ function App() {
 							</Button>
 						</div>
 					))}
-				{state?.system_enabled &&
-					state.system_phase === "unavailable" &&
-					state.microphone_recording && (
-						<div className="connection-banner" role="status">
-							仅麦克风录制中 · 电脑声音暂不可用
-							<Button
-								type="button"
-								tone="quiet"
-								disabled={busy}
-								onClick={() =>
-									void mutate(
-										{ type: "retry_system_audio" },
-										"正在重试电脑声音",
-									)
-								}
-							>
-								重试电脑声音
-							</Button>
-							<Button
-								type="button"
-								tone="quiet"
-								onClick={() => setPage("settings")}
-							>
-								检查权限
-							</Button>
-						</div>
-					)}
+				{page !== "timeline" && (
+					<CaptureStatus banner snapshot={snapshot} control={captureControl} />
+				)}
 				{page === "timeline" && dayMomentsError && (
 					<div className="detail-load-error" role="alert">
 						<span>现场记录读取失败：{dayMomentsError}</span>
@@ -1241,6 +1342,7 @@ function App() {
 				)}
 				{page === "timeline" && (
 					<TimelineView
+						cleanupKey={cleanupKey}
 						captureStatus={
 							<CaptureStatus
 								snapshot={snapshot}
@@ -1256,13 +1358,20 @@ function App() {
 						items={items}
 						gaps={gaps}
 						moments={dayMoments}
+						momentsError={dayMomentsError}
 						loading={loading && !timelineReady}
 						ready={timelineReady}
 						loadError={timelineError}
-						onRetry={() => void refreshTimeline(false, true)}
+						onRetry={() => void refreshTimeline(true, true)}
 						hideCoarse
 						onDate={selectDate}
-						onSelect={(item, initialAt) => setSelection({ item, initialAt })}
+						onDrafts={() => draftControl.setMode("list")}
+						onSelect={(item, initialAt, hit) => {
+							if (timelineGeneration.current !== cleanupKey) return;
+							currentPosition.current = initialAt ?? item.started_ms;
+							setReturnPoint(undefined);
+							setSelection({ item, initialAt, hit });
+						}}
 						onCreate={() => openForm({ mode: "create" })}
 					/>
 				)}
@@ -1293,10 +1402,11 @@ function App() {
 				)}
 				{page === "people" && (
 					<PeopleView
-						people={people}
-						ready={contextReady.people}
-						loadError={contextErrors.people}
-						onRetry={() => void refreshContext()}
+						onPeopleActive={setLibraryActive}
+						people={directory.people}
+						ready={directory.ready}
+						loadError={directory.error}
+						onRetry={() => void directory.refresh()}
 						busy={busy}
 						onMutate={mutate}
 					/>
@@ -1306,6 +1416,7 @@ function App() {
 					<SettingsView
 						update={update}
 						cloudProvider={settingsProvider}
+						captureTarget={captureTarget}
 						queuesReady={contextReady.queues}
 						loadErrors={{
 							...contextErrors,
@@ -1330,13 +1441,22 @@ function App() {
 
 			{selected && (
 				<DetailDrawer
-					key={`${selected.id ?? selected.manual_range_id ?? "range"}-${selected.started_ms}-${selected.sources}`}
+					key={`${selected.id ?? selected.manual_range_id ?? "range"}-${selected.started_ms}-${selected.sources}-${selection?.initialAt}-${selection?.hit?.item_id}-${selection?.draftKey ?? ""}`}
+					cleanupGeneration={cleanupGeneration}
+					cleanupKey={cleanupKey}
 					item={selected}
 					initialAt={selection?.initialAt}
-					people={people}
-					peopleReady={contextReady.people}
-					peopleError={contextErrors.people}
-					onPeopleRetry={() => void refreshContext()}
+					hit={selection?.hit}
+					onPeopleActive={setPickerActive}
+					people={directory.people}
+					peopleReady={directory.ready}
+					peopleError={directory.error}
+					onPeopleRetry={() => void directory.refresh()}
+					restore={selection?.restore}
+					draftKey={selection?.draftKey}
+					onLocation={rememberPosition}
+					onLocate={locateDraft}
+					onLeave={setReturnPoint}
 					onClose={() => setSelection(null)}
 					onEdit={(item) => openForm({ mode: "edit", item })}
 					onTools={openTools}
@@ -1364,6 +1484,7 @@ function App() {
 						setSelection({ item: response.event });
 					}}
 					onChanged={(rangeId) => {
+						void directory.refresh(true);
 						if (rangeId) manualSelection.current = rangeId;
 						void refreshTimeline(false, true);
 						void refreshContext();
@@ -1582,6 +1703,8 @@ function App() {
 					</div>
 				</Modal>
 			)}
+			{draftDialogs}
+			{cleanupNotices}
 			{toast && (
 				<div className="toast" role="status">
 					{toast}

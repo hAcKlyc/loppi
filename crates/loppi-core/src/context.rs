@@ -236,6 +236,59 @@ impl Page {
     }
 }
 
+/// External loppi.context.v1 must not inherit internal protocol additions.
+/// Keep optional attention fields absent when the service omitted them.
+pub(crate) fn capture_v1(state: &loppi_protocol::ServiceState) -> Result<Value> {
+    let mut value = serde_json::to_value(state).map_err(|e| e.to_string())?;
+    if let Some(capture) = value.as_object_mut() {
+        capture.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "recording_schedule"
+                    | "revision"
+                    | "enabled_intent"
+                    | "paused_intent"
+                    | "storage_paused"
+                    | "storage"
+                    | "pending_attention"
+                    | "attention_navigation"
+                    | "storage_recoverable"
+                    | "audio_used_bytes"
+                    | "audio_limit_bytes"
+                    | "disk_free_bytes"
+                    | "storage_warning"
+                    | "microphone_enabled"
+                    | "system_enabled"
+                    | "capture_state"
+                    | "reason"
+                    | "microphone_recording"
+                    | "system_recording"
+                    | "microphone_phase"
+                    | "system_phase"
+                    | "capture_blocker"
+                    | "microphone_reason"
+                    | "system_reason"
+            )
+        });
+    }
+    if let Some(storage) = value["storage"].as_object_mut() {
+        storage.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "system_disk_low"
+                    | "audio_quota_reached"
+                    | "recycle_audio"
+                    | "disk_space_known"
+                    | "can_recycle"
+                    | "pending_recycle_bytes"
+                    | "recycle_delete_failed"
+                    | "last_recycled"
+            )
+        });
+    }
+    Ok(value)
+}
+
 pub fn query(db: &Connection, q: &Query, id: Uuid) -> Value {
     let result = (|| {
         q.validate()?;
@@ -306,10 +359,30 @@ fn list(db: &Connection, q: &Query, a: &api::ListArgs, id: Uuid) -> Result<Value
     let range = page.range(a.time.as_ref(), true, true)?;
     let m = mask(a.sources);
     let mut items = Vec::new();
-    let mut start = range.from_ms;
+    // A range selector contains the original slice edges. Never move the
+    // slicing origin to a cursor time or a local midnight (DST days vary).
+    // Include even deleted/hidden rows in the cheap lower bound: a false
+    // positive only visits an empty slice. Standalone moments merge below.
+    const SLICE: i64 = 86_400_000;
+    let first: Option<i64> = sql(db.query_row(
+        "SELECT min(t) FROM (SELECT min(started_ms) t FROM audio_blocks
+            UNION ALL SELECT min(started_ms) FROM coarse_segments
+            UNION ALL SELECT min(started_ms) FROM named_events
+            UNION ALL SELECT min(started_ms) FROM manual_ranges)",
+        [],
+        |r| r.get(0),
+    ))?;
+    let earliest = first
+        .unwrap_or(range.to_ms)
+        .max(page.cursor.time)
+        .clamp(range.from_ms, range.to_ms);
+    let mut start = range.from_ms + (earliest - range.from_ms) / SLICE * SLICE;
     let mut seen = std::collections::HashSet::new();
-    while start < range.to_ms {
-        let end = (start + 86_400_000).min(range.to_ms);
+    // A named event reaching back across a slice was already seen, or
+    // precedes the cursor. Everything else in a later slice sorts after all
+    // accepted rows in this one. Retain one lookahead even on exact pages.
+    while start < range.to_ms && items.len() <= page.limit {
+        let end = start.saturating_add(SLICE).min(range.to_ms);
         for t in crate::events::timeline(db, start, end)? {
             if a.tag_id.is_some_and(|tag| {
                 t.workflow

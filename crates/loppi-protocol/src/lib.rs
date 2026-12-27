@@ -1,15 +1,21 @@
 pub mod agent_assets;
 pub mod context;
+pub mod detail;
 mod diagnostic;
 pub mod ipc;
 mod lifecycle;
 pub mod platform;
 pub mod vocabulary;
 pub mod workflow;
+mod cleanup;
+pub use cleanup::{CleanupBoundary, CleanupEvent, CleanupImpact, CleanupPerson, CleanupRun};
 pub use diagnostic::*;
 pub mod log_files;
 use ipc::Stream as UnixStream;
-pub use lifecycle::{quit_gui_core, resume_gui_core};
+pub use lifecycle::{
+    check_gui_owner, freeze_gui_requests, quit_gui_core, resume_gui_core, retry_gui_connection,
+    set_gui_recovery_listener,
+};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
@@ -20,7 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u32 = 29;
+pub const PROTOCOL_VERSION: u32 = 30;
 const MAX_RESPONSE_BYTES: u64 = 48 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +110,9 @@ pub enum Request {
         expected_revision: i64,
     },
     RetrySystemAudio,
+    RetryAudioSource {
+        source: AudioSource,
+    },
     AcknowledgeAttention {
         notice_id: Uuid,
     },
@@ -131,6 +140,8 @@ pub enum Request {
     SetCloudPaused {
         provider: CloudProvider,
         paused: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
     },
     RetryCloudTask {
         task_id: Uuid,
@@ -152,6 +163,14 @@ pub enum Request {
     CalendarAdjacent {
         from_ms: i64,
         to_ms: i64,
+    },
+    DetailValid {
+        from_ms: i64,
+        to_ms: i64,
+        generation: i64,
+    },
+    DetailWindow {
+        query: detail::Query,
     },
     EventDetail {
         event_id: Uuid,
@@ -313,7 +332,12 @@ pub enum Request {
         offset: u32,
         limit: u16,
     },
+    DraftClears {
+        generation: i64,
+    },
     AddMoment {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cleanup_generation: Option<i64>,
         kind: MomentKind,
         anchor_ms: i64,
         text: Option<String>,
@@ -323,6 +347,13 @@ pub enum Request {
         excluded_window_ids: Vec<u32>,
         #[serde(default)]
         anchor_ms: Option<i64>,
+    },
+    // A distinct request makes older cores reject this operation instead of
+    // silently ignoring a new consent field on the legacy CLI operation.
+    CaptureDesktopScreenshot {
+        excluded_window_ids: Vec<u32>,
+        anchor_ms: Option<i64>,
+        scope: DesktopScreenshotScope,
     },
     ScreenshotData {
         moment_id: Uuid,
@@ -383,6 +414,7 @@ impl Request {
             Self::SetAudioLimit { .. } => "set_audio_limit",
             Self::SetAudioRecycling { .. } => "set_audio_recycling",
             Self::RetrySystemAudio => "retry_system_audio",
+            Self::RetryAudioSource { .. } => "retry_audio_source",
             Self::AcknowledgeAttention { .. } => "acknowledge_attention",
             Self::CloudStatus => "cloud_status",
             Self::UsageStatistics { .. } => "usage_statistics",
@@ -397,6 +429,8 @@ impl Request {
             Self::Timeline { .. } => "timeline",
             Self::CalendarDays { .. } => "calendar_days",
             Self::CalendarAdjacent { .. } => "calendar_adjacent",
+            Self::DetailValid { .. } => "detail_valid",
+            Self::DetailWindow { .. } => "detail_window",
             Self::EventDetail { .. } => "event_detail",
             Self::RangeDetail { .. } => "range_detail",
             Self::PlaybackChunk { .. } => "playback_chunk",
@@ -429,8 +463,10 @@ impl Request {
             Self::ResolveReview { .. } => "resolve_review",
             Self::Search { .. } => "search",
             Self::Moments { .. } => "moments",
+            Self::DraftClears { .. } => "draft_clears",
             Self::AddMoment { .. } => "add_moment",
             Self::CaptureScreenshot { .. } => "capture_screenshot",
+            Self::CaptureDesktopScreenshot { .. } => "capture_desktop_screenshot",
             Self::ScreenshotData { .. } => "screenshot_data",
             Self::PreviewCleanup { .. } => "preview_cleanup",
             Self::ExecuteCleanup { .. } => "execute_cleanup",
@@ -606,6 +642,9 @@ pub struct CleanupPreview {
     pub screenshot_count: u64,
     pub overlap_may_remove_whole_sentences: bool,
     pub voice_features_retained: bool,
+    /// Present only on desktop previews. Older Core replies cannot confirm via the new UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<Box<CleanupImpact>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -618,6 +657,22 @@ pub struct CloudQueueState {
     pub pending: u64,
     pub processing: u64,
     pub failed: u64,
+    // Only populated by GUI/CLI CloudStatus. Preserve loppi.context.v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<CloudQueueProgress>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudQueueProgress {
+    pub revision: u64,
+    pub in_flight: bool,
+    pub saving: bool,
+    pub local_saving: bool,
+    pub ready: u64,
+    pub oldest_wait_ms: Option<i64>,
+    pub waiting_input: u64,
+    pub deferred: u64,
+    pub cooldown_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -634,6 +689,14 @@ pub struct CloudTaskView {
     pub state: String,
     pub error_code: Option<String>,
     pub manual: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftClear {
+    pub generation: i64,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub sources: EventSources,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -662,6 +725,13 @@ pub struct TimelineItem {
     pub revision: Option<i64>,
     pub fit_state: Option<String>,
     pub processing_state: String,
+    /// At least one retained audio block overlaps the displayed interval and sources.
+    /// Absent on older responses. Does not imply uninterrupted coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_audio: Option<bool>,
+    /// Day list only. Keeps a range discoverable while moment pages are loading.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_moments: bool,
     /// Missing audio, independently derived from persisted coverage evidence.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_coverage: Vec<AudioCoverage>,
@@ -799,6 +869,8 @@ pub struct ReviewItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<detail::Owner>,
     pub kind: String,
     pub item_id: Uuid,
     pub source: Option<AudioSource>,
@@ -870,6 +942,11 @@ pub enum Response {
         id: Uuid,
         tasks: Vec<CloudTaskView>,
     },
+    DraftClears {
+        id: Uuid,
+        generation: i64,
+        ranges: Vec<DraftClear>,
+    },
     Timeline {
         id: Uuid,
         items: Vec<TimelineItem>,
@@ -887,6 +964,8 @@ pub enum Response {
     Event {
         id: Uuid,
         event: TimelineItem,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<detail::Window>,
         /// Identity of the Core read snapshot, not an editable event revision.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         snapshot_version: Option<String>,
@@ -973,6 +1052,10 @@ pub enum Response {
         #[serde(default)]
         generation: Option<i64>,
     },
+    DetailValid {
+        id: Uuid,
+        valid: bool,
+    },
     PlaybackValid {
         id: Uuid,
         valid: bool,
@@ -1027,6 +1110,7 @@ pub struct ModelState {
 #[serde(rename_all = "snake_case")]
 pub enum ModelPhase {
     Missing,
+    WaitingResources,
     Checking,
     Downloading,
     Verifying,
@@ -1034,6 +1118,43 @@ pub enum ModelPhase {
     Loading,
     Ready,
     Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceStage {
+    #[default]
+    Idle,
+    Connecting,
+    Buffering,
+    Saved,
+    Indexing,
+    NoSamples,
+    SaveStalled,
+    PermissionDenied,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SourceProgress {
+    pub stage: SourceStage,
+    pub saved_until_ms: Option<i64>,
+    pub confirmed_until_ms: Option<i64>,
+    pub active_without_progress_ms: u64,
+}
+
+impl SourceProgress {
+    pub fn recording(&self) -> bool {
+        matches!(self.stage, SourceStage::Saved | SourceStage::Indexing)
+    }
+
+    pub fn reason(&self) -> Option<String> {
+        match self.stage {
+            SourceStage::NoSamples => Some("audio_samples_unavailable".into()),
+            SourceStage::SaveStalled => Some("audio_save_stalled".into()),
+            SourceStage::PermissionDenied => Some("audio_permission_denied".into()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1067,7 +1188,27 @@ fn default_schedule_weekdays() -> u8 {
     ALL_SCHEDULE_WEEKDAYS
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// A changed destination or disclosure requires a new variant. Older clients
+// must not authorize a wider use of an image with a previous confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopScreenshotScope {
+    Local,
+    DeepseekOriginalV1,
+    DeepseekOriginalPausedV1,
+}
+
+impl DesktopScreenshotScope {
+    pub fn for_queue(configured: bool, paused: bool) -> Self {
+        match (configured, paused) {
+            (false, _) => Self::Local,
+            (true, false) => Self::DeepseekOriginalV1,
+            (true, true) => Self::DeepseekOriginalPausedV1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordingSchedule {
     pub enabled: bool,
     pub start_minute: u16,
@@ -1077,6 +1218,8 @@ pub struct RecordingSchedule {
     pub weekday_mask: u8,
     pub paused_by_schedule: bool,
     pub next_at_ms: Option<i64>,
+    #[serde(default)]
+    pub next_start_ms: Option<i64>,
     pub next_action: Option<String>,
     pub error: Option<String>,
 }
@@ -1089,6 +1232,7 @@ impl Default for RecordingSchedule {
             weekday_mask: ALL_SCHEDULE_WEEKDAYS,
             paused_by_schedule: false,
             next_at_ms: None,
+            next_start_ms: None,
             next_action: None,
             error: None,
         }
@@ -1179,6 +1323,21 @@ pub struct AttentionNavigation {
     pub kind: AttentionKind,
 }
 
+/// Last maintenance observation. This is never authorization to delete media.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecyclingPhase {
+    Scanning,
+    Ready,
+    Busy,
+    Deleting,
+    Protected,
+    Unavailable,
+    Failed,
+    DeleteFailed,
+    Stale,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StorageStatus {
     pub system_disk_low: bool,
@@ -1187,9 +1346,21 @@ pub struct StorageStatus {
     pub disk_space_known: bool,
     pub can_recycle: Option<bool>,
     #[serde(default)]
+    pub recycling_phase: Option<RecyclingPhase>,
+    #[serde(default)]
+    pub recycling_observed_ms: Option<i64>,
+    #[serde(default)]
+    pub recycling_stalled: bool,
+    #[serde(default)]
+    pub last_released_ms: Option<i64>,
+    #[serde(default)]
+    pub last_released_bytes: u64,
+    #[serde(default)]
     pub pending_recycle_bytes: u64,
     #[serde(default)]
     pub recycle_delete_failed: bool,
+    #[serde(default)]
+    pub recycle_delete_denied: bool,
     pub last_recycled: Option<RecycledAudio>,
 }
 
@@ -1205,6 +1376,8 @@ pub struct RecycledAudio {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceState {
+    #[serde(default)]
+    pub cleanup_generation: i64,
     #[serde(default)]
     pub recording_schedule: RecordingSchedule,
     pub revision: i64,
@@ -1233,11 +1406,17 @@ pub struct ServiceState {
     pub reason: Option<String>,
     pub microphone_recording: bool,
     pub system_recording: bool,
+    #[serde(default)]
+    pub microphone_progress: SourceProgress,
+    #[serde(default)]
+    pub system_progress: SourceProgress,
     pub microphone_phase: SourcePhase,
     pub system_phase: SourcePhase,
     pub capture_blocker: CaptureBlocker,
     pub microphone_reason: Option<String>,
     pub system_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub system_permission_recheck: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1289,11 +1468,6 @@ pub fn send_from_with_id(
     request: Request,
     id: Uuid,
 ) -> Result<Response, String> {
-    let _session = if matches!(client, ClientKind::Gui) {
-        Some(lifecycle::gui_request()?)
-    } else {
-        None
-    };
     send_with_policy(client, request, id, true)
 }
 
@@ -1307,14 +1481,27 @@ fn send_with_policy(
     id: Uuid,
     start_on_demand: bool,
 ) -> Result<Response, String> {
+    // Background GUI probes never spawn a Core, but commands such as
+    // retry-source and notification acknowledgements still obey exit drain.
+    let _existing = if !start_on_demand && matches!(client, ClientKind::Gui) {
+        Some(lifecycle::existing_lease()?)
+    } else {
+        None
+    };
     let socket = socket_path()?;
-    let mut stream = match UnixStream::connect(&socket) {
-        Ok(stream) => stream,
-        Err(_) if start_on_demand => {
-            start_core_on_demand()?;
-            wait_for_core(&socket)?
-        }
-        Err(error) => return Err(error.to_string()),
+    let (_session, mut stream) = if start_on_demand && matches!(client, ClientKind::Gui) {
+        let (lease, stream) = lifecycle::gui_connection(&socket)?;
+        (Some(lease), stream)
+    } else {
+        let stream = match UnixStream::connect(&socket) {
+            Ok(stream) => stream,
+            Err(_) if start_on_demand => {
+                start_core_on_demand()?;
+                wait_for_core(&socket)?
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        (None, stream)
     };
     let timeout = match request {
         Request::Probe { seconds, .. } | Request::RecordTest { seconds, .. } => {
@@ -1337,8 +1524,8 @@ fn send_with_policy(
     };
     let bytes = serde_json::to_vec(&envelope).map_err(|error| error.to_string())?;
     stream
-        .write_all(&bytes)
-        .map_err(|error| error.to_string())?;
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
     let reply_error = |message: String| {
         if matches!(envelope.request, Request::QueueCleanup { .. }) {
             format!("cleanup_ack_unknown: {message}")
@@ -1346,6 +1533,9 @@ fn send_with_policy(
             message
         }
     };
+    stream
+        .write_all(&bytes)
+        .map_err(|error| reply_error(error.to_string()))?;
     stream
         .shutdown(std::net::Shutdown::Write)
         .map_err(|error| reply_error(error.to_string()))?;
@@ -1376,6 +1566,7 @@ fn send_with_policy(
         | Response::UsageStatistics { id, .. }
         | Response::CloudStatus { id, .. }
         | Response::CloudTasks { id, .. }
+        | Response::DraftClears { id, .. }
         | Response::Timeline { id, .. }
         | Response::CalendarDays { id, .. }
         | Response::CalendarAdjacent { id, .. }
@@ -1396,6 +1587,7 @@ fn send_with_policy(
         | Response::MomentSaved { id, .. }
         | Response::ScreenshotData { id, .. }
         | Response::PlaybackChunk { id, .. }
+        | Response::DetailValid { id, .. }
         | Response::PlaybackValid { id, .. }
         | Response::CleanupPreview { id, .. }
         | Response::CleanupComplete { id, .. }
@@ -1438,7 +1630,11 @@ fn start_core_on_demand() -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
+        .map(|mut child| {
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+        })
         .map_err(|error| format!("cannot launch loppi-core: {error}"))
 }
 
@@ -1658,6 +1854,8 @@ mod tests {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageSeries {
     pub requests: i64,
+    #[serde(default)]
+    pub submissions: i64,
     pub count: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,

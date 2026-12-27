@@ -72,22 +72,29 @@
 }
 .setup-cloud {
 	display: grid;
-	grid-template-columns:
-		calc(var(--space-14) * 2 + var(--space-7)) max-content
-		minmax(0, 1fr);
-	align-items: start;
-	gap: var(--space-4);
-	margin-bottom: var(--space-6);
+	grid-template-columns: minmax(0, 1fr) max-content;
+	align-items: center;
+	gap: var(--space-2) var(--space-4);
+	margin-block: var(--space-7);
 }
 .setup-cloud-label {
 	font-size: var(--type-body);
-	padding-top: var(--space-5);
-	white-space: nowrap;
+	font-weight: var(--weight-semibold);
 }
 .setup-key-link {
-	align-self: start;
-	min-height: calc(var(--space-11) - var(--space-1));
-	white-space: nowrap;
+	color: var(--color-brand);
+}
+.setup-cloud p.setup-cloud-scope,
+.setup-cloud .cloud-provider-key {
+	grid-column: 1 / -1;
+	margin: 0;
+}
+.setup-cloud p.setup-cloud-scope {
+	font-size: var(--type-caption);
+	margin-bottom: var(--space-2);
+}
+.onboarding-content .setup-cloud-notice {
+	color: var(--color-text);
 }
 .setup-help {
 	font-size: var(--type-caption);
@@ -204,21 +211,26 @@
 	min-width: 0;
 	gap: var(--space-2);
 }
-.setup-key-field {
-	position: relative;
+.setup-key-field,
+.cloud-key-result {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: var(--space-3) var(--space-5);
 }
 .setup-key-field input {
-	padding: var(--space-5) var(--space-13) var(--space-5) var(--space-6);
-	min-height: calc(var(--space-11) - var(--space-1));
-	font-size: var(--type-meta);
+	flex: 1 1 var(--setup-permission-item-min-width);
+	min-width: 0;
 }
-.setup-key-state {
-	position: absolute;
-	right: var(--space-6);
-	top: var(--space-5);
-	color: var(--color-brand);
-	font-size: var(--type-caption);
-	pointer-events: none;
+.setup-key-field button {
+	flex: none;
+}
+.cloud-key-result {
+	justify-content: space-between;
+	min-height: var(--space-7);
+}
+.cloud-key-feedback.is-saved {
+	color: var(--color-complete-text);
 }
 .setup-visually-hidden {
 	position: absolute;

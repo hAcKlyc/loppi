@@ -30,7 +30,7 @@ flowchart LR
 | 核心 | [`crates/loppi-core/src/main.rs`](../crates/loppi-core/src/main.rs) | 唯一 SQLite 写入者；持有采集监督、时间映射、媒体、两条云队列、声纹任务和权限/容量状态。登录项与按需服务争同一个 owner 锁。 |
 | 采集来源 | [`source_process.rs`](../crates/loppi-core/src/source_process.rs)、[`record.rs`](../crates/loppi-core/src/record.rs) | 每个来源以同一签名核心可执行文件的私有子命令运行；持有原生设备、有界缓冲及封块写入。只发布不可变媒体和 core 管理的 ingestion 日志，不访问业务库。 |
 | 本地推理 | [`crates/loppi-worker/src/main.rs`](../crates/loppi-worker/src/main.rs) | 轻量 `vad` 与重型 `recognize` 独立进程；`embed` 按需复用 CampPlus。三者共用有界帧协议，父 core 消失退出；只计算，不拥有数据库。 |
-| IPC 协议 | [`crates/loppi-protocol/src/lib.rs`](../crates/loppi-protocol/src/lib.rs) | 请求/响应、稳定 ID、预期修订、重复提交标识和协议版本。当前工作树版本为 29；只读 Agent 接口见 [Agent Context 契约](tech_docs/agent-context.md)。 |
+| IPC 协议 | [`crates/loppi-protocol/src/lib.rs`](../crates/loppi-protocol/src/lib.rs) | 请求/响应、稳定 ID、预期修订、重复提交标识和协议版本。当前工作树版本为 30。只读 Agent 接口见 [Agent Context 契约](tech_docs/agent-context.md)。 |
 | macOS 桥接 | [`src-tauri/native/`](../src-tauri/native/privacy.m)、[`crates/loppi-core/native/`](../crates/loppi-core/native/system_audio.m) | 登录项、权限、截图/OCR、系统声 API 等原生操作；业务数据仍由核心裁决。 |
 | Windows 桥接 | [`protocol::platform`](../crates/loppi-protocol/src/platform.rs)、[`protocol::ipc`](../crates/loppi-protocol/src/ipc.rs)、Core/GUI 的 `native/windows.cpp` | 本机安全/文件/进程、WASAPI、截图/OCR、资源/电源、播放与托盘。业务 owner 与协议保持共用；细节见 [Windows 支持](tech_docs/windows-support.md)。 |
 
@@ -148,7 +148,13 @@ Windows 使用 CPAL 麦克风与 WASAPI 进程树排除采集；QPC 坐标映射
 
 Windows 资源桥提供内存负载、进程 private bytes、电源与暂停/恢复代次；没有热传感读数，零仅为中性输入。journal 发布锁是受限普通锁文件；文件 flush 后由 MoveFileExW WRITE_THROUGH 发布，目录检查不伪称 POSIX fsync。Windows Credential Manager 复用原 service/reference 抽象。平台源码、依赖闭包与实测边界见 [Windows 支持说明](tech_docs/windows-support.md)。
 
+Core 的录制计划快照分别提供最近动作和下次开始的绝对时刻。主窗和常驻入口按本地日期显示，不从停止动作推算开始时刻。现有调度器决定启停，重试受理不代表硬件已采集。
+
+日视图的音频可用性与现场记录存在性由 Core 投影。详情笔记和修正的未提交版本仅由主窗内存持有。宿主协调退出确认，Core 提供已提交清理的范围，界面据此移除受影响的草稿。持久化和导出只读取实际提交的数据。
+
 ## 5. 外发、修订与清理边界
+
+桌面截图前根据是否配置和队列状态告知用户。桌面宿主保留告知范围，Core 在准备入队时再次核对外发条件。清理预览按执行范围投影具体影响，受理前检查时效与影响变化。受理后固定时间、声源、模式，执行时仍包含同一范围内后到的资料。
 
 循环清理原声复用已有媒体屏障、短事务、清理代次和文件删除日志。只在 Core 正常运行时按块选择最早的合格原声。待本地处理、候选归属未定、精转尚待规划、录入待办及导出正在使用的原声仍保留。提交前重查资格和设置，阅读及播放沿用清理代次。用户查询型启动只收尾已提交的删除。通知由 Core 确认可操作阻断并保存去重标识，macOS 由 Core 登录应用提交，Windows 由已有图形宿主的托盘呈现。主窗口从同一状态读取原因。
 
@@ -174,9 +180,13 @@ GUI 确认时 Core 验证预览并持久受理，固定范围、模式和声源�
 
 读取使用固定八个只读连接，每次请求持有一个短 WAL 快照，获取与 SQL 共用 3 秒预算；progress handler 在 SQLite 执行中取消超时查询，退出即回滚释放快照。每连接最多缓存一页、4 MiB，按该连接的 data_version 失效，压力下清空；缓存不是修订权威。详情修订按 256 行批量取得纠错/人物/声纹依据，组修订分页计算，沿用原摘要字节格式，旧页面 revision 仍有效。短词走时间索引，长词先探测最多 4096 个 FTS postings：常见词按时间流式校验 FTS，稀有词用 FTS 直接定位，最终可见性/去重/分页语义相同。音频范围读取通过带媒体路径／语音活动条件的 source + ended_ms 部分索引定位相交块，避免先扫描来源全部历史；来源掩码以 CASE/IN 集合表达，规避 SQLite 的 OR 分支选回旧 started_ms 索引。
 
-GUI 上下文刷新合并在途请求，仅前台聚焦时周期刷新。时间线主内容成功即展示，现场记录失败独立提示；初次空日的自动定位仍等待日期和现场记录事实。详情响应可附带 Core run、只读连接序号和 SQLite data_version 组成的 snapshot_version；它只标识同一连接的读快照，不是事件修订或新持久状态。已加载各页均来自同一快照时，周期刷新先读第一页，标识与范围相同即保留正文；任何数据库写入、连接切换或 Core 重启都沿原路径重读，缺字段的旧响应也保持原行为。持续录音有写入时该优化不会省略重读，不承诺按事件精确失效。转录合并和静态行正文只依赖内容/编辑状态，播放时钟只更新位置和选中态。连续播放由 [`src/playback.ts`](../src/playback.ts) 通过 PlaybackAudio/NativeAudio facade 管理单一原生渲染会话：一个网络/解码请求、至多当前和下一段两个 5 秒缓冲，按音频时钟接续，UI 计时只更新绝对时刻。切位置、来源、关闭或本页发起清理立即停止并淘汰旧代次，迟到结果不能发声；下一块预取失败时保留已排程的当前音频，到边界再报告读取错误；整段无媒体仍按原规则跳到下一可用时刻。跨客户端清理通过既有 ingestion 清理 generation 检测：chunk 附可选 generation，播放期间以最多一个在途 playback_valid 只读请求检查相交清理（约每 300ms 加 IPC 延迟），命中即停止并释放缓冲。校验失败安全停止；无 generation 的旧 core 响应保持单块播放，不预取。不会把清理与实时发声虚构为零延迟跨进程原子操作。交互入口不变。
+GUI 上下文刷新合并在途请求，仅前台聚焦时周期刷新。时间线主内容成功即展示，现场记录失败独立提示；初次空日的自动定位仍等待日期和现场记录事实。普通首屏沿用原详情接口。详情响应的 snapshot_version 由 Core run、只读连接序号和 SQLite data_version 组成，仅用于识别同一连接的读快照。搜索、重点、时间点或已滚动到深处的详情刷新使用 `detail_window`。精转搜索保留实际事件或手动转写的归属 ID、来源和区间，允许打开被其他事件覆盖的手动转写。Core 在目标附近按开始时间与 ID 取粗转、精转的双向页面，跨页粗转是否隐藏依据完整范围内同来源的精转覆盖。目标时刻只命中粗转时保留该句。窗口每次保留最多六页，按可见行恢复滚动。切换读连接、持续写入或刷新会重读当前窗口，翻页游标绑定范围、目标及清理代次。详情和现场记录独立返回，初次定位期间的多次刷新合并为一次后续读取。
 
-日期导航用各素材的起止时间索引寻找邻日，时间线和现场记录各自显示读取结果。日视图和缺口查询接受最长 25 小时的当地日。详情和清理代次来自同一只读快照，翻页期间代次变化会从首批重读当前范围，在原滚动区域一次替换转录文字。
+人物列表与打开的归属选择器共用一次在途读取。没有消费者时停止定时读取，有消费者时随前台恢复、人物操作和学习状态变化更新，定时刷新仅在窗口可见并聚焦时执行。按 `(person_id,id)` 查询有效和待复核绑定的部分索引保持原有排序与修订。首次请求失败允许重试，后续失败保留明确标示的上次结果，清理后作废旧目录及在途响应，保留用户输入和最初编辑修订。详情通过 `detail_valid` 核对与当前范围相交的全部数据清理。纯音频回收不销毁详情，音频本身仍须逐步复核可用性。测试与计时见[读取专项复测](tech_docs/read-performance.md)。
+
+转录合并和静态行正文只依赖内容/编辑状态，播放时钟只更新位置和选中态。连续播放由 [`src/playback.ts`](../src/playback.ts) 通过 PlaybackAudio/NativeAudio facade 管理单一原生渲染会话：一个网络/解码请求、至多当前和下一段两个 5 秒缓冲，按音频时钟接续，UI 计时只更新绝对时刻。切位置、来源、关闭或本页发起清理立即停止并淘汰旧代次，迟到结果不能发声；下一块预取失败时保留已排程的当前音频，到边界再报告读取错误；整段无媒体仍按原规则跳到下一可用时刻。跨客户端清理通过既有 ingestion 清理 generation 检测：chunk 附可选 generation，播放期间以最多一个在途 playback_valid 只读请求检查相交清理（约每 300ms 加 IPC 延迟），命中即停止并释放缓冲。校验失败安全停止；无 generation 的旧 core 响应保持单块播放，不预取。不会把清理与实时发声虚构为零延迟跨进程原子操作。交互入口不变。
+
+日期导航用各素材的起止时间索引寻找邻日，时间线和现场记录各自显示读取结果。日视图和缺口查询接受最长 25 小时的当地日。详情和清理代次来自同一只读快照，普通偏移量分页期间代次变化会从首批重读当前范围，按时间定位则重新读取目标窗口。
 
 ## 6. 构建与分发形态
 
@@ -220,7 +230,7 @@ GUI 上下文刷新合并在途请求，仅前台聚焦时周期刷新。时间�
 
 首次 GUI 路由由 Tauri 的 `onboarding.json` 管理（app_config_dir；隔离运行时为 `LOPPI_DATA_DIR/gui`），仅含 schema_version 与 completed，原子受限写入。缺失时以 Core 的 enabled_intent 或双供应商已配置迁移既有用户；损坏显式恢复，不能根据历史空白重置。完成会重新读取 Core 模型、来源、双云和原生权限，保存元数据后进入首页，不写 Start/Resume、登录项或录制计划。CLI 不依赖 GUI 标记。
 
-`SetupGroups` 在设置和首次页面共用模型/来源操作；`refreshContext` 仍是 GUI 观察入口。`CloudKeyInput` 保留未保存草稿在组件内，`setup.ts` 仅在当前 WebView 保存未确认请求 ID。云配置使用既有稳定 ID 与 mutation_receipts，`CloudConfigurationReceipt` 是只读查询；失败回执也记录，不因传输失败自动重复供应商验证。凭据只由 Core 验证并交给系统安全存储。设置页并列显示两个云服务，独立弹窗显式验证并保存；首次引导 compact 输入仍维持既有提交方式。
+`SetupGroups` 在设置和首次页面共用模型/来源操作；`refreshContext` 仍是 GUI 观察入口。`CloudKeyInput` 保留未保存草稿在组件内，`setup.ts` 仅在当前 WebView 保存未确认请求 ID。云配置使用既有稳定 ID 与 mutation_receipts，`CloudConfigurationReceipt` 是只读查询；失败回执也记录，不因传输失败自动重复供应商验证。凭据只由 Core 验证并交给系统安全存储。设置页并列显示两个云服务，独立弹窗显式验证并保存；首次引导也只在激活验证按钮时提交，失焦、回车和完成引导均不代为验证。
 
 必要语音模型在启动校验或显式安装后通过 Governor 的 Coarse 预算准入，以现有 AnalysisClient 运行 VAD 和 X-ASR 合成静音加载检查；每次各有 30 秒请求上限，退出回收子进程，不建立业务录音或发云请求。ModelState 提供 checking/downloading/installing/verifying/loading/ready/failed 和分组件错误。CampPlus 独立失败不阻断完成。模型安装按锁定包体和解包文件预算加 2 GiB 录音余量检查磁盘；废弃暂存清理、完整包复用，未完成下载重新开始。
 
@@ -239,3 +249,12 @@ GUI 上下文刷新合并在途请求，仅前台聚焦时周期刷新。时间�
 ### 人物确认的短事务与后台投影
 
 人工归属事务同时记录 `voice_enrollment_requests`，voice_loop 从只读快照准备候选并在发布时复核人工绑定身份。声学合组规划与全局声纹评分均在共享 Store 锁外执行；自动分组以当前场景快照校验后提交。既有 observation backlog 承担当前目标的增量重放，人工整组成员保存于 `local_speaker_assignments`，不依赖可变化的声学分组编号。详细状态与事务边界见[人物与声纹](tech_docs/speaker-identity.md#人工确认与后台计算的事务边界)。
+
+## 0.1.31 运行边界
+
+- [回收](../crates/loppi-core/src/recycling.rs)在维护线程维护有序游标。每片最多 64 行或 50 毫秒。写连接的临时触发器记录最早失效范围，事务失败会一起撤销。读快照先释放，再按导出、整理、精转、声纹、清理和 Store 顺序复验。逻辑失效与待删入同一事务，物理删除回执另记。状态读取只用上次观测。历史盘点遇到已入账且不需修正的文件跳过写事务。全保护尾页核查用已有分析、恢复和留存三个部分索引查空队列，避免每片重复扫描带媒体的历史行。
+- [采集进度](../crates/loppi-core/src/capture_health.rs)按来源分别观测，控制层继续拥有意图和退避。原声与缺口仍由现有入库路径确认。[模型检查](../crates/loppi-core/src/model_checks.rs)区分临时资源压力与安装问题。通知沿用持久状态，桌面入口保留定期兜底刷新。
+- 队列在发出前复查最新许可，释放写锁后等待网络。用量与任务状态见[云端用量](tech_docs/cloud_usage.md)。详情窗口按命中身份读取，清理后作废旧投影。人物按消费者加载，外部 Agent 字段及游标见[读取契约](tech_docs/agent-context.md)。
+- [协议协调](../crates/loppi-protocol/src/lifecycle.rs)负责后台身份、交接和退出屏障。[桌面宿主](../src-tauri/src/lifecycle.rs)串行化退出、核查、继续和更新。阻塞等待在 UI 线程外。可取消退出先暂停入口刷新，核查不拉起进程，继续时只读取状态。强制系统退出单独收尾。macOS 在当前 Tao 委托缺少 applicationShouldTerminate: 时补充用户退出回调。带系统原因的 Quit Apple Event 沿用原生收尾，普通退出异步交给同一协调器。若宿主升级后更换委托类或自行实现该方法，需重新验证此路径。
+- [资源调度](../crates/loppi-core/src/resources.rs)在受限状态只为积压至少 10 秒的本地粗转缩短等待。接电、非低电量模式、采集和 VAD 正常、请求及写锁无明显阻塞、磁盘和总量有余时，单纯 Fair 热状态允许间隔 1 秒。内存警告时仅限已驻留且有有效占用读数的语音模型，实测总占用距软限至少 128 MiB 才允许同样的 1 秒间隔。模型重检需要新建进程，已有语音进程或排队的语音任务时延后重检，检查本身永远按冷加载预算申请。首次调度直接取系统快照，避免周期采样前短暂忽略严重压力。其他受限路径仍为 5 秒。重模型互斥、峰值预算和 Critical 停止规则保持不变。
+- 音频封块时，若同一回调被分到相邻两块且两次取整导致后一块起点早于前一块终点恰好 1 毫秒，就使用已封块终点。跨回调边界、正向缺口和较大时钟偏移保留原始时间。覆盖率工具不做填补。

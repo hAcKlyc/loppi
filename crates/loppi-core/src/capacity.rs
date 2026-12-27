@@ -109,7 +109,7 @@ mod tests {
     fn pending_recycle_bytes_hold_quota_until_physical_deletion_is_receipted() {
         let store = crate::Store::new(Connection::open_in_memory().unwrap()).unwrap();
         let limit = 64 * 1024 * 1024;
-        let older = crate::now_ms().unwrap() - 130_000;
+        let older = crate::now_ms().unwrap();
         store
             .db
             .execute(
@@ -134,6 +134,17 @@ mod tests {
         crate::cleanup::finish_deletion(&store.db, "fixture", false, older).unwrap();
         let failed = store.state().unwrap();
         assert!(failed.storage.recycle_delete_failed);
+        assert!(!failed.storage.recycle_delete_denied);
+        crate::cleanup::acknowledge_deletion(
+            &store.db,
+            "fixture",
+            &Err("deletion_denied".into()),
+            older,
+        )
+        .unwrap();
+        let denied = store.state().unwrap();
+        assert!(denied.storage.recycle_delete_failed && denied.storage.recycle_delete_denied);
+        assert_eq!(denied.audio_used_bytes, limit);
         assert_eq!(recovery.observe(now, free, &failed, true), (false, false));
 
         crate::cleanup::finish_deletion(&store.db, "fixture", true, older).unwrap();

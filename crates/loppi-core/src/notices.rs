@@ -2,9 +2,31 @@ use crate::{AudioSource, CoreState, LogEvent, LogLevel, capacity};
 use loppi_protocol::{
     AttentionKind as Kind, AttentionNavigation, AttentionNotice, ClientKind, SourcePhase,
 };
+use loppi_protocol::{SourceProgress, SourceStage};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+pub fn run(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
+    let _ = shared.notice_waker.set(std::thread::current());
+    let mut monitor = Monitor::default();
+    while !stop.load(Ordering::Acquire) {
+        let _ = monitor.tick(&shared);
+        // An OS submission can wait for 800 ms. Keep the next pass inside
+        // five seconds even when a notification permission prompt times out.
+        std::thread::park_timeout(Duration::from_secs(3));
+    }
+}
+
+fn source_due(phase: SourcePhase, progress: &SourceProgress) -> bool {
+    phase == SourcePhase::Unavailable
+        && (progress.stage == SourceStage::PermissionDenied
+            || progress.active_without_progress_ms >= 120_000)
+}
 
 pub fn init(db: &Connection) -> Result<(), String> {
     db.execute_batch(
@@ -16,9 +38,16 @@ pub fn init(db: &Connection) -> Result<(), String> {
 }
 
 pub fn pending(db: &Connection, mask: i32) -> Result<Option<AttentionNotice>, String> {
+    // Windows delivers one notice through each GUI snapshot. Rotate the
+    // starting kind if a previous OS request could not be acknowledged.
+    let offset = if cfg!(windows) {
+        (crate::now_ms()? / 1000 % 8) as i32
+    } else {
+        0
+    };
     db.query_row(
-        "SELECT kind,id FROM attention_notices WHERE submitted=0 AND (1<<kind)&?1!=0 ORDER BY kind LIMIT 1",
-        [mask],
+        "SELECT kind,id FROM attention_notices WHERE submitted=0 AND (1<<kind)&?1!=0 ORDER BY (kind-1+?2)%8 LIMIT 1",
+        [mask,offset],
         |row| Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?)),
     )
     .optional()
@@ -69,7 +98,7 @@ fn quota_needs_action(state: &loppi_protocol::ServiceState) -> bool {
     state.storage.audio_quota_reached
         && if state.storage.recycle_audio {
             state.audio_used_bytes >= capacity::recycling_watermark(state.audio_limit_bytes)
-                && (state.storage.recycle_delete_failed || state.storage.can_recycle == Some(false))
+                && (state.storage.recycle_delete_denied || state.storage.can_recycle == Some(false))
         } else {
             state.audio_used_bytes >= state.audio_limit_bytes
         }
@@ -83,7 +112,8 @@ pub fn delivery_mask(
 ) -> Result<i32, String> {
     use loppi_protocol::CaptureBlocker;
     let recording = state.enabled_intent && !state.paused_intent;
-    let awake = crate::resources::power().sleeping == 0;
+    let awake = crate::resources::power().sleeping == 0
+        && crate::system_audio::main_display_asleep() != Some(true);
     let model_phase = shared.models.lock().map_err(|e| e.to_string())?.phase;
     let kinds = [
         (Kind::AudioQuota, recording && quota_needs_action(state)),
@@ -91,16 +121,16 @@ pub fn delivery_mask(
             Kind::SystemDisk,
             recording
                 && state.storage.system_disk_low
-                && (!state.storage.disk_space_known
-                    || state.disk_free_bytes <= capacity::DISK_RESUME_BYTES),
+                && state.storage.disk_space_known
+                && state.disk_free_bytes <= capacity::DISK_RESUME_BYTES,
         ),
         (
             Kind::SystemAudio,
-            awake && recording && state.system_phase == SourcePhase::Unavailable,
+            awake && recording && source_due(state.system_phase, &state.system_progress),
         ),
         (
             Kind::Microphone,
-            awake && recording && state.microphone_phase == SourcePhase::Unavailable,
+            awake && recording && source_due(state.microphone_phase, &state.microphone_progress),
         ),
         (Kind::CloudLlm, blocked(db, "llm")?),
         (Kind::CloudAsr, blocked(db, "asr")?),
@@ -130,53 +160,67 @@ fn models_need_action(phase: loppi_protocol::ModelPhase) -> bool {
 
 #[derive(Default)]
 pub struct Monitor {
-    attention_since: [Option<Instant>; 8],
     cloud_clear_since: [Option<Instant>; 2],
-    last_sample: Option<Instant>,
     #[cfg(target_os = "macos")]
-    last_delivery: Option<(Uuid, Instant)>,
+    last_delivery: [Option<(Uuid, Instant)>; 8],
 }
 
 impl Monitor {
+    fn reconcile(&mut self, db: &Connection, checks: &[(Kind, bool, bool)]) -> Result<i32, String> {
+        // One bounded read makes the steady-state check read-only. Persist
+        // transitions only. A temporary pause suppresses an unresolved ID,
+        // while confirmed recovery makes a subsequent fault a new episode.
+        let existing: i32 = db
+            .query_row(
+                "SELECT coalesce(sum(1<<kind),0) FROM attention_notices",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut active = 0;
+        for &(kind, due, recovered) in checks {
+            let bit = 1 << kind.code();
+            if recovered {
+                #[cfg(target_os = "macos")]
+                {
+                    self.last_delivery[kind.code() as usize - 1] = None;
+                }
+                if existing & bit != 0 {
+                    db.execute("DELETE FROM attention_notices WHERE kind=?1", [kind.code()])
+                        .map_err(|e| e.to_string())?;
+                }
+            } else if due {
+                active |= bit;
+                if existing & bit == 0 {
+                    db.execute(
+                        "INSERT OR IGNORE INTO attention_notices(kind,id) VALUES(?1,?2)",
+                        params![kind.code(), Uuid::new_v4().to_string()],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(active)
+    }
+
     pub fn tick(&mut self, shared: &CoreState) -> Result<(), String> {
         let now = Instant::now();
-        if !shared.normal_run.load(std::sync::atomic::Ordering::Acquire)
-            || self
-                .last_sample
-                .is_some_and(|last| now.duration_since(last) < Duration::from_secs(5))
-        {
+        if !shared.normal_run.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.last_sample = Some(now);
         let state = shared.service_state()?;
         let power = crate::resources::power();
         let awake = power.sleeping == 0 && crate::system_audio::main_display_asleep() != Some(true);
         let wants_recording = state.enabled_intent && !state.paused_intent;
         let disk_low = state.storage.system_disk_low
-            && (!state.storage.disk_space_known
-                || state.disk_free_bytes <= capacity::DISK_RESUME_BYTES);
+            && state.storage.disk_space_known
+            && state.disk_free_bytes <= capacity::DISK_RESUME_BYTES;
         let quota_action = quota_needs_action(&state);
-        let system_failure = state.system_phase == SourcePhase::Unavailable;
-        let microphone_failure = state.microphone_phase == SourcePhase::Unavailable;
-        let (llm, asr, system_durable, mic_durable) = {
+        let system_failure = source_due(state.system_phase, &state.system_progress);
+        let microphone_failure = source_due(state.microphone_phase, &state.microphone_progress);
+        let (llm, asr) = {
             let store = shared.store.lock().map_err(|e| e.to_string())?;
-            let durable = |source: &str| {
-                store
-                    .db
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM recording_sessions
-                 WHERE source=?1 AND state='open' AND last_confirmed_ms>started_ms)",
-                        [source],
-                        |row| row.get::<_, bool>(0),
-                    )
-                    .map_err(|e| e.to_string())
-            };
-            (
-                blocked(&store.db, "llm")?,
-                blocked(&store.db, "asr")?,
-                state.system_recording && durable("system")?,
-                state.microphone_recording && durable("microphone")?,
-            )
+            (blocked(&store.db, "llm")?, blocked(&store.db, "asr")?)
         };
         let setup_needed = state.capture_blocker == loppi_protocol::CaptureBlocker::SetupIncomplete;
         let phase = shared.models.lock().map_err(|e| e.to_string())?.phase;
@@ -186,82 +230,63 @@ impl Monitor {
                 Kind::AudioQuota,
                 wants_recording && quota_action,
                 !state.storage.audio_quota_reached,
-                if state.storage.recycle_audio { 120 } else { 0 },
             ),
             (
                 Kind::SystemDisk,
                 wants_recording && disk_low,
                 !state.storage.system_disk_low,
-                120,
             ),
             (
                 Kind::SystemAudio,
                 awake && wants_recording && system_failure,
-                system_durable || !state.system_enabled,
-                120,
+                state.system_recording || !state.system_enabled,
             ),
             (
                 Kind::Microphone,
                 awake && wants_recording && microphone_failure,
-                mic_durable || !state.microphone_enabled,
-                120,
+                state.microphone_recording || !state.microphone_enabled,
             ),
-            (Kind::CloudLlm, llm, self.cloud_clear(0, llm, now), 0),
-            (Kind::CloudAsr, asr, self.cloud_clear(1, asr, now), 0),
-            (
-                Kind::Setup,
-                wants_recording && setup_needed,
-                !setup_needed,
-                0,
-            ),
+            (Kind::CloudLlm, llm, self.cloud_clear(0, llm, now)),
+            (Kind::CloudAsr, asr, self.cloud_clear(1, asr, now)),
+            (Kind::Setup, wants_recording && setup_needed, !setup_needed),
             (
                 Kind::Models,
                 wants_recording && model_needs_action,
                 matches!(phase, loppi_protocol::ModelPhase::Ready),
-                0,
             ),
         ];
-        let active_mask = checks
-            .iter()
-            .filter(|(_, action, _, _)| *action)
-            .fold(0, |mask, (kind, _, _, _)| mask | 1 << kind.code());
         let notice = {
             let store = shared.store.lock().map_err(|e| e.to_string())?;
-            for (index, (kind, needs_action, recovered, wait)) in checks.into_iter().enumerate() {
-                if recovered {
-                    store
-                        .db
-                        .execute("DELETE FROM attention_notices WHERE kind=?1", [kind.code()])
-                        .map_err(|e| e.to_string())?;
-                }
-                if !needs_action {
-                    self.attention_since[index] = None;
-                    continue;
-                }
-                let since = *self.attention_since[index].get_or_insert(now);
-                if now.duration_since(since) >= Duration::from_secs(wait) {
-                    store
-                        .db
-                        .execute(
-                            "INSERT OR IGNORE INTO attention_notices(kind,id) VALUES(?1,?2)",
-                            params![kind.code(), Uuid::new_v4().to_string()],
-                        )
-                        .map_err(|e| e.to_string())?;
-                }
-            }
+            let active_mask = self.reconcile(&store.db, &checks)?;
+            // A denied OS submission must not starve unrelated episodes.
+            #[cfg(target_os = "macos")]
+            let active_mask =
+                self.last_delivery
+                    .iter()
+                    .enumerate()
+                    .fold(active_mask, |mask, (index, last)| {
+                        if last
+                            .is_some_and(|(_, at)| now.duration_since(at) < Duration::from_secs(60))
+                        {
+                            mask & !(1 << (index + 1))
+                        } else {
+                            mask
+                        }
+                    });
             pending(&store.db, active_mask)?
         };
         #[cfg(target_os = "macos")]
         if let Some(notice) = notice {
-            let retry = self.last_delivery.is_none_or(|(id, when)| {
-                id != notice.id || now.duration_since(when) >= Duration::from_secs(60)
-            });
+            let retry =
+                self.last_delivery[notice.kind.code() as usize - 1].is_none_or(|(id, when)| {
+                    id != notice.id || now.duration_since(when) >= Duration::from_secs(60)
+                });
             // A pending episode may outlive a pause or a transient repair.
             let currently_needed = checks
                 .iter()
-                .any(|(kind, action, _, _)| *kind == notice.kind && *action);
+                .any(|(kind, action, _)| *kind == notice.kind && *action);
             if retry && currently_needed && awake {
-                self.last_delivery = Some((notice.id, now));
+                self.last_delivery[notice.kind.code() as usize - 1] = Some((notice.id, now));
                 if deliver(&notice) {
                     let store = shared.store.lock().map_err(|e| e.to_string())?;
                     acknowledge(&store.db, notice.id)?;
@@ -338,4 +363,101 @@ pub fn navigation() -> Option<AttentionNavigation> {
     }
     #[cfg(not(target_os = "macos"))]
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn every_retry_phase_reaches_the_continuous_source_deadline() {
+        for period in [5000u64, 5020, 5500, 6000] {
+            for offset in (0..period).step_by(25) {
+                let origin = Instant::now();
+                let db = Connection::open_in_memory().unwrap();
+                let mut t = crate::capture_health::Tracker::default();
+                t.intent(true, true, origin);
+                let mut attempt_at = 0;
+                let mut next = offset;
+                let mut wait = 2000;
+                let mut id = Uuid::new_v4();
+                t.attempt(id);
+                while next <= 130_000 {
+                    while next >= attempt_at + 3500 {
+                        t.ended(id, Some("callbacks stalled"));
+                        attempt_at += 3500 + wait;
+                        wait = (wait * 2).min(30000);
+                    }
+                    if next >= attempt_at {
+                        id = Uuid::new_v4();
+                        t.attempt(id);
+                        t.observe(
+                            id,
+                            &crate::source_process::Progress::default(),
+                            origin + Duration::from_millis(next),
+                        );
+                    }
+                    let p = t
+                        .project(&db, origin + Duration::from_millis(next))
+                        .unwrap();
+                    let phase = if p.reason().is_some() {
+                        SourcePhase::Unavailable
+                    } else {
+                        SourcePhase::Starting
+                    };
+                    if source_due(phase, &p) {
+                        break;
+                    }
+                    next += period;
+                }
+                assert!(
+                    (120_000..=130_000).contains(&next),
+                    "{period} {offset} {next}"
+                );
+            }
+        }
+        let denied = SourceProgress {
+            stage: SourceStage::PermissionDenied,
+            ..Default::default()
+        };
+        assert!(source_due(SourcePhase::Unavailable, &denied));
+        assert!(!source_due(SourcePhase::Idle, &denied));
+        assert!(!source_due(SourcePhase::Recording, &denied));
+    }
+
+    #[test]
+    fn delivery_identity_survives_restart_pause_and_escalation_until_real_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notices.sqlite");
+        let microphone = (Kind::Microphone, true, false);
+        let system = (Kind::SystemAudio, true, false);
+        let db = Connection::open(&file).unwrap();
+        init(&db).unwrap();
+        let mut monitor = Monitor::default();
+        let mask = monitor.reconcile(&db, &[microphone, system]).unwrap();
+        let first = pending(&db, mask).unwrap().unwrap();
+        acknowledge(&db, first.id).unwrap();
+        let second = pending(&db, mask).unwrap().unwrap();
+        assert_ne!(first.kind, second.kind);
+        drop(db);
+        let db = Connection::open(file).unwrap();
+        let mut monitor = Monitor::default();
+        let paused = [
+            (Kind::Microphone, false, false),
+            (Kind::SystemAudio, false, false),
+        ];
+        let mask = monitor.reconcile(&db, &paused).unwrap();
+        assert!(pending(&db, mask).unwrap().is_none());
+        let mask = monitor.reconcile(&db, &[microphone, system]).unwrap();
+        assert_eq!(pending(&db, mask).unwrap().unwrap().id, second.id);
+        acknowledge(&db, second.id).unwrap();
+        let mask = monitor.reconcile(&db, &[microphone, system]).unwrap();
+        assert!(pending(&db, mask).unwrap().is_none());
+        monitor
+            .reconcile(&db, &[(first.kind, false, true)])
+            .unwrap();
+        let mask = monitor.reconcile(&db, &[microphone, system]).unwrap();
+        let third = pending(&db, mask).unwrap().unwrap();
+        assert_eq!(third.kind, first.kind);
+        assert_ne!(third.id, first.id);
+    }
 }

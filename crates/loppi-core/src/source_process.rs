@@ -23,6 +23,8 @@ struct Config {
 pub struct Progress {
     ready: bool,
     pub frames: u64,
+    #[serde(default)]
+    pub saved_until_ms: Option<i64>,
     blocks: usize,
     dropped_packets: u64,
     finished: bool,
@@ -297,7 +299,14 @@ fn monitor(
             exited = Some(status);
             continue; // Drain the final pipe frame after observing exit.
         }
-        if stopping.is_some_and(|at: Instant| at.elapsed() >= deadlines.stop) {
+        // An unopened helper has no capture buffers to drain. A stuck open
+        // must not keep a requested replacement waiting for the HAL deadline.
+        let stop_limit = if ready {
+            deadlines.stop
+        } else {
+            deadlines.stop.min(Duration::from_secs(1))
+        };
+        if stopping.is_some_and(|at: Instant| at.elapsed() >= stop_limit) {
             return Err("capture source stop timed out".into());
         }
         if heard.elapsed() > deadlines.heartbeat {
@@ -383,18 +392,21 @@ pub fn run_child(parent: i32) -> Result<(), String> {
     crate::pipe_io::nonblocking(&std::io::stdout()).map_err(|e| e.to_string())?;
     let ready = Arc::new(AtomicBool::new(false));
     let frames = Arc::new(AtomicU64::new(0));
+    let saved_until = Arc::new(std::sync::atomic::AtomicI64::new(0));
     let finished = Arc::new(AtomicBool::new(false));
     let metrics = Arc::new(std::sync::OnceLock::<Arc<crate::capture::Metrics>>::new());
     let heartbeat = {
         let metrics = Arc::clone(&metrics);
         let ready = Arc::clone(&ready);
         let frames = Arc::clone(&frames);
+        let saved_until = Arc::clone(&saved_until);
         let finished = Arc::clone(&finished);
         std::thread::spawn(move || {
             while !finished.load(Ordering::Acquire) {
                 emit(&Progress {
                     ready: ready.load(Ordering::Acquire),
                     frames: frames.load(Ordering::Acquire),
+                    saved_until_ms: Some(saved_until.load(Ordering::Acquire)).filter(|t| *t > 0),
                     capture: metrics.get().map(|m| m.view()),
                     ..Default::default()
                 });
@@ -413,12 +425,15 @@ pub fn run_child(parent: i32) -> Result<(), String> {
         .join(crate::source_name(config.session.source));
     let mut journal = ingestion::Journal::new(&directory, config.session.clone())?;
     let persist = |event| {
-        let added = match &event {
-            record::RecordEvent::Block(b) if !b.preparing => b.frames as u64,
-            _ => 0,
+        let saved = match &event {
+            record::RecordEvent::Block(b) if !b.preparing => Some((b.frames as u64, b.ended_ms)),
+            _ => None,
         };
         journal.persist(event)?;
-        frames.fetch_add(added, Ordering::Release);
+        if let Some((added, end)) = saved {
+            saved_until.store(end, Ordering::Release);
+            frames.fetch_add(added, Ordering::Release);
+        }
         Ok(())
     };
     let result = record::record_session(
@@ -435,12 +450,14 @@ pub fn run_child(parent: i32) -> Result<(), String> {
     );
     finished.store(true, Ordering::Release);
     let _ = heartbeat.join();
-    emit(&finished_progress(
+    let mut last = finished_progress(
         result,
         ready.load(Ordering::Acquire),
         frames.load(Ordering::Acquire),
         metrics.get().map(|m| m.view()),
-    ));
+    );
+    last.saved_until_ms = Some(saved_until.load(Ordering::Acquire)).filter(|t| *t > 0);
+    emit(&last);
     Ok(())
 }
 
@@ -558,6 +575,24 @@ mod tests {
         assert_eq!(decoded.capture.unwrap().dropped_frames, 1024);
     }
     fn fixture(code: &str, stop: bool) -> (Result<record::RecordResult, String>, Duration, u32) {
+        fixture_progress(
+            code,
+            &AtomicBool::new(stop),
+            |_, _| {},
+            Deadlines {
+                stop: Duration::from_millis(200),
+                start: Duration::from_secs(1),
+                progress: Duration::from_millis(250),
+                heartbeat: Duration::from_secs(1),
+            },
+        )
+    }
+    fn fixture_progress(
+        code: &str,
+        stop: &AtomicBool,
+        progress: impl FnMut(u32, &Progress),
+        deadlines: Deadlines,
+    ) -> (Result<record::RecordResult, String>, Duration, u32) {
         let child = loppi_protocol::platform::command(if cfg!(windows) {
             "python.exe"
         } else {
@@ -585,19 +620,49 @@ mod tests {
         let result = monitor(
             child,
             config,
-            &AtomicBool::new(stop),
+            stop,
             &AtomicU64::new(0),
             || {},
-            |_, _| {},
-            Deadlines {
-                stop: Duration::from_millis(200),
-                start: Duration::from_secs(1),
-                progress: Duration::from_millis(250),
-                heartbeat: Duration::from_secs(1),
-            },
+            progress,
+            deadlines,
         );
         (result, started.elapsed(), pid)
     }
+    #[test]
+    fn retry_reaps_a_heartbeat_only_helper_before_its_start_deadline() {
+        let mut tracker = crate::capture_health::Tracker::default();
+        let session = uuid::Uuid::new_v4();
+        let start = Instant::now();
+        tracker.intent(true, true, start);
+        tracker.attempt(session);
+        let stop = AtomicBool::new(false);
+        let (result, elapsed, pid) = fixture_progress(
+            "import time,json; message={'ready':False,'frames':0,'blocks':0,'dropped_packets':0,'finished':False,'error':None}\nwhile True: print(json.dumps(message),flush=True); time.sleep(0.04)",
+            &stop,
+            |_, p| {
+                let now = start + Duration::from_secs(12);
+                tracker.observe(session, p, now);
+                if !stop.load(Ordering::Acquire) {
+                    tracker.request_retry();
+                    assert!(tracker.take_retry(Some(&stop), now));
+                }
+            },
+            Deadlines {
+                start: Duration::from_secs(5),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            result.err().as_deref(),
+            Some("capture source stop timed out")
+        );
+        assert!(elapsed < Duration::from_secs(4));
+        #[cfg(unix)]
+        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
+        #[cfg(windows)]
+        assert!(!crate::analysis::process_alive(pid));
+    }
+
     #[test]
     fn unresponsive_native_stop_is_killed_and_reaped_by_deadline() {
         let (result, elapsed, pid) = fixture("import time; time.sleep(60)", true);

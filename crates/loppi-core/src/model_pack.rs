@@ -112,6 +112,23 @@ impl Assets {
         self.root.join(&manifest().speaker_file)
     }
 
+    pub fn revision(&self, speaker: bool) -> Vec<Option<(u64, std::time::SystemTime)>> {
+        let kind = if speaker { "speaker" } else { "speech" };
+        std::iter::once("models.lock.json")
+            .chain(
+                manifest()
+                    .files
+                    .iter()
+                    .filter(|a| a.kind == kind)
+                    .map(|a| a.path.as_str()),
+            )
+            .map(|path| {
+                let m = fs::symlink_metadata(self.root.join(path)).ok()?;
+                Some((m.len(), m.modified().ok()?))
+            })
+            .collect()
+    }
+
     pub fn verify(&self, speaker: bool) -> Result<(), String> {
         let lock = self.root.join("models.lock.json");
         if fs::symlink_metadata(&lock)

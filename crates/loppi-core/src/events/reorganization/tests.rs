@@ -167,6 +167,51 @@ fn invalid_final_overlap_or_unknown_id_rolls_back_all_edits() {
     }
 }
 #[test]
+fn overlapping_new_event_rolls_back_and_releases_the_queue_after_bounded_retries() {
+    use crate::task_runtime::{Lane, Runtime};
+    let (mut db, _, _) = fixture();
+    let mut task = job(&mut db);
+    let id = task.id;
+    let runtime = Runtime::new(Default::default());
+    let proposal = json!({"events":[event(None,1000,6000,"microphone","overlap")],"retire_event_ids":[]});
+    for attempt in 1..=3 {
+        let now = attempt * 1_000_000;
+        let sent = input(&db, &task).unwrap();
+        let mut saves = 0;
+        let error = runtime
+            .persist(Lane::Llm, || {
+                saves += 1;
+                assert_eq!(saves, 1, "overlap must not trigger a disk retry");
+                publish_fit_with_input(&mut db, &task, &sent, proposal.clone(), now)
+            })
+            .unwrap_err();
+        assert_eq!(error, "invalid_fit_boundary_overlap");
+        assert_eq!(count(&db, "SELECT count(*) FROM named_events"), 2);
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM named_events WHERE deleted_ms IS NULL AND revision=1 AND origin='manual'"),
+            2
+        );
+        task_failed(&db, &task, &error, now + 1).unwrap();
+        if attempt == 1 {
+            let other = job(&mut db);
+            assert_ne!(other.id, id);
+            publish_fit(&mut db, &other, json!({"events":[]}), now + 2).unwrap();
+        }
+        if attempt < 3 {
+            task = take_task(&mut db, CloudProvider::Llm, now + 999_999)
+                .unwrap()
+                .unwrap();
+            assert_eq!(task.id, id);
+        }
+    }
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM cloud_tasks WHERE state='failed' AND attempts=3 AND error_code='invalid_fit_boundary_overlap'"),
+        1
+    );
+    assert!(take_task(&mut db, CloudProvider::Llm, 10_000_000).unwrap().is_none());
+}
+
+#[test]
 fn stale_input_does_not_overwrite_a_new_user_edit() {
     let (mut db, a, b) = fixture();
     let task = job(&mut db);

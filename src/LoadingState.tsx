@@ -33,6 +33,7 @@ export function LoadingSkeleton({
 // Presentation only: readiness and errors stay with each existing request owner.
 export function LoadBoundary({
 	ready,
+	stale = false,
 	error,
 	retry,
 	label,
@@ -41,6 +42,7 @@ export function LoadBoundary({
 	compact,
 }: {
 	ready: boolean;
+	stale?: boolean;
 	error?: string | null;
 	retry?: () => void;
 	label: string;
@@ -53,7 +55,8 @@ export function LoadBoundary({
 			{error && (
 				<div className="detail-load-error" role="alert">
 					<span>
-						{label}读取失败：{error}
+						{label}
+						{stale ? "未更新" : "读取失败"}：{error}
 					</span>
 					{retry && (
 						<Button type="button" tone="quiet" onClick={retry}>

@@ -113,6 +113,7 @@ fn agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(60))
+            .redirects(0)
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(45))
             .timeout_write(Duration::from_secs(30))
@@ -155,12 +156,18 @@ impl ChatHttp {
         Ok(Self { runtime, client })
     }
 
-    fn send(
+    fn send<'m>(
         &self,
         endpoint: &str,
         key: &str,
         body: String,
         deadline: Instant,
+        admission: Option<(
+            &'m dyn Meter,
+            &str,
+            &mut String,
+            &mut Option<crate::usage::Flight<'m>>,
+        )>,
     ) -> Result<ChatBody<'_>, Failure> {
         let timeout = remaining(deadline)?;
         let request = self
@@ -172,9 +179,21 @@ impl ChatHttp {
             .body(body);
         let response = self
             .runtime
-            .block_on(async { request.send().await })
+            .block_on(async {
+                if let Some((meter, model, id, flight)) = admission {
+                    let permit = meter.admit(model, None, None)?;
+                    let (usage, active) = permit.start();
+                    *id = usage;
+                    *flight = Some(active);
+                }
+                Ok::<_, Failure>(request.send().await)
+            })?
             .map_err(|error| {
-                if error.is_timeout() {
+                if error.is_connect() || error.is_builder() {
+                    // No HTTP request reached the supplier. A closed stream
+                    // after handoff is deliberately *not* classified here.
+                    "provider_not_sent"
+                } else if error.is_timeout() {
                     timeout_code(deadline)
                 } else {
                     "provider_transport"
@@ -501,7 +520,15 @@ pub fn chat_markdown(
     on_content: &mut dyn FnMut(&str),
 ) -> Result<String, Failure> {
     let (id, response) = chat_response(
-        key, model, system, json!(user), deadline, meter, true, DEEPSEEK_URL, Some(on_content),
+        key,
+        model,
+        system,
+        json!(user),
+        deadline,
+        meter,
+        true,
+        DEEPSEEK_URL,
+        Some(on_content),
     )?;
     observe_usage(meter, meter.llm_response(&id, &response));
     Ok(complete_chat_content(&response)?.to_owned())
@@ -514,7 +541,7 @@ fn image_content(png_base64: &str) -> Value {
     ])
 }
 
-fn chat_content(
+pub(crate) fn chat_content(
     key: &str,
     model: &str,
     system: &str,
@@ -524,8 +551,9 @@ fn chat_content(
     thinking: bool,
     endpoint: &str,
 ) -> Result<Value, Failure> {
-    let (id, response) =
-        chat_response(key, model, system, user, deadline, meter, thinking, endpoint, None)?;
+    let (id, response) = chat_response(
+        key, model, system, user, deadline, meter, thinking, endpoint, None,
+    )?;
     parse_metered_chat_content(meter, &id, &response)
 }
 
@@ -568,13 +596,21 @@ fn chat_response(
         }
     }
     remaining(deadline)?;
-    let usage_id = meter.begin(model, None, None)?;
+    let mut usage_id = String::new();
+    let mut flight = None;
     if offline_test() && endpoint == DEEPSEEK_URL {
         return Err("test_offline".to_owned().into());
     }
     let headers_started = Instant::now();
-    let response =
-        chat_http().and_then(|client| client.send(endpoint, key, body.to_string(), deadline));
+    let response = chat_http().and_then(|client| {
+        client.send(
+            endpoint,
+            key,
+            body.to_string(),
+            deadline,
+            Some((meter, model, &mut usage_id, &mut flight)),
+        )
+    });
     let headers_ms = headers_started.elapsed().as_millis() as u64;
     let body_started = Instant::now();
     let response = metered_result(
@@ -744,19 +780,31 @@ fn volc_request(
     request_id: Uuid,
     body: Value,
     deadline: Instant,
+    meter: &dyn Meter,
+    submission: Option<(i64, &mut String)>,
 ) -> Result<(String, String, Value), Failure> {
     if offline_test() {
         return Err("test_offline".to_owned().into());
     }
-    let response = agent()
+    let body = body.to_string();
+    let request = agent()
         .post(url)
         .timeout(remaining(deadline)?)
         .set("X-Api-Key", key)
         .set("X-Api-Resource-Id", VOLC_RESOURCE)
         .set("X-Api-Request-Id", &request_id.to_string())
         .set("X-Api-Sequence", "-1")
-        .set("Content-Type", "application/json")
-        .send_string(&body.to_string());
+        .set("Content-Type", "application/json");
+    let permit = meter.admit(
+        VOLC_RESOURCE,
+        Some(request_id),
+        submission.as_ref().map(|(ms, _)| *ms),
+    )?;
+    let (id, _flight) = permit.start();
+    if let Some((_, out)) = submission {
+        *out = id;
+    }
+    let response = request.send_string(&body);
     let response = checked_response(response)?;
     let status = response
         .header("X-Api-Status-Code")
@@ -794,12 +842,17 @@ pub fn submit_audio(
     }
     let body = audio_body(audio, name, vocabulary);
     remaining(deadline)?;
-    let usage_id = meter.begin(VOLC_RESOURCE, Some(request_id), Some(duration_ms))?;
-    let (status, _, response) = metered_result(
+    let mut usage_id = String::new();
+    let result = volc_request(
+        VOLC_SUBMIT,
+        key,
+        request_id,
+        body,
+        deadline,
         meter,
-        &usage_id,
-        volc_request(VOLC_SUBMIT, key, request_id, body, deadline),
-    )?;
+        Some((duration_ms, &mut usage_id)),
+    );
+    let (status, _, response) = metered_result(meter, &usage_id, result)?;
     observe_usage(meter, meter.asr_response(request_id, &status, &response));
     if status == "20000000" {
         Ok(())
@@ -846,8 +899,15 @@ pub fn query_audio(
     deadline: Instant,
     meter: &dyn Meter,
 ) -> Result<AsrQuery, Failure> {
-    let (status, message, response) =
-        volc_request(VOLC_QUERY, key, request_id, json!({}), deadline)?;
+    let (status, message, response) = volc_request(
+        VOLC_QUERY,
+        key,
+        request_id,
+        json!({}),
+        deadline,
+        meter,
+        None,
+    )?;
     parse_metered_asr_query(meter, request_id, &status, &message, &response)
 }
 
@@ -1192,9 +1252,16 @@ mod tests {
                 let mut bytes = vec![0; size];
                 reader.read_exact(&mut bytes).unwrap();
                 let request: Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(request["messages"][1]["content"][1]["image_url"]["detail"], "original");
-                assert!(request["messages"][1]["content"][1]["image_url"]["url"]
-                    .as_str().unwrap().starts_with("data:image/png;base64,"));
+                assert_eq!(
+                    request["messages"][1]["content"][1]["image_url"]["detail"],
+                    "original"
+                );
+                assert!(
+                    request["messages"][1]["content"][1]["image_url"]["url"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("data:image/png;base64,")
+                );
                 assert_eq!(request["response_format"]["type"], "json_object");
                 assert_eq!(request["thinking"]["type"], "disabled");
                 assert!(request.get("reasoning_effort").is_none());
@@ -1366,19 +1433,29 @@ mod tests {
         assert_eq!(rejected.code, "provider_http_429");
         assert_eq!(rejected.retry_after_ms, Some(2000));
         assert_eq!(meter.0.get(), 3);
-        // Preflight failure still stops before any network call.
+        // Exercise the actual adapter even in the offline smoke suite. A
+        // failed preflight must not establish a connection, even to loopback.
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/test", socket.local_addr().unwrap());
         assert_eq!(
-            chat(
+            chat_content(
                 "unused",
                 "deepseek-flash",
                 "",
-                "",
-                Instant::now() + Duration::from_secs(1),
-                &meter
+                Value::Null,
+                Instant::now() + Duration::from_secs(5),
+                &meter,
+                false,
+                &endpoint,
             )
             .unwrap_err()
             .code,
             "storage_unavailable"
+        );
+        assert_eq!(
+            socket.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
     }
 
@@ -1476,8 +1553,8 @@ mod tests {
                 Some(&mut |body| prefixes.push(body.to_owned())),
                 &mut observed,
             )
-                .unwrap_err()
-                .code,
+            .unwrap_err()
+            .code,
             "provider_incomplete_output"
         );
         assert_eq!(prefixes, ["{\"ok\":", "{\"ok\":true}"]);
@@ -1496,7 +1573,14 @@ mod tests {
         use std::net::TcpListener;
         let network = Duration::from_millis(250);
         let client = ChatHttp::new(network).unwrap();
-        for mode in ["headers", "stall", "disconnect", "stream", "complete", "rate_limited"] {
+        for mode in [
+            "headers",
+            "stall",
+            "disconnect",
+            "stream",
+            "complete",
+            "rate_limited",
+        ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let endpoint = format!("http://{}", listener.local_addr().unwrap());
             let server = std::thread::spawn(move || {
@@ -1529,14 +1613,15 @@ mod tests {
                 }
             });
             let began = Instant::now();
-            let deadline = began + if mode == "stream" {
-                Duration::from_millis(400)
-            } else {
-                Duration::from_secs(2)
-            };
+            let deadline = began
+                + if mode == "stream" {
+                    Duration::from_millis(400)
+                } else {
+                    Duration::from_secs(2)
+                };
             let mut prefixes = Vec::new();
             let result = client
-                .send(&endpoint, "fixture", "{}".into(), deadline)
+                .send(&endpoint, "fixture", "{}".into(), deadline, None)
                 .and_then(|response| {
                     streamed_chat(
                         response,
@@ -1546,11 +1631,16 @@ mod tests {
                     )
                 });
             match mode {
-                "headers" | "stall" => assert_eq!(result.unwrap_err().code, "provider_read_timeout"),
+                "headers" | "stall" => {
+                    assert_eq!(result.unwrap_err().code, "provider_read_timeout")
+                }
                 "disconnect" => assert_eq!(result.unwrap_err().code, "provider_incomplete_output"),
                 "stream" => assert_eq!(result.unwrap_err().code, "provider_deadline"),
                 "complete" => {
-                    assert_eq!(complete_chat_content(&result.unwrap()).unwrap(), "first last");
+                    assert_eq!(
+                        complete_chat_content(&result.unwrap()).unwrap(),
+                        "first last"
+                    );
                     assert_eq!(prefixes, ["first", "first last"]);
                     assert!(began.elapsed() > network);
                 }
@@ -1734,17 +1824,27 @@ mod tests {
     }
 }
 
-// Only explicit admission failures establish zero usage; transport/read failures stay unknown.
+// Roll back only a demonstrably unsent request or explicit admission rejection.
+// Preserve the normal transport backoff for failed connections. A post-connect
+// disconnect is ambiguous and retains both the usage row and the charge slot.
 fn metered_result<T>(
     meter: &dyn Meter,
     id: &str,
     result: Result<T, Failure>,
 ) -> Result<T, Failure> {
     if let Err(error) = &result {
+        if error.code == "provider_not_sent" {
+            observe_usage(meter, meter.rejected(id));
+            return result.map_err(|mut e| {
+                e.code = "provider_transport".into();
+                e
+            });
+        }
         if matches!(
             error.code.as_str(),
             "provider_http_400"
                 | "provider_http_401"
+                | "provider_http_402"
                 | "provider_http_403"
                 | "provider_http_404"
                 | "provider_http_422"

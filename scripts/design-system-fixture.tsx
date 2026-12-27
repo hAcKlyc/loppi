@@ -73,7 +73,11 @@ function Fixture() {
     check(cloudWrites.length===before&&document.activeElement===key,'中文组合输入 Enter 不提交或失焦');
     key.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true,data:'测'}));
     key.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));await wait(80);
-    check(cloudWrites.length===before+1,'组合结束后的 Enter 保留普通/compact 提交语义');
+    key.blur();await wait(40);
+    check(cloudWrites.length===before,'组合结束后的 Enter 和失焦均不提交');
+    const submit=Array.from(key.closest('.cloud-provider-key')!.querySelectorAll('button')).find(b=>b.textContent==='验证并保存')!;
+    submit.click();submit.click();await wait(80);
+    check(cloudWrites.length===before+1,'普通和紧凑输入均需明确验证，重复点击只提交一次');
    }
    setTab('one');
    setResult(`PASS · ${assertions} 项公共组件检查；另以真实按键检查 Tab / Escape`);

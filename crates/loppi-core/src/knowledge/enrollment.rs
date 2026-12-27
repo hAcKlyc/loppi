@@ -133,12 +133,14 @@ pub fn init(db: &Connection) -> Result<(), String> {
     migrate_samples(db)
 }
 
+// Casting the bound text in these per-segment lookups preserves the column
+// indexes and keeps SQLite from recompiling the cached plan on each bind.
 fn bucket(db: &Connection, segment: Uuid) -> Result<String, String> {
     let parts: (String, String, String) = db
         .prepare_cached(
             "SELECT t.target_kind,t.target_id,t.target_version
              FROM precise_segments p JOIN transcript_tasks t ON t.id=p.task_id
-             AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms WHERE p.id=?1",
+             AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms WHERE p.id=CAST(?1 AS TEXT)",
         )
         .map_err(|e| e.to_string())?
         .query_row([segment.to_string()], |r| {
@@ -150,6 +152,7 @@ fn bucket(db: &Connection, segment: Uuid) -> Result<String, String> {
 
 fn evidence(
     db: &Connection,
+    index: Option<&mut SceneSpeech>,
     segment: Uuid,
     person: Uuid,
 ) -> Result<Option<(EnrollmentPart, String)>, String> {
@@ -170,7 +173,7 @@ fn evidence(
     let Some(binding) = binding else {
         return Ok(None);
     };
-    if scene_has_other_segment(db, segment, None, start, end)? {
+    if scene_has_other_segment(db, index, segment, None, start, end)? {
         return Ok(None);
     }
     Ok(Some((
@@ -185,18 +188,20 @@ fn evidence(
 }
 
 fn current_group(db: &Connection, segment: Uuid) -> Result<Option<String>, String> {
-    db.prepare_cached("SELECT group_id FROM precise_group_membership WHERE segment_id=?1")
-        .map_err(|e| e.to_string())?
-        .query_row([segment.to_string()], |r| r.get::<_, Option<String>>(0))
-        .optional()
-        .map(Option::flatten)
-        .map_err(|e| e.to_string())
+    db.prepare_cached(
+        "SELECT group_id FROM precise_group_membership WHERE segment_id=CAST(?1 AS TEXT)",
+    )
+    .map_err(|e| e.to_string())?
+    .query_row([segment.to_string()], |r| r.get::<_, Option<String>>(0))
+    .optional()
+    .map(Option::flatten)
+    .map_err(|e| e.to_string())
 }
 
 fn evidence_current(db: &Connection, work: &EnrollmentWork) -> Result<bool, String> {
     let mut shared_group = None;
     for part in &work.parts {
-        let Some((current, source)) = evidence(db, part.segment_id, work.person)? else {
+        let Some((current, source)) = evidence(db, None, part.segment_id, work.person)? else {
             return Ok(false);
         };
         if work.parts.len() > 1 {
@@ -221,7 +226,7 @@ fn evidence_current(db: &Connection, work: &EnrollmentWork) -> Result<bool, Stri
         }
     }
     for pair in work.parts.windows(2) {
-        if intervening_segment(db, &pair[0], &pair[1])? {
+        if intervening_segment(db, None, &pair[0], &pair[1])? {
             return Ok(false);
         }
     }
@@ -234,13 +239,14 @@ pub fn add_single(
     person: Uuid,
     now: i64,
 ) -> Result<bool, String> {
-    let Some((work, vector, score)) = single_candidate(tx, segment, person)? else {
+    let Some((work, vector, score)) = single_candidate(tx, None, segment, person)? else {
         return Ok(false);
     };
     queue_candidate(tx, &work, Some((&vector, score)), now)
 }
 fn single_candidate(
     tx: &Connection,
+    index: Option<&mut SceneSpeech>,
     segment: Uuid,
     person: Uuid,
 ) -> Result<Option<(EnrollmentWork, Vec<u8>, i64)>, String> {
@@ -248,7 +254,7 @@ fn single_candidate(
         .prepare_cached(
             "SELECT o.source,o.vector,q.voiced_ms,q.score
       FROM voice_observations o JOIN voice_observation_quality q ON q.segment_id=o.segment_id
-      WHERE o.segment_id=?1 AND o.state='ready' AND o.model_version=?2",
+      WHERE o.segment_id=CAST(?1 AS TEXT) AND o.state='ready' AND o.model_version=CAST(?2 AS TEXT)",
         )
         .map_err(|e| e.to_string())?
         .query_row(params![segment.to_string(), VOICE_MODEL_VERSION], |r| {
@@ -262,7 +268,7 @@ fn single_candidate(
     if voiced_ms < MIN_VOICED_MS {
         return Ok(None);
     }
-    let Some((part, _)) = evidence(tx, segment, person)? else {
+    let Some((part, _)) = evidence(tx, index, segment, person)? else {
         return Ok(None);
     };
     let work = EnrollmentWork {
@@ -441,22 +447,23 @@ pub fn queue_short_samples(
     person: Uuid,
     now: i64,
 ) -> Result<(), String> {
-    for work in plan_short_samples(tx, ids, person)? {
+    for work in plan_short_samples(tx, None, ids, person)? {
         queue_candidate(tx, &work, None, now)?;
     }
     Ok(())
 }
 fn plan_short_samples(
     tx: &Connection,
+    mut index: Option<&mut SceneSpeech>,
     ids: &[Uuid],
     person: Uuid,
 ) -> Result<Vec<EnrollmentWork>, String> {
     let mut candidates = Vec::new();
     for id in ids {
-        let Some((part, source)) = evidence(tx, *id, person)? else {
+        let Some((part, source)) = evidence(tx, index.as_deref_mut(), *id, person)? else {
             continue;
         };
-        if !(400..3_000).contains(&(part.end - part.start)) {
+        if !(400..MIN_VOICED_MS).contains(&(part.end - part.start)) {
             continue;
         }
         let Some(group) = current_group(tx, *id)? else {
@@ -480,7 +487,7 @@ fn plan_short_samples(
                 && (0..=MAX_GAP_MS).contains(&gap)
                 && sum + part.end - part.start <= MAX_COMBINED_MS
                 && work.parts.len() < 12
-                && !intervening_segment(tx, last, &part)?
+                && !intervening_segment(tx, index.as_deref_mut(), last, &part)?
         } else {
             false
         };
@@ -717,14 +724,25 @@ pub(super) fn drain_enrollment(db: &mut Connection, now: i64) -> Result<(), Stri
 
 fn intervening_segment(
     db: &Connection,
+    index: Option<&mut SceneSpeech>,
     a: &EnrollmentPart,
     b: &EnrollmentPart,
 ) -> Result<bool, String> {
-    scene_has_other_segment(db, a.segment_id, Some(b.segment_id), a.end, b.start)
+    scene_has_other_segment(db, index, a.segment_id, Some(b.segment_id), a.end, b.start)
 }
 
+// Only a preparation snapshot may reuse these intervals. Publication rechecks
+// each piece against the current database, including other tasks in the scene.
+type SceneSpeech = std::collections::HashMap<(String, String, String, String), Vec<SpeechInterval>>;
+struct SpeechInterval {
+    id: String,
+    start: i64,
+    end: i64,
+    max_end: i64,
+}
 fn scene_has_other_segment(
     db: &Connection,
+    mut index: Option<&mut SceneSpeech>,
     seed: Uuid,
     other_endpoint: Option<Uuid>,
     start: i64,
@@ -750,7 +768,7 @@ fn scene_has_other_segment(
     let mut scenes = db
         .prepare_cached(
             "SELECT target_kind,target_id,target_version FROM transcript_tasks
-             WHERE id=?1 AND started_ms<=?2 AND ended_ms>=?3",
+             WHERE id=CAST(?1 AS TEXT) AND started_ms<=?2 AND ended_ms>=?3",
         )
         .map_err(|e| e.to_string())?;
     let mut rows = scenes
@@ -758,13 +776,13 @@ fn scene_has_other_segment(
         .map_err(|e| e.to_string())?;
     let mut search = db
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM transcript_tasks t
+            "SELECT p.id,p.started_ms,p.ended_ms FROM transcript_tasks t
            CROSS JOIN precise_segments p INDEXED BY precise_segments_task_time ON p.task_id=t.id
              AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
            WHERE t.provider='asr' AND t.state='complete'
-             AND t.target_kind=?1 AND t.target_id=?2 AND t.target_version=?3
-             AND p.source=?4 AND p.id!=?5 AND (?6 IS NULL OR p.id!=?6)
-             AND p.started_ms<?8 AND p.ended_ms>?7)",
+             AND t.target_kind=CAST(?1 AS TEXT) AND t.target_id=CAST(?2 AS TEXT)
+             AND t.target_version=CAST(?3 AS TEXT)
+             AND p.source=CAST(?4 AS TEXT) AND p.started_ms<?6 AND p.ended_ms>?5",
         )
         .map_err(|e| e.to_string())?;
     let endpoint = other_endpoint.map(|id| id.to_string());
@@ -772,13 +790,56 @@ fn scene_has_other_segment(
         let kind: String = scene.get(0).map_err(|e| e.to_string())?;
         let target: String = scene.get(1).map_err(|e| e.to_string())?;
         let version: String = scene.get(2).map_err(|e| e.to_string())?;
-        let found: bool = search
-            .query_row(
-                params![kind, target, version, source, seed, endpoint, start, end],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if found {
+        let is_other = |id: &str| id != seed && Some(id) != endpoint.as_deref();
+        let Some(index) = index.as_deref_mut() else {
+            let mut nearby = search
+                .query(params![kind, target, version, source, start, end])
+                .map_err(|e| e.to_string())?;
+            while let Some(row) = nearby.next().map_err(|e| e.to_string())? {
+                if is_other(&row.get::<_, String>(0).map_err(|e| e.to_string())?) {
+                    return Ok(true);
+                }
+            }
+            continue;
+        };
+        use std::collections::hash_map::Entry;
+        let spans = match index.entry((kind, target, version, source.clone())) {
+            Entry::Occupied(o) => o.into_mut(),
+            Entry::Vacant(v) => {
+                let (kind, target, version, source) = v.key();
+                let mut spans = search
+                    .query_map(
+                        params![kind, target, version, source, i64::MIN, i64::MAX],
+                        |r| {
+                            Ok(SpeechInterval {
+                                id: r.get(0)?,
+                                start: r.get(1)?,
+                                end: r.get(2)?,
+                                max_end: i64::MIN,
+                            })
+                        },
+                    )
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                spans.sort_unstable_by_key(|s| s.start);
+                let mut latest = i64::MIN;
+                for s in &mut spans {
+                    latest = latest.max(s.end);
+                    s.max_end = latest;
+                }
+                v.insert(spans)
+            }
+        };
+        // A long utterance may overlap several shorter ones. Stop only when
+        // the whole earlier prefix has ended, not at the first short neighbor.
+        let cutoff = spans.partition_point(|s| s.start < end);
+        if spans[..cutoff]
+            .iter()
+            .rev()
+            .take_while(|s| s.max_end > start)
+            .any(|s| s.end > start && is_other(&s.id))
+        {
             return Ok(true);
         }
     }
@@ -877,7 +938,7 @@ fn migrate_samples(db: &Connection) -> Result<(), String> {
     for (id, person, segment, model, duration) in rows {
         let person_id = Uuid::parse_str(&person).map_err(|e| e.to_string())?;
         let segment_id = Uuid::parse_str(&segment).map_err(|e| e.to_string())?;
-        if let Some((part, _)) = evidence(&tx, segment_id, person_id)? {
+        if let Some((part, _)) = evidence(&tx, None, segment_id, person_id)? {
             tx.execute(
                 "INSERT OR IGNORE INTO voice_sample_parts VALUES(?1,?2,?3)",
                 params![id, segment, part.binding_id],
@@ -987,30 +1048,55 @@ pub fn prepare_request(db: &Connection) -> Result<Option<RequestPlan>, String> {
     let person = Uuid::parse_str(&person).map_err(|e| e.to_string())?;
     let parts: Vec<(Uuid, String)> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
     let mut ids = Vec::with_capacity(parts.len());
+    let mut short = Vec::new();
     let person_id = person.to_string();
     let mut current = db
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM speaker_bindings WHERE id=?1
-         AND current_segment_id=?2 AND person_id=?3 AND state='active' AND origin='manual')",
+            "SELECT p.started_ms,p.ended_ms FROM speaker_bindings b
+             JOIN precise_segments p ON p.id=b.current_segment_id
+             WHERE b.id=CAST(?1 AS TEXT) AND b.current_segment_id=CAST(?2 AS TEXT)
+             AND b.person_id=CAST(?3 AS TEXT)
+             AND b.state='active' AND b.origin='manual'",
         )
         .map_err(|e| e.to_string())?;
     for (segment, binding) in &parts {
-        let active: bool = current
+        let active: Option<(i64, i64)> = current
             .query_row(params![binding, segment.to_string(), person_id], |r| {
-                r.get(0)
+                Ok((r.get(0)?, r.get(1)?))
             })
+            .optional()
             .map_err(|e| e.to_string())?;
-        if active {
+        if let Some((start, end)) = active {
             ids.push(*segment);
+            if (400..MIN_VOICED_MS).contains(&end.saturating_sub(start)) {
+                short.push((start, *segment));
+            }
         }
     }
     let mut candidates = Vec::new();
+    let mut index = (ids.len() > 1).then(SceneSpeech::new);
     for segment in &ids {
-        if let Some((work, vector, score)) = single_candidate(db, *segment, person)? {
+        if let Some((work, vector, score)) = single_candidate(db, index.as_mut(), *segment, person)?
+        {
             candidates.push((work, Some((vector, score))));
         }
     }
-    for work in plan_short_samples(db, &ids, person)? {
+    // A composite needs a neighbor. Even the longest eligible short segment
+    // plus the maximum gap cannot bridge a larger start-to-start distance.
+    // This only discards isolated rows. All speech (including discarded rows)
+    // still participates in the interruption checks for the remaining pairs.
+    short.sort_unstable();
+    let mut nearby = Vec::new();
+    for (i, &(start, segment)) in short.iter().enumerate() {
+        if (i > 0 && start.saturating_sub(short[i - 1].0) < MIN_VOICED_MS + MAX_GAP_MS)
+            || short
+                .get(i + 1)
+                .is_some_and(|next| next.0.saturating_sub(start) < MIN_VOICED_MS + MAX_GAP_MS)
+        {
+            nearby.push(segment);
+        }
+    }
+    for work in plan_short_samples(db, index.as_mut(), &nearby, person)? {
         candidates.push((work, None));
     }
     Ok(Some(RequestPlan {

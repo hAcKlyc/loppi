@@ -104,7 +104,18 @@ def main():
             while not (data / "core.sock").exists():
                 assert time.monotonic() < deadline and core.poll() is None
                 time.sleep(.05)
-            assert cli("context", "status")["data"]["online"] is True
+            def capture_v1(data):
+                assert data["online"] is True
+                capture=data["capture"]
+                assert set(capture)-{"pending_attention","attention_navigation"} == set(
+                    "recording_schedule revision enabled_intent paused_intent storage_paused storage "
+                    "storage_recoverable audio_used_bytes audio_limit_bytes disk_free_bytes storage_warning "
+                    "microphone_enabled system_enabled capture_state reason microphone_recording system_recording "
+                    "microphone_phase system_phase capture_blocker microphone_reason system_reason".split())
+                assert set(capture["storage"])==set(
+                    "system_disk_low audio_quota_reached recycle_audio disk_space_known can_recycle "
+                    "pending_recycle_bytes recycle_delete_failed last_recycled".split())
+            capture_v1(cli("context", "status")["data"])
             # Exercise management over the real Core socket, including receipts.
             assert cli("vocabulary", "list")["data"]["entries"] == []
             term = cli("vocabulary", "set", "看山", "--kind", "product", "--alias", "开山")["data"]["entries"][0]
@@ -145,6 +156,7 @@ def main():
             tools = rpc("tools/list")["result"]["tools"]
             assert len(tools) == 7 and all(t["annotations"]["readOnlyHint"] for t in tools)
             names = [t["name"] for t in tools]
+            capture_v1(rpc("tools/call", {"name":"loppi_status","arguments":{}})["result"]["structuredContent"]["data"])
             inventory = rpc("tools/call", {"name": "loppi_status", "arguments": {"client_tools": names}})["result"]["structuredContent"]["data"]["tool_inventory"]
             assert inventory["state"] == "matched"
             missing = cli("context", "status", "--client-tools", ",".join(n for n in names if n != "loppi_search_context"))["data"]["tool_inventory"]

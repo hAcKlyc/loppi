@@ -152,9 +152,22 @@ impl Scan {
             .map_err(|e| e.to_string())?
             .to_string_lossy()
             .replace('\\', "/");
-        let (known, deleting) = {
+        let (known, deleting, previously_orphaned) = {
             let locked = store.lock().map_err(|e| e.to_string())?;
-            locked.db.query_row("SELECT EXISTS(SELECT 1 FROM audio_blocks WHERE media_path=?1),EXISTS(SELECT 1 FROM media_deletion_jobs WHERE media_path=?1 AND completed_ms IS NULL)",[&media_relative],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,bool>(1)?))).map_err(|e|e.to_string())?
+            let mut lookup=locked.db.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM audio_blocks WHERE media_path=?1),
+                 EXISTS(SELECT 1 FROM media_deletion_jobs WHERE media_path=?1 AND completed_ms IS NULL),
+                 EXISTS(SELECT 1 FROM orphan_media WHERE media_path=?2)"
+            ).map_err(|e|e.to_string())?;
+            lookup
+                .query_row(params![media_relative, relative], |r| {
+                    Ok((
+                        r.get::<_, bool>(0)?,
+                        r.get::<_, bool>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?
         };
         // Resolve a replacement before classifying *either* media suffix,
         // independent of filesystem enumeration order.
@@ -211,6 +224,12 @@ impl Scan {
             3
         };
         self.totals[category] = self.totals[category].saturating_add(metadata.len());
+        // A clean, accounted file cannot increase quota usage. Avoid opening a
+        // write transaction and rebuilding the full service state per file.
+        // The media gate still protects the classification and marker recovery.
+        if category != 3 && !previously_orphaned {
+            return Ok(true);
+        }
         let mut locked = store.lock().map_err(|e| e.to_string())?;
         let tx = locked.db.transaction().map_err(|e| e.to_string())?;
         if category == 3 {

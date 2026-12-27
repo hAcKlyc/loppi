@@ -7,7 +7,7 @@ import ts from 'typescript';
 import { JSDOM } from 'jsdom';
 
 const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/', pretendToBeVisual: true });
-for (const name of ['window', 'document', 'HTMLElement', 'HTMLDialogElement', 'HTMLButtonElement', 'Event', 'MouseEvent', 'KeyboardEvent']) globalThis[name] = dom.window[name];
+for (const name of ['window', 'document', 'HTMLElement', 'HTMLDialogElement', 'HTMLButtonElement', 'HTMLTextAreaElement', 'Event', 'MouseEvent', 'KeyboardEvent']) globalThis[name] = dom.window[name];
 HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
 HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -45,8 +45,36 @@ const row = (prefix, index, width) => ({ id: `${prefix}-${index}`, source: 'micr
 let coarse = Array.from({ length: 120 }, (_, i) => row('coarse', i, 20_000));
 let precise = Array.from({ length: 465 }, (_, i) => ({ ...row('precise', i, 5_000), revision: 0 }));
 const base = { id: 'fixture', title: '分页回归', started_ms: from, ended_ms: from + 2_400_000, sources: 'microphone', processing_state: 'partial_transcript', coarse_segments: [], precise_segments: [] };
+let hit, replaced = false, moments = [], expectedAt, restore, returnPoint;
+const seekHits = [], correctionWrites = [], playback = [];
 let version = 0, key = 0, initialAt, failOffset = null, holdOffset = null, hold, release, calls = [], cleanupGeneration;
 mockIPC(async (command, { request }) => {
+  if (command === 'set_draft_guard') return null;
+  if (request.type === 'playback_chunk') playback.push(request);
+  if (request.type === 'correct_text') {
+    correctionWrites.push(request);
+    throw Error('unexpected write during correction navigation');
+  }
+  if (request.type === 'detail_window') {
+    seekHits.push(request.query.hit?.item_id);
+    const {at_ms, hit, cursor, limit, scope} = request.query;
+    assert.equal(scope.event_id, base.id);
+    assert.equal(limit, pageSize);
+    assert.equal(at_ms, expectedAt ?? initialAt);
+    calls.push(cursor?.before ? 'before' : 'seek');
+    const match = hit ? precise.find(s=>s.id===hit.item_id) : precise.find(s=>s.started_ms<=at_ms&&s.ended_ms>at_ms);
+    const missing = replaced || (hit?.kind==='precise' && !match);
+    const next = precise.findIndex(s=>s.started_ms>=at_ms);
+    const center = match ? precise.indexOf(match) : next<0 ? precise.length - 1 : next;
+    const end = cursor?.before ? cursor.edge : Math.min(precise.length, center + 15);
+    const start = cursor?.before ? Math.max(0, end-limit) : Math.max(0,center-15);
+    const reply = {type:'event', cleanup_generation:cleanupGeneration??0, snapshot_version:'core:'+version,
+      event:{...base,coarse_segments:coarse,precise_segments:precise.slice(start,end)},
+      window:{target: missing?'replaced':'matched',matched_id:missing?null:match?.id,
+        before:start?{before:true,edge:start}:null,after:end===precise.length?null:{before:false,edge:end},hidden_coarse:[]}};
+    if (holdOffset === 'seek') await hold;
+    return reply;
+  }
   if (request.type === 'event_detail') {
     assert.equal(request.limit, pageSize, 'preserve bounded IPC pages');
     calls.push(request.offset);
@@ -55,13 +83,17 @@ mockIPC(async (command, { request }) => {
     return { type: 'event', cleanup_generation: cleanupGeneration, event: { ...base, coarse_segments: coarse.slice(request.offset, request.offset + request.limit), precise_segments: precise.slice(request.offset, request.offset + request.limit) } };
   }
   if (request.type === 'session_speakers') return { type: 'session_speakers', speakers: [] };
-  if (request.type === 'moments') return { type: 'moments', moments: [] };
+  if (request.type === 'moments') return { type: 'moments', moments };
+  if (request.type === 'draft_clears') {
+    return {type:'draft_clears',generation:Math.max(cleanupGeneration??0,request.generation),ranges:[]};
+  }
   throw Error(`unexpected request ${request.type}`);
 });
 const root = createRoot(document.getElementById('root'));
 const settle = async (fn = () => {}) => act(async () => { await fn(); await new Promise(r => setTimeout(r, 0)); });
-const render = () => root.render(React.createElement(DetailDrawer, { key, item: base, initialAt, people: [], refreshToken: version,
-  onClose: () => root.render(null), onEdit() {}, onTools() {}, onQueue() {}, onDataAction() {}, onChanged() {}, onMessage() {} }));
+const render = () => root.render(React.createElement(DetailDrawer, { key, item: base, initialAt, hit, restore, people: [], refreshToken: version,
+  onClose: () => root.render(null), onEdit() {}, onTools() {}, onQueue() {}, onLeave(point) { returnPoint = point; },
+  onDataAction(kind) { assert.equal(kind,'cleanup'); root.render(null); }, onChanged() {}, onMessage() {} }));
 const q = selector => document.querySelector(selector);
 const rows = () => [...document.querySelectorAll('.transcript-row')];
 const button = text => [...document.querySelectorAll('button')].find(b => b.textContent === text);
@@ -146,8 +178,142 @@ try {
   precise = Array.from({ length: 250 }, (_, i) => ({ ...row('precise', i, 5_000), revision: 0, ended_ms: from + i * 5_000 + 1_000 }));
   initialAt = from + 400_000; key++; calls = [];
   await settle(render);
-  assert(calls.includes(180), 'initial positioning resolves the straddling sentence before selecting text');
-  assert(q('.transcript-row.is-current'));
+  assert.deepEqual(calls,['seek'], 'seek directly with a crossing coarse sentence');
+  assert.equal(q('.transcript-row.is-current').dataset.segment, 'precise-80');
+
+  base.ended_ms = from + 10800000;
+  coarse = [];
+  precise = Array.from({length:1800},(_,i)=>({...row('precise',i,6000),revision:1}));
+  initialAt=base.ended_ms-5000;
+  precise[1798]={...precise[1798],started_ms:precise[1799].started_ms,ended_ms:base.ended_ms,source:'system'};
+  hit={kind:'precise',source:'microphone',item_id:precise[1799].id,started_ms:precise[1799].started_ms,ended_ms:base.ended_ms};
+  key++; calls=[];block('seek');await settle(render);
+  for(let i=0;i<3;i++){version++;await settle(render);}
+  assert.deepEqual(calls,['seek'], 'three foreground refreshes do not preempt the in-flight seek');
+  await unblock();
+  assert.deepEqual(calls,['seek','seek'],'at most one coalesced refresh');
+  assert.equal(document.querySelectorAll('.transcript-row.is-current').length,1);
+  assert.equal(q('.transcript-row.is-current').dataset.segment,'precise-1799');
+  assert(rows().length<=30 && !q('.transcript-pagination [role=status]'));
+  await settle(()=>button('加载更早的文字').click());
+  assert.equal(calls.at(-1),'before');
+  assert.equal(new Set(rows().map(r=>r.dataset.segment)).size,rows().length);
+  assert(rows().some(r=>r.dataset.segment==='precise-1770'));
+  precise.pop();replaced=true;version++;await settle(render);
+  assert(!q('.transcript-row.is-current'),'removed hit cannot highlight simultaneous other source');
+  assert.match(document.body.textContent,/原记录已更新或移除/);
+
+  key++;calls=[];replaced=false;hit=undefined;initialAt=from+12000;
+  block('seek');await settle(render);
+  key++;initialAt=from+18000;holdOffset=null;await settle(render);
+  await unblock();
+  assert.equal(q('.transcript-row.is-current').dataset.segment,'precise-3','old target cannot overwrite current text');
+  base.ended_ms=from+2400000;
+  precise = Array.from({ length: 250 }, (_, i) => ({ ...row('precise', i, 5_000), revision: 0 }));
+
+  // A note in a later page seeks the actual row without replaying the prefix.
+  key++;calls=[];initialAt=undefined;base.has_audio=false;
+  expectedAt=precise[244].started_ms;
+  moments=[{id:'late-note',kind:'comment',text:'尾页笔记',anchor_ms:expectedAt,created_ms:expectedAt}];
+  await settle(render);
+  const transcript=q('.transcript-list');
+  const rect=HTMLElement.prototype.getBoundingClientRect;
+  HTMLElement.prototype.getBoundingClientRect=function(){
+    if(!this.matches('.transcript-row'))return rect.call(this);
+    const top=rows().indexOf(this)*30-transcript.scrollTop;
+    return {top,bottom:top+30};
+  };
+  block('seek');await settle(()=>q('.note-time').click());
+  assert.deepEqual(calls,[0,'seek']);
+  assert(!q('[data-segment="precise-244"]'));
+  await unblock();
+  const targetRow=q('.transcript-row.is-current');
+  assert.equal(targetRow.dataset.segment,'precise-244');
+  assert.equal(targetRow.getBoundingClientRect().top,0,'wait for the target page instead of scrolling an unrelated old row');
+  HTMLElement.prototype.getBoundingClientRect=rect;
+  assert(rows().length<=pageSize);
+  assert.deepEqual(calls,[0,'seek']);
+
+  // A queue return restores the reading position separately from the playhead.
+  key++;calls=[];initialAt=from;moments=[];
+  restore={item:base,at:initialAt,tab:'transcript',readAt:expectedAt,scrollTop:0,notesTop:0,
+    playbackSource:'microphone',transcriptSource:'best',editing:null,
+    readHit:{kind:'precise',source:'microphone',item_id:precise[244].id,started_ms:expectedAt,ended_ms:precise[244].ended_ms}};
+  await settle(render);
+  assert.deepEqual(calls,['seek']);
+  assert(q('[data-segment="precise-244"]'));
+  assert.match(q('.audio-missing').textContent,/暂无可回听的原声/);
+  restore=undefined;expectedAt=undefined;delete base.has_audio;
+
+  // Returning from a cleanup preview must not confuse an off-window draft
+  // with a replaced sentence. Capture the real leave point, not a saved editor.
+  key++; calls=[]; initialAt=undefined; cleanupGeneration=2;
+  await settle(render); await intersect();
+  const sentence = precise[1], readingRow = precise[49];
+  const draftText = '第 2 句的用户修正', noteText = '同时保留起点笔记';
+  const typeText = (field,value) => settle(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(field,value);
+    field.dispatchEvent(new Event('input',{bubbles:true}));
+  });
+  await typeText(q('.note-composer textarea'),noteText);
+  const noteAnchor=q('.note-composer-footer span').textContent;
+  assert.match(noteAnchor,/笔记时间已固定/);
+  const editor = () => q('[data-segment="precise-1"] .inline-editor textarea');
+  await settle(() => q('[data-segment="precise-1"] .text-action').click());
+  await typeText(editor(),draftText);
+  const leavingList=q('.transcript-list');
+  leavingList.scrollTop=49*30;
+  for(const [index,el] of rows().entries()){
+    const top=index*30-leavingList.scrollTop;
+    el.getBoundingClientRect=()=>({top,bottom:top+30});
+  }
+  await settle(()=>q('.detail-menu summary').click());
+  await settle(()=>q('.detail-menu-cleanup').click());
+  assert(!q('.detail-drawer'));
+  assert.equal(returnPoint.editing,sentence.id);
+  assert.equal(returnPoint.readHit.item_id,readingRow.id);
+  async function resumeCorrection(){
+    key++; calls=[]; restore=returnPoint; initialAt=restore.at; expectedAt=readingRow.started_ms;
+    await settle(render);
+    assert.deepEqual(calls,['seek'],'restore just the visible page');
+    assert(q('[data-segment="precise-49"]')&&!q('[data-segment="precise-1"]'));
+    assert(!document.body.textContent.includes('原句已变化'),'the reading window cannot prove a correction was replaced');
+    assert(!button('加载更早的文字').disabled,'a distant correction cannot lock paging');
+    const locate=button('定位到修正句');
+    assert(locate&&!locate.disabled,'an off-window edit remains reachable');
+    expectedAt=sentence.started_ms;
+    await settle(()=>locate.click());
+    assert.equal(seekHits.at(-1),sentence.id,'seek by sentence identity, even when speakers overlap');
+    assert.deepEqual(calls,['seek','seek'],'jump directly to the draft without replaying earlier pages');
+    assert.equal(q('.note-composer textarea').value,noteText);
+    assert.equal(q('.note-composer-footer span').textContent,noteAnchor);
+    assert.equal(playback.length,0,'return and correction location never start playback');
+    assert.equal(correctionWrites.length,0);
+  }
+  await resumeCorrection();
+  assert.equal(editor()?.value,draftText);
+  assert(!q('.draft-conflict'));
+  assert(!editor().readOnly && !button('保存').disabled);
+  precise[1]={...sentence,revision:sentence.revision+1,text:'另一位用户已修正原句'};
+  version++;
+  await resumeCorrection();
+  assert.equal(editor()?.value,draftText);
+  assert.match(q('.draft-conflict').textContent,/另一位用户已修正原句/);
+  assert(button('确认使用草稿')&&!button('保存'),'a real revision conflict still requires explicit confirmation');
+  // An exact lookup now returns replaced. A new sentence at the same
+  // timestamp must never inherit the old correction or a save action.
+  precise[1]={...sentence,id:'replacement',text:'同一时刻的另一句'};
+  version++;
+  await resumeCorrection();
+  assert(q('[data-segment="replacement"]'));
+  assert.match(q('.draft-status').textContent,/原句已变化/);
+  const copy=q('textarea[aria-label="原句已变化的修正草稿"]');
+  assert(copy?.readOnly && copy.value===draftText);
+  assert(!q('.inline-editor')&&!button('定位到修正句'));
+  await settle(()=>button('放弃修改').click());
+  await settle(()=>q('.note-composer .draft-time-links button:last-child').click());
+  assert.equal(correctionWrites.length,0);
+  precise[1]=sentence; restore=undefined; expectedAt=undefined; cleanupGeneration=undefined;
 
   // Refresh supersedes pagination; the old result cannot overwrite newer pages.
   initialAt = undefined; coarse = []; key++; calls = [];
@@ -161,7 +327,7 @@ try {
   const atClose = calls.length; await unblock();
   assert(!q('.detail-drawer')); assert.equal(observers.size, 0);
   assert.equal(calls.length, atClose, 'closed detail does not request further pages');
-  console.log('PASS: precise/coarse boundary, scroll paging, concurrent cleanup, errors/retry, EOF, views, seek, refresh and close');
+  console.log('PASS: precise/coarse boundary, scroll paging, concurrent cleanup, errors/retry, EOF, views, seek, correction return and replacement, refresh and close');
 } finally {
   await settle(() => root.unmount()); clearMocks(); dom.window.close();
 }

@@ -4,6 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { userError } from "./api";
 import wordmarkReversed from "./assets/brand/wordmark-reversed.svg";
+import { type CaptureTarget, captureStatusView } from "./capture-status";
 import {
 	commentCanSubmit,
 	commentEnterSubmits,
@@ -14,12 +15,19 @@ import {
 	type EntryView,
 	entryAppearance,
 	getEntrySnapshot,
+	type ScreenshotScope,
 	topRabbitMotion,
 } from "./entry-api";
 import { desktopPlatform } from "./platform";
 import { Rabbit } from "./Rabbit";
+import {
+	type Disclosure,
+	ScreenshotDisclosure,
+	screenshotFeedback,
+} from "./ScreenshotDisclosure";
 import "./App.css";
 import "./entry.css";
+import "./entry-disclosure.css";
 
 const initial: EntrySnapshot = {
 	sequence: 0,
@@ -99,6 +107,15 @@ export function FloatingWidget() {
 		Partial<Record<EntryKind, boolean>>
 	>({});
 	const [feedback, setFeedback] = useState("");
+	const [disclosure, setDisclosure] = useState<Disclosure | null>(null);
+	const shotSerial = useRef(0);
+	const checkingShot = useRef(false);
+	const cancelShot = useRef<HTMLButtonElement>(null);
+	const afterCollapse = useRef<null | {
+		mode: EntrySnapshot["mode"];
+		capture: () => void;
+	}>(null);
+
 	const feedbackTimer = useRef<number | undefined>(undefined);
 	const [action, setAction] = useState<{
 		name: "curious" | "nod";
@@ -144,6 +161,10 @@ export function FloatingWidget() {
 	);
 	const collapse = useCallback((restore = true, suppress = false) => {
 		window.clearTimeout(collapseTimer.current);
+		shotSerial.current++;
+		checkingShot.current = false;
+		setDisclosure(null);
+		afterCollapse.current = null;
 		restoreFocus.current = restore;
 		if (suppress && viewRef.current !== "collapsed") inhibit.current = true;
 		generation.current++;
@@ -165,7 +186,12 @@ export function FloatingWidget() {
 	const openPanel = useCallback(
 		(explicit = false) => {
 			window.clearTimeout(collapseTimer.current);
-			if (dragging.current || viewRef.current !== "collapsed") return;
+			if (
+				dragging.current ||
+				afterCollapse.current ||
+				viewRef.current !== "collapsed"
+			)
+				return;
 			if (explicit) inhibit.current = false;
 			if (inhibit.current) return;
 			keyboardExpand.current = focusInside.current;
@@ -273,8 +299,24 @@ export function FloatingWidget() {
 			document.body.classList.remove("floating-body");
 		};
 	}, [collapse, leave, openPanel, showFeedback, focusComment]);
-	const hasFeedback = !!feedback;
-	const hasDetail = !!snapshot.detail;
+	const showingDisclosure = disclosure !== null;
+	const hasFeedback = !!feedback && !showingDisclosure;
+	const status = captureStatusView(snapshot);
+	const hasPlan = Boolean(status.plan);
+	const hasDetail =
+		!showingDisclosure &&
+		(!!snapshot.detail || hasPlan || !!status.issues?.length);
+	const [, refreshClock] = useState(0);
+	// The host need not broadcast on an ordinary midnight. Reformat only
+	// while a dated plan is actually visible, including after a timezone change.
+	useEffect(() => {
+		if (view !== "panel" || !hasPlan) return;
+		const timer = window.setInterval(
+			() => refreshClock((value) => value + 1),
+			1000,
+		);
+		return () => window.clearInterval(timer);
+	}, [view, hasPlan]);
 	const mode = snapshot.mode;
 	useEffect(() => {
 		if (!ready) return;
@@ -294,14 +336,17 @@ export function FloatingWidget() {
 					mode !== snapshotRef.current.mode
 				)
 					return;
-				if (desired === "collapsed" || mode === "floating")
+				if (
+					desired === "collapsed" ||
+					(mode === "floating" && !showingDisclosure)
+				)
 					await invoke("entry_focus", {
 						acquire: false,
 						restore: restoreFocus.current,
 						generation: token,
 					});
 				const next = await invoke<EntryGeometry | null>("entry_layout", {
-					view: desired,
+					view: showingDisclosure ? "disclosure" : desired,
 					generation: token,
 					feedback: hasFeedback,
 					detail: hasDetail,
@@ -313,13 +358,41 @@ export function FloatingWidget() {
 					mode !== snapshotRef.current.mode
 				)
 					return;
-				if (!next) return;
+				if (!next) {
+					afterCollapse.current = null;
+					return;
+				}
 				setGeometry(next);
+				if (showingDisclosure) {
+					await invoke("entry_focus", {
+						acquire: true,
+						restore: false,
+						generation: token,
+					});
+					if (token === generation.current) cancelShot.current?.focus();
+				} else if (
+					desired === "collapsed" &&
+					afterCollapse.current?.mode === mode
+				) {
+					const job = afterCollapse.current;
+					afterCollapse.current = null;
+					job.capture();
+				}
 			})
 			.catch((error) => {
+				if (token !== generation.current) return;
+				afterCollapse.current = null;
 				if (mounted.current) showFeedback(userError(error));
 			});
-	}, [ready, view, mode, hasDetail, hasFeedback, showFeedback]);
+	}, [
+		ready,
+		view,
+		mode,
+		hasDetail,
+		hasFeedback,
+		showFeedback,
+		showingDisclosure,
+	]);
 	// Native completion makes the expanded editor visible; activation is a
 	// separate confirmation. Feedback/detail relayouts never create new intent.
 	useEffect(() => {
@@ -344,7 +417,12 @@ export function FloatingWidget() {
 			});
 	}, [panelReady, view, mode, focusComment, showFeedback]);
 
-	const perform = async (kind: EntryKind) => {
+	const perform = async (
+		kind: EntryKind,
+		scope?: ScreenshotScope,
+		trigger?: number,
+		confirmation?: ScreenshotScope,
+	) => {
 		if (active.current.has(kind) || requests.current.isBusy(kind)) return;
 		if (
 			kind === "comment" &&
@@ -355,8 +433,14 @@ export function FloatingWidget() {
 		active.current.add(kind);
 		const text = kind === "comment" ? draftRef.current : null;
 		const savedAnchor =
-			kind === "comment" ? (anchor.current ?? Date.now()) : Date.now();
-		if (snapshotRef.current.mode === "top" && kind !== "control")
+			kind === "comment"
+				? (anchor.current ?? Date.now())
+				: (trigger ?? Date.now());
+		if (
+			snapshotRef.current.mode === "top" &&
+			kind !== "control" &&
+			viewRef.current !== "collapsed"
+		)
 			collapse(true, true);
 		setBusy((current) => ({ ...current, [kind]: true }));
 		try {
@@ -376,7 +460,16 @@ export function FloatingWidget() {
 					}
 				}
 			}
-			const result = await requests.current.send(kind, savedAnchor, text);
+			const result = await requests.current.send(
+				kind,
+				savedAnchor,
+				text,
+				kind === "screenshot"
+					? { screenshot_scope: scope, screenshot_confirmation: confirmation }
+					: kind === "control"
+						? { control: snapshotRef.current.control }
+						: undefined,
+			);
 			setUncertain((current) => ({
 				...current,
 				[kind]: result.outcome === "uncertain",
@@ -393,14 +486,16 @@ export function FloatingWidget() {
 						kind === "mark"
 							? "已标记重点"
 							: kind === "screenshot"
-								? "截屏已保存"
+								? screenshotFeedback(result.response)
 								: "评论已保存",
 					);
 				}
 			} else
 				showFeedback(
 					result.outcome === "uncertain"
-						? "结果尚未确认，再次操作可确认原记录"
+						? kind === "control" && control === "pause"
+							? "正在核对暂停结果"
+							: "结果尚未确认，再次操作可确认原记录"
 						: userError(result.message ?? "保存未完成，请重试"),
 				);
 		} catch (error) {
@@ -414,6 +509,81 @@ export function FloatingWidget() {
 			setBusy((current) => ({ ...current, [kind]: false }));
 		}
 	};
+	const requestScreenshot = async (confirm?: ScreenshotScope) => {
+		if (
+			checkingShot.current ||
+			active.current.has("screenshot") ||
+			afterCollapse.current
+		)
+			return;
+		if (requests.current.isUncertain("screenshot")) {
+			await perform("screenshot");
+			return;
+		}
+		const serial = ++shotSerial.current;
+		const trigger = Date.now();
+		checkingShot.current = true;
+		window.clearTimeout(feedbackTimer.current);
+		setFeedback("");
+		const delay = window.setTimeout(() => {
+			if (mounted.current && shotSerial.current === serial)
+				setDisclosure("checking");
+		}, 180);
+		if (confirm) setDisclosure("checking");
+		try {
+			const result = await invoke<{
+				scope: ScreenshotScope;
+				needs_confirmation: boolean;
+			}>("entry_screenshot_status");
+			if (
+				!mounted.current ||
+				shotSerial.current !== serial ||
+				viewRef.current !== "panel"
+			)
+				return;
+			if (
+				!result ||
+				![
+					"local",
+					"deepseek_original_v1",
+					"deepseek_original_paused_v1",
+				].includes(result.scope) ||
+				typeof result.needs_confirmation !== "boolean"
+			) {
+				setDisclosure("error");
+				return;
+			}
+			if (
+				result.scope !== "local" &&
+				result.needs_confirmation &&
+				confirm !== result.scope
+			) {
+				setDisclosure(result.scope);
+				return;
+			}
+			// The native entry window is also excluded from capture. Release
+			// focus and await the compact layout before starting any capture.
+			collapse(true, true);
+			afterCollapse.current = {
+				mode: snapshotRef.current.mode,
+				// Bind the explicit approval only to this matching capture. The
+				// cancellable status call above never receives consent.
+				capture: () =>
+					void perform(
+						"screenshot",
+						result.scope,
+						trigger,
+						confirm === result.scope ? confirm : undefined,
+					),
+			};
+		} catch {
+			if (mounted.current && shotSerial.current === serial)
+				setDisclosure("error");
+		} finally {
+			window.clearTimeout(delay);
+			if (shotSerial.current === serial) checkingShot.current = false;
+		}
+	};
 	const openComment = async () => {
 		if (snapshotRef.current.mode === "floating") {
 			try {
@@ -424,17 +594,101 @@ export function FloatingWidget() {
 			}
 		}
 	};
-	const openSettings = async () => {
+	const openSettings = async (target?: CaptureTarget) => {
 		try {
 			await invoke("show_main");
-			await emit("loppi-open-settings");
+			await emit("loppi-open-settings", target ?? null);
 		} catch (error) {
 			showFeedback(userError(error));
 		}
 	};
-	const control = snapshot.control;
-	const controlLabel =
-		control === "pause" ? "暂停" : control === "start" ? "开始" : "继续";
+	const control =
+		status.issues?.length && !status.action ? null : snapshot.control;
+	const controlLabel = uncertain.control
+		? "核对结果"
+		: busy.control
+			? control === "pause"
+				? "正在暂停"
+				: "处理中"
+			: control === "pause"
+				? "暂停"
+				: control === "start"
+					? "开始"
+					: control === "resume"
+						? "继续"
+						: "暂不可用";
+	const details = hasDetail && (
+		<div className="entry-message">
+			{status.plan ? (
+				<>
+					<span>
+						{status.plan.when ? (
+							<>
+								下次自动开录 <b>{status.plan.when}</b>
+							</>
+						) : (
+							status.plan.subtitle
+						)}
+					</span>
+					{status.plan.check && (
+						<button
+							type="button"
+							onClick={() =>
+								void getEntrySnapshot(true).catch(() =>
+									showFeedback("请稍后重试"),
+								)
+							}
+						>
+							重新检查
+						</button>
+					)}
+				</>
+			) : status.action === "retry" ? (
+				<>
+					<span>{status.label}</span>
+					<button
+						type="button"
+						onClick={() =>
+							void getEntrySnapshot(true).catch(() =>
+								showFeedback("请稍后重试"),
+							)
+						}
+					>
+						重新检查
+					</button>
+				</>
+			) : status.issues?.length ? (
+				<>
+					<span>
+						{status.label}
+						{(status.issues.length === 1 || status.systemPermission) &&
+							` · ${status.subtitle}`}
+					</span>
+					{status.issues.map((source) => (
+						<button
+							key={source}
+							type="button"
+							onClick={() => void openSettings(source)}
+						>
+							检查{source === "system" ? "电脑声音" : "麦克风"}
+						</button>
+					))}
+				</>
+			) : (
+				<button type="button" onClick={() => void openSettings()}>
+					{snapshot.detail} ↗
+				</button>
+			)}
+		</div>
+	);
+	const disclosurePanel = disclosure && (
+		<ScreenshotDisclosure
+			state={disclosure}
+			cancelRef={cancelShot}
+			cancel={() => collapse(true, true)}
+			proceed={(scope) => void requestScreenshot(scope)}
+		/>
+	);
 	const isTop = snapshot.mode === "top";
 	const expanded = view !== "collapsed";
 	const rabbitSize = 52;
@@ -453,6 +707,8 @@ export function FloatingWidget() {
 			data-platform={desktopPlatform()}
 			className={`entry-root ${isTop ? "entry-top" : "entry-floating"}`}
 			data-menu-down={geometry.menu_y > 8}
+			data-detail={hasDetail}
+			data-disclosure={showingDisclosure}
 			style={
 				{
 					"--entry-band": `${geometry.band}px`,
@@ -494,7 +750,8 @@ export function FloatingWidget() {
 		>
 			{isTop ? (
 				<div className="notch-surface" data-ready={panelReady} data-view={view}>
-					{expanded && (
+					{disclosurePanel}
+					{expanded && !disclosure && (
 						<>
 							<img
 								className="notch-wordmark"
@@ -511,11 +768,11 @@ export function FloatingWidget() {
 									<button
 										type="button"
 										disabled={!!busy.screenshot}
-										onClick={() => void perform("screenshot")}
+										onClick={() => void requestScreenshot()}
 										title={uncertain.screenshot ? "确认原截屏结果" : undefined}
 									>
 										<Glyph kind="screenshot" />
-										<span>截图</span>
+										<span>{uncertain.screenshot ? "核对截图" : "截图"}</span>
 									</button>
 									<button
 										type="button"
@@ -584,24 +841,26 @@ export function FloatingWidget() {
 									</button>
 								</div>
 							</div>
-							{snapshot.detail && (
+							{(control || uncertain.control) && (
 								<button
 									type="button"
-									className="entry-detail"
-									onClick={() => void openSettings()}
-									title="查看设置"
+									className="entry-record-control"
+									disabled={!!busy.control}
+									onClick={() => void perform("control")}
 								>
-									{snapshot.detail}
-									<span>↗</span>
+									{controlLabel}
 								</button>
 							)}
+							{details}
 						</>
 					)}
 				</div>
 			) : (
 				<>
-					{!isTop && view === "panel" && (
+					{disclosurePanel}
+					{!isTop && view === "panel" && !disclosure && (
 						<div className="rabbit-menu" role="toolbar" aria-label="快速操作">
+							{details}
 							<button
 								type="button"
 								disabled={!control || !!busy.control}
@@ -617,10 +876,10 @@ export function FloatingWidget() {
 							<button
 								type="button"
 								disabled={!!busy.screenshot}
-								onClick={() => void perform("screenshot")}
+								onClick={() => void requestScreenshot()}
 							>
 								<Glyph kind="screenshot" />
-								<span>截屏</span>
+								<span>{uncertain.screenshot ? "核对截图" : "截图"}</span>
 							</button>
 						</div>
 					)}
@@ -669,44 +928,27 @@ export function FloatingWidget() {
 					className="entry-rabbit notch-rabbit-control"
 					data-view={view}
 					data-ready={panelReady}
-					aria-label={expanded ? controlLabel : "loppi 快速操作"}
-					disabled={expanded && (!control || !!busy.control)}
-					aria-disabled={
-						expanded && (!panelReady || !control || !!busy.control)
-					}
+					aria-label="loppi 快速操作"
+					hidden={!!disclosure}
+					tabIndex={expanded ? -1 : 0}
 					onMouseEnter={() => {
 						pointerInside.current = true;
 						openPanel();
 					}}
 					onClick={() => {
 						if (viewRef.current === "collapsed") openPanel(true);
-						else if (viewRef.current === "panel" && panelReady)
-							void perform("control");
 					}}
 				>
 					{rabbit}
-					<span className="rabbit-control-overlay">
-						<Glyph kind={control ?? "resume"} />
-					</span>
 				</button>
 			)}
-			{feedback && (
+			{hasFeedback && (
 				<div
 					className={`entry-feedback ${!isTop && expanded ? "menu-feedback" : ""}`}
 					role="status"
 				>
 					{feedback}
 				</div>
-			)}
-			{!isTop && snapshot.detail && view === "panel" && (
-				<button
-					type="button"
-					className="floating-detail"
-					onClick={() => void openSettings()}
-					aria-label={snapshot.detail}
-				>
-					!
-				</button>
 			)}
 		</div>
 	);

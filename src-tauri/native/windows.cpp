@@ -60,7 +60,7 @@ extern "C" int loppi_entry_attention(void *window, const wchar_t *title, const w
   return 1;
 }
 static bool confirm_focus(Entry *e) {
-  bool confirmed = e->comment_focus && e->mode == 0 && e->view != 0 &&
+  bool confirmed = e->comment_focus && (e->mode == 0 || e->view == 3) && e->view != 0 &&
                    GetForegroundWindow() == e->window;
   if (confirmed && !e->focus_confirmed) {
     e->focus_confirmed = true;
@@ -98,7 +98,7 @@ static bool hit(Entry *e, POINT p) {
     return e->view != 0 && rounded(x, y, g.width, g.height, 26);
   double cx = g.rabbit_x + 26, cy = g.rabbit_y + 26;
   bool rabbit = (x - cx) * (x - cx) + (y - cy) * (y - cy) <= 31 * 31;
-  return rabbit || (e->view != 0 && rounded(x - 8, y - g.menu_y, 116, 167, 20));
+  return rabbit || (e->view != 0 && rounded(x - 8, y - g.menu_y, g.width - 16, 167, 20));
 }
 static LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp,
                                   UINT_PTR, DWORD_PTR) {
@@ -213,7 +213,7 @@ static LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp,
     notify(e, 3, 1);
   }
   if (msg == WM_ACTIVATE) {
-    if (LOWORD(wp) == WA_INACTIVE && e->mode == 0 && e->view != 0) {
+    if (LOWORD(wp) == WA_INACTIVE && (e->mode == 0 || e->view == 3) && e->view != 0) {
       release_focus(e, false);
       notify(e, 2, 1);
     } else if (LOWORD(wp) != WA_INACTIVE && e->comment_focus) {
@@ -323,12 +323,13 @@ extern "C" Geometry loppi_entry_layout(void *value, int mode, int view,
     e->anchor_y = std::clamp(
         e->anchor_y, double(work.top) + 34 * dpi,
         std::max(double(work.top) + 34 * dpi, double(work.bottom) - 34 * dpi));
-    g.width = view ? 132 : 68;
-    g.height = view ? 230 : 68;
+    bool expanded = view || feedback;
+    g.width = expanded ? (detail || view == 3 || feedback ? 320 : 132) : 68;
+    g.height = expanded ? 230 : 68;
     bool right = e->anchor_x > (work.left + work.right) / 2;
-    bool down = e->anchor_y + 196 * dpi > work.bottom;
-    x = int(e->anchor_x - (view && right ? 98 : 34) * dpi);
-    y = int(e->anchor_y - (view && down ? 196 : 34) * dpi);
+    bool down = e->anchor_y - 196 * dpi < work.top;
+    x = int(e->anchor_x - (expanded && right ? g.width - 34 : 34) * dpi);
+    y = int(e->anchor_y - (expanded && !down ? 196 : 34) * dpi);
     x = std::clamp(
         x, (int)work.left,
         std::max((int)work.left, (int)work.right - int(g.width * dpi)));
@@ -350,9 +351,9 @@ extern "C" Geometry loppi_entry_layout(void *value, int mode, int view,
                                               int(g.rabbit_y * dpi),
                                               int((g.rabbit_x + 52) * dpi),
                                               int((g.rabbit_y + 52) * dpi));
-  if (mode == 1 && view) {
+  if (mode == 1 && (view || feedback)) {
     HRGN menu = CreateRoundRectRgn(int(8 * dpi), int(g.menu_y * dpi),
-                                   int(124 * dpi), int((g.menu_y + 167) * dpi),
+                                   int((g.width - 8) * dpi), int((g.menu_y + 167) * dpi),
                                    int(40 * dpi), int(40 * dpi));
     CombineRgn(region, region, menu, RGN_OR);
     DeleteObject(menu);
@@ -382,7 +383,7 @@ extern "C" int loppi_entry_focus(void *value, int acquire, int restore,
   if (acquire) {
     // Rust validates this original intent against its cancellation generation;
     // feedback/detail layouts may already have advanced the native viewport.
-    if (generation > e->generation || e->mode != 0 || e->view == 0)
+    if (generation > e->generation || (e->mode != 0 && e->view != 3) || e->view == 0)
       return 0;
     if (e->comment_focus)
       return confirm_focus(e);

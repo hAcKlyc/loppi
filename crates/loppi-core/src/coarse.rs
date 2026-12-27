@@ -344,6 +344,50 @@ mod tests {
         tx.commit().unwrap();
     }
     #[test]
+    fn local_vad_and_coarse_outputs_survive_two_consecutive_rejected_writes() {
+        use crate::task_runtime::{Lane, Runtime, reject_two_writes};
+        let (_, mut store, block, _) = setup();
+        let runtime = Runtime::new(Default::default());
+        store
+            .db
+            .execute_batch(
+                "CREATE TRIGGER deny_write BEFORE UPDATE OF analysis_state ON audio_blocks
+             BEGIN SELECT RAISE(ABORT,'simulated storage unavailable'); END",
+            )
+            .unwrap();
+        let result = decision();
+        let mut saves = 0;
+        runtime
+            .persist(Lane::Vad, || {
+                saves += 1;
+                if saves == 3 {
+                    store.db.execute_batch("DROP TRIGGER deny_write").unwrap();
+                }
+                store.publish_analysis(&block, result.clone())
+            })
+            .unwrap();
+        assert_eq!(saves, 3);
+        let job = take(&mut store.db, "microphone", false, i64::MAX)
+            .unwrap()
+            .unwrap();
+        assert!(reject_two_writes(
+            &mut store.db,
+            Lane::Coarse,
+            "INSERT ON coarse_segments",
+            |db| publish(db, &job, "测试文本")
+        ));
+        assert!(!publish(&mut store.db, &job, "重复结果").unwrap());
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM coarse_segments", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
     fn vad_preserves_sentence_head_before_recognition_and_silence_reclaims_independently() {
         let (_, mut store, block, _) = setup();
         store.publish_analysis(&block, decision()).unwrap();

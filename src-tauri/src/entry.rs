@@ -1,6 +1,6 @@
 use loppi_protocol::{
-    CaptureBlocker as Blocker, ClientKind, MomentKind, Request, Response, ServiceState,
-    SourcePhase as Phase,
+    CaptureBlocker as Blocker, ClientKind, CloudProvider, DesktopScreenshotScope, MomentKind,
+    Request, Response, ServiceState, SourcePhase as Phase,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -27,7 +27,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 #[cfg(windows)]
-static LAST_ATTENTION: Mutex<Option<Uuid>> = Mutex::new(None);
+static LAST_ATTENTION: Mutex<[Option<Uuid>; 8]> = Mutex::new([None; 8]);
 
 unsafe extern "C" {
     fn loppi_entry_active() -> i32;
@@ -95,6 +95,8 @@ struct Preferences {
     schema_version: u8,
     mode: Mode,
     floating: Option<Position>,
+    #[serde(default)]
+    screenshot_disclosure: Option<String>,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -102,6 +104,7 @@ impl Default for Preferences {
             schema_version: 1,
             mode: Mode::Top,
             floating: None,
+            screenshot_disclosure: None,
         }
     }
 }
@@ -151,8 +154,9 @@ impl Inner {
     fn focus_is_current(&self, generation: u64) -> bool {
         generation <= self.layout_generation
             && generation > self.canceled_generation
-            && self.snapshot.mode == Mode::Top
-            && matches!(self.view, View::Panel | View::Comment)
+            && (self.view == View::Disclosure
+                || (self.snapshot.mode == Mode::Top
+                    && matches!(self.view, View::Panel | View::Comment)))
     }
     fn layout_is_current(&self, generation: u64, mode: Mode, view: View) -> bool {
         generation == self.layout_generation
@@ -192,7 +196,19 @@ pub struct EntryRuntime {
     query: Mutex<()>,
     wake: (Mutex<bool>, Condvar),
     stopped: AtomicBool,
+    suspended: AtomicBool,
+    observe_only: AtomicBool,
     path: PathBuf,
+}
+
+fn source_phases(state: &ServiceState) -> (&Phase, &Phase, bool) {
+    // An unavailable source can report a new permission diagnosis without
+    // changing its phase or the intent revision.
+    (
+        &state.microphone_phase,
+        &state.system_phase,
+        state.system_permission_recheck,
+    )
 }
 
 fn presentation(s: Option<&ServiceState>) -> (Appearance, Option<String>, Option<String>) {
@@ -230,9 +246,9 @@ fn presentation(s: Option<&ServiceState>) -> (Appearance, Option<String>, Option
                 Appearance::Partial,
                 Some(
                     if s.microphone_enabled && !s.microphone_recording {
-                        "麦克风暂不可用，可在设置中检查"
+                        "仅电脑声音录制中，麦克风暂不可用"
                     } else {
-                        "电脑声音暂不可用，可在设置中检查"
+                        "仅麦克风录制中，电脑声音暂不可用"
                     }
                     .into(),
                 ),
@@ -307,12 +323,91 @@ fn presentation(s: Option<&ServiceState>) -> (Appearance, Option<String>, Option
         },
     )
 }
+// Only sample non-interactive privacy/device readiness while a source is in
+// backoff. Never run a probe, open a device or grant recording intent here.
+#[derive(Default)]
+struct RecoveryEdges([Option<bool>; 2]);
+impl RecoveryEdges {
+    fn observe(
+        &mut self,
+        state: &ServiceState,
+        readiness: [bool; 2],
+    ) -> Vec<loppi_protocol::AudioSource> {
+        use loppi_protocol::AudioSource::{Microphone, System};
+        let mut resumed = Vec::new();
+        for (index, (phase, source)) in [
+            (state.microphone_phase, Microphone),
+            (state.system_phase, System),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if phase != Phase::Unavailable {
+                self.0[index] = None;
+            } else if self.0[index].replace(readiness[index]) == Some(false) && readiness[index] {
+                resumed.push(source);
+            }
+        }
+        resumed
+    }
+    fn poll(&mut self, state: &ServiceState) {
+        if state.microphone_phase != Phase::Unavailable && state.system_phase != Phase::Unavailable
+        {
+            self.0 = [None; 2];
+            return;
+        }
+        let permissions = crate::privacy_snapshot();
+        #[cfg(target_os = "macos")]
+        let system = if permissions.tap_required {
+            permissions.tap_ready
+        } else {
+            permissions.screen_and_system_audio == 1
+        };
+        #[cfg(windows)]
+        let system = permissions.system_audio == 1;
+        let mic = permissions.microphone == 3 && permissions.microphone_available;
+        for source in self.observe(state, [mic, system]) {
+            let _ = loppi_protocol::send_existing(
+                ClientKind::Gui,
+                Request::RetryAudioSource { source },
+            );
+        }
+    }
+}
+
 impl EntryRuntime {
+    fn read_preferences(path: &std::path::Path) -> Result<Option<Preferences>, String> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        // A future schema may also change the shape of mode or floating.
+        // Serde also accepts a positional array for a struct. Only the
+        // versioned JSON object written by this app may carry consent.
+        let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice(&bytes) else {
+            return Ok(None);
+        };
+        if fields
+            .get("schema_version")
+            .is_some_and(|version| version.as_u64() != Some(1))
+        {
+            return Err("入口设置版本不支持，请使用匹配的应用版本".into());
+        }
+        let Ok(prefs) = serde_json::from_slice::<Preferences>(&bytes) else {
+            return Ok(None);
+        };
+        Ok(prefs
+            .floating
+            .as_ref()
+            .is_none_or(Position::valid)
+            .then_some(prefs))
+    }
+
     pub fn new(path: PathBuf) -> Arc<Self> {
-        let prefs = std::fs::read(&path)
+        let prefs = Self::read_preferences(&path)
             .ok()
-            .and_then(|b| serde_json::from_slice::<Preferences>(&b).ok())
-            .filter(|p| p.schema_version == 1 && p.floating.as_ref().is_none_or(Position::valid))
+            .flatten()
             .unwrap_or_default();
         Arc::new(Self {
             inner: Mutex::new(Inner {
@@ -337,6 +432,8 @@ impl EntryRuntime {
             query: Mutex::new(()),
             wake: (Mutex::new(false), Condvar::new()),
             stopped: AtomicBool::new(false),
+            suspended: AtomicBool::new(false),
+            observe_only: AtomicBool::new(false),
             path,
         })
     }
@@ -347,20 +444,40 @@ impl EntryRuntime {
         *self.wake.0.lock().unwrap() = true;
         self.wake.1.notify_one();
     }
+    pub fn suspend(&self) {
+        self.suspended.store(true, Ordering::Release);
+    }
+    pub fn continue_observing(&self) {
+        // A late quit may have persisted a pause. Do not implicitly reactivate
+        // capture when the user only asked to return to the main window.
+        self.observe_only.store(true, Ordering::Release);
+        self.suspended.store(false, Ordering::Release);
+        self.request_refresh();
+    }
+    pub fn activated(&self) {
+        self.observe_only.store(false, Ordering::Release);
+    }
     pub fn refresh(&self, app: &tauri::AppHandle) {
-        if self.stopped.load(Ordering::Acquire) {
+        if self.stopped.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire) {
             return;
         }
         let _query = self.query.lock().unwrap();
-        if self.stopped.load(Ordering::Acquire) {
+        if self.stopped.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire) {
             return;
         }
-        let result =
-            loppi_protocol::send_from(ClientKind::Gui, Request::AppOpened).and_then(|r| match r {
-                Response::Status { state, .. } => Ok(state),
-                Response::Error { code, message, .. } => Err(format!("{code}: {message}")),
-                _ => Err("unexpected status response".into()),
-            });
+        let result = loppi_protocol::send_from(
+            ClientKind::Gui,
+            if self.observe_only.load(Ordering::Acquire) {
+                Request::Status
+            } else {
+                Request::AppOpened
+            },
+        )
+        .and_then(|r| match r {
+            Response::Status { state, .. } => Ok(state),
+            Response::Error { code, message, .. } => Err(format!("{code}: {message}")),
+            _ => Err("unexpected status response".into()),
+        });
         let (snapshot, changed) = {
             let mut inner = self.inner.lock().unwrap();
             let previous = inner.snapshot.clone();
@@ -369,6 +486,10 @@ impl EntryRuntime {
                 || previous.detail != snapshot.detail
                 || previous.control != snapshot.control
                 || previous.error != snapshot.error
+                || previous.state.as_ref().map(source_phases)
+                    != snapshot.state.as_ref().map(source_phases)
+                || previous.state.as_ref().map(|s| &s.recording_schedule)
+                    != snapshot.state.as_ref().map(|s| &s.recording_schedule)
                 || previous.state.as_ref().map(|s| s.revision)
                     != snapshot.state.as_ref().map(|s| s.revision);
             (snapshot, changed)
@@ -377,7 +498,7 @@ impl EntryRuntime {
         // Window queries can synchronously dispatch to that same main thread,
         // so publishing must never keep the IPC drain lock held.
         drop(_query);
-        if self.stopped.load(Ordering::Acquire) {
+        if self.stopped.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire) {
             return;
         }
         #[cfg(windows)]
@@ -388,7 +509,8 @@ impl EntryRuntime {
         {
             let host = app.clone();
             let _ = app.run_on_main_thread(move || {
-                let mut last = LAST_ATTENTION.lock().unwrap();
+                let mut last_by_kind = LAST_ATTENTION.lock().unwrap();
+                let last = &mut last_by_kind[notice.kind.code() as usize - 1];
                 let accepted = if *last == Some(notice.id) {
                     true
                 } else {
@@ -419,11 +541,12 @@ impl EntryRuntime {
                 }
             });
         }
-        // Hidden WebViews recover the current snapshot on foreground. The
-        // always-visible entry only needs semantic capture/control changes;
-        // changing disk byte counts must not wake its renderer every five seconds.
+        // Windows hides the tray WebView between openings. Keep its semantic
+        // state current without waking it for changing disk byte counts.
         for (label, window) in app.webview_windows() {
-            if window.is_visible().unwrap_or(false) && (label == "main" || changed) {
+            if (label == "main" && window.is_visible().unwrap_or(false))
+                || (label == "float" && changed)
+            {
                 let _ = app.emit_to(&label, "loppi-entry-snapshot", &snapshot);
             }
         }
@@ -431,8 +554,14 @@ impl EntryRuntime {
     pub fn start(self: &Arc<Self>, app: tauri::AppHandle) {
         let runtime = Arc::clone(self);
         std::thread::spawn(move || {
+            let mut devices = RecoveryEdges::default();
             while !runtime.stopped.load(Ordering::Acquire) {
                 runtime.refresh(&app);
+                if !runtime.suspended.load(Ordering::Acquire)
+                    && let Some(state) = runtime.snapshot().state
+                {
+                    devices.poll(&state);
+                }
                 let pending = runtime.wake.0.lock().unwrap();
                 let (mut pending, _) = runtime
                     .wake
@@ -451,10 +580,21 @@ impl EntryRuntime {
         // Drain a running query before Quit can stop the on-demand owner.
         let _query = self.query.lock().unwrap();
     }
-    fn save(&self, prefs: &Preferences) -> Result<(), String> {
+    // Every writer holds the same inner lock through read, update and rename.
+    // Mode and position changes must never restore a cached disclosure.
+    fn update_preferences(
+        &self,
+        inner: &mut Inner,
+        update: impl FnOnce(&mut Preferences),
+    ) -> Result<(), String> {
         use std::io::Write;
         #[cfg(unix)]
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut prefs = Self::read_preferences(&self.path)?.unwrap_or_else(|| Preferences {
+            screenshot_disclosure: None,
+            ..inner.prefs.clone()
+        });
+        update(&mut prefs);
         let parent = self.path.parent().ok_or("missing preference directory")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         loppi_protocol::platform::set_mode(parent, 0o700).map_err(|e| e.to_string())?;
@@ -466,10 +606,12 @@ impl EntryRuntime {
             .mode(0o600)
             .open(&pending)
             .map_err(|e| e.to_string())?;
-        file.write_all(&serde_json::to_vec(prefs).map_err(|e| e.to_string())?)
+        file.write_all(&serde_json::to_vec(&prefs).map_err(|e| e.to_string())?)
             .and_then(|_| file.sync_all())
             .map_err(|e| e.to_string())?;
-        loppi_protocol::platform::rename(pending, &self.path).map_err(|e| e.to_string())
+        loppi_protocol::platform::rename(pending, &self.path).map_err(|e| e.to_string())?;
+        inner.prefs = prefs;
+        Ok(())
     }
 }
 #[repr(C)]
@@ -514,6 +656,11 @@ async fn native<T: Send + 'static>(
 }
 extern "C" fn native_event(kind: i32, value: i32, generation: u64) {
     let Some(app) = HOST.get() else { return };
+    #[cfg(target_os = "macos")]
+    if kind == 15 {
+        crate::lifecycle::request_quit(app);
+        return;
+    }
     if kind == 13 {
         crate::updater::reconsider_schedule(app);
         return;
@@ -629,10 +776,7 @@ pub async fn entry_mode(app: tauri::AppHandle, mode: Mode) -> Result<(), String>
     let runtime = app.state::<Arc<EntryRuntime>>();
     {
         let mut inner = runtime.inner.lock().unwrap();
-        let mut prefs = inner.prefs.clone();
-        prefs.mode = mode;
-        runtime.save(&prefs)?;
-        inner.prefs = prefs;
+        runtime.update_preferences(&mut inner, |p| p.mode = mode)?;
         inner.snapshot.mode = mode;
         inner.snapshot.sequence += 1;
         inner.canceled_generation = inner.layout_generation;
@@ -660,6 +804,7 @@ pub enum View {
     Collapsed,
     Panel,
     Comment,
+    Disclosure,
 }
 #[tauri::command]
 pub async fn entry_layout(
@@ -698,6 +843,7 @@ pub async fn entry_layout(
                     View::Collapsed => 0,
                     View::Panel => 1,
                     View::Comment => 2,
+                    View::Disclosure => 3,
                 },
                 feedback as i32,
                 detail as i32,
@@ -731,7 +877,10 @@ pub async fn entry_focus(
             return Ok(false);
         }
         inner.layout_generation = generation;
-        if inner.snapshot.mode == Mode::Top && matches!(inner.view, View::Panel | View::Comment) {
+        if inner.view == View::Disclosure
+            || (inner.snapshot.mode == Mode::Top
+                && matches!(inner.view, View::Panel | View::Comment))
+        {
             inner.canceled_generation = generation;
         }
         inner.view = View::Collapsed;
@@ -777,11 +926,7 @@ fn save_entry_position(app: &tauri::AppHandle) -> Result<(), String> {
     };
     let runtime = app.state::<Arc<EntryRuntime>>();
     let mut inner = runtime.inner.lock().unwrap();
-    let mut prefs = inner.prefs.clone();
-    prefs.floating = Some(position);
-    runtime.save(&prefs)?;
-    inner.prefs = prefs;
-    Ok(())
+    runtime.update_preferences(&mut inner, |p| p.floating = Some(position))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -797,6 +942,9 @@ pub struct Action {
     kind: ActionKind,
     anchor_ms: i64,
     text: Option<String>,
+    screenshot_scope: Option<DesktopScreenshotScope>,
+    screenshot_confirmation: Option<DesktopScreenshotScope>,
+    control: Option<String>,
 }
 #[derive(Serialize)]
 pub struct ActionResult {
@@ -850,16 +998,19 @@ impl Inner {
         } else {
             let request = match action.kind {
                 ActionKind::Mark => Request::AddMoment {
+                    cleanup_generation: None,
                     kind: MomentKind::Mark,
                     anchor_ms: action.anchor_ms,
                     text: None,
                 },
                 ActionKind::Comment => Request::AddMoment {
+                    cleanup_generation: None,
                     kind: MomentKind::Comment,
                     anchor_ms: action.anchor_ms,
                     text: action.text.clone(),
                 },
-                ActionKind::Screenshot => Request::CaptureScreenshot {
+                ActionKind::Screenshot => Request::CaptureDesktopScreenshot {
+                    scope: action.screenshot_scope.ok_or("尚未核对截图设置")?,
                     excluded_window_ids: vec![window_id.ok_or("入口窗口不可用")?],
                     anchor_ms: Some(action.anchor_ms),
                 },
@@ -869,6 +1020,9 @@ impl Inner {
                         .state
                         .as_ref()
                         .ok_or("状态暂不可得，请稍后重试")?;
+                    if action.control.is_some() && action.control != self.snapshot.control {
+                        return Err("录制状态已变化，请重新确认".into());
+                    }
                     match self.snapshot.control.as_deref() {
                         Some("pause") => Request::Pause {
                             expected_revision: state.revision,
@@ -896,17 +1050,131 @@ impl Inner {
         }
     }
 }
-pub async fn screenshot_window(app: tauri::AppHandle) -> Result<u32, String> {
-    native(app, |_, n| Ok(unsafe { loppi_entry_window_id(n) })).await
+const SCREENSHOT_DISCLOSURE: &str = "deepseek-original-v1";
+
+#[derive(Serialize)]
+pub struct ScreenshotStatus {
+    scope: DesktopScreenshotScope,
+    needs_confirmation: bool,
 }
+
+impl EntryRuntime {
+    fn disclosed(&self, scope: DesktopScreenshotScope) -> bool {
+        // Never infer permission from prior onboarding or a cached in-memory
+        // preference if the stored record is now absent or unreadable.
+        match scope {
+            DesktopScreenshotScope::Local => true,
+            DesktopScreenshotScope::DeepseekOriginalV1
+            | DesktopScreenshotScope::DeepseekOriginalPausedV1 => {
+                Self::read_preferences(&self.path)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| {
+                        p.screenshot_disclosure.as_deref() == Some(SCREENSHOT_DISCLOSURE)
+                    })
+            }
+        }
+    }
+
+    // A status lookup remains cancellable until the WebView dispatches
+    // the actual capture. It must never persist a prospective confirmation.
+    fn disclosure_status(&self, scope: DesktopScreenshotScope) -> ScreenshotStatus {
+        ScreenshotStatus {
+            scope,
+            needs_confirmation: !self.disclosed(scope),
+        }
+    }
+
+    fn remember_screenshot(&self, scope: DesktopScreenshotScope) -> Result<(), String> {
+        if scope == DesktopScreenshotScope::Local {
+            return Ok(());
+        }
+        let mut inner = self.inner.lock().unwrap();
+        self.update_preferences(&mut inner, |p| {
+            p.screenshot_disclosure = Some(SCREENSHOT_DISCLOSURE.to_owned())
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn entry_screenshot_status(app: tauri::AppHandle) -> Result<ScreenshotStatus, String> {
+    let runtime = Arc::clone(&app.state::<Arc<EntryRuntime>>());
+    tauri::async_runtime::spawn_blocking(move || {
+        let error = "无法核对截图设置，请重试";
+        let Response::CloudStatus { queues, .. } =
+            loppi_protocol::send_from(ClientKind::Gui, Request::CloudStatus).map_err(|_| error)?
+        else {
+            return Err(error.to_owned());
+        };
+        let queue = queues
+            .iter()
+            .find(|q| q.provider == CloudProvider::Llm)
+            .ok_or(error)?;
+        Ok(runtime.disclosure_status(DesktopScreenshotScope::for_queue(
+            queue.configured,
+            queue.paused,
+        )))
+    })
+    .await
+    .map_err(|_| "无法核对截图设置，请重试")?
+}
+
+impl Inner {
+    fn screenshot_result(&mut self, id: Uuid) -> ActionResult {
+        if let Some(pending) = self.pending.get("screenshot").filter(|p| p.id == id) {
+            if pending.in_flight {
+                return ActionResult {
+                    outcome: "uncertain",
+                    message: Some("截图仍在处理".into()),
+                    response: None,
+                };
+            }
+            if let Some(response) = &pending.response {
+                return action_result(response.clone());
+            }
+            // Core may have committed after transport timeout. Free the slot
+            // for a future explicit capture, never replay the original action.
+            self.pending.remove("screenshot");
+        }
+        ActionResult {
+            outcome: "rejected",
+            message: Some("截图结果待确认，请查看时间线。未再次截图".into()),
+            response: None,
+        }
+    }
+}
+
+#[tauri::command]
+pub fn entry_screenshot_result(app: tauri::AppHandle, id: Uuid) -> ActionResult {
+    app.state::<Arc<EntryRuntime>>()
+        .inner
+        .lock()
+        .unwrap()
+        .screenshot_result(id)
+}
+
 #[tauri::command]
 pub async fn entry_action(app: tauri::AppHandle, action: Action) -> Result<ActionResult, String> {
+    let runtime = Arc::clone(&app.state::<Arc<EntryRuntime>>());
+    let confirmed_scope = action.screenshot_confirmation.filter(|scope| {
+        matches!(action.kind, ActionKind::Screenshot) && Some(*scope) == action.screenshot_scope
+    });
     let window_id = if matches!(action.kind, ActionKind::Screenshot) {
+        if confirmed_scope.is_none()
+            && !action
+                .screenshot_scope
+                .is_some_and(|scope| runtime.disclosed(scope))
+        {
+            return Ok(ActionResult {
+                outcome: "rejected",
+                message: Some("截图确认已变化，请重新核对".into()),
+                response: None,
+            });
+        }
         Some(native(app.clone(), |_, n| Ok(unsafe { loppi_entry_window_id(n) })).await?)
     } else {
         None
     };
-    let runtime = Arc::clone(&app.state::<Arc<EntryRuntime>>());
     let key = match action.kind {
         ActionKind::Mark => "mark",
         ActionKind::Comment => "comment",
@@ -938,7 +1206,16 @@ pub async fn entry_action(app: tauri::AppHandle, action: Action) -> Result<Actio
     // All handling, including resetting the slot, belongs to this blocking job.
     // A disconnected WebView cannot leave an action permanently in flight.
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let activate = matches!(request, Request::Start { .. } | Request::Resume { .. });
         let response = loppi_protocol::send_from_with_id(ClientKind::Gui, request, id);
+        if activate && matches!(&response,Ok(reply) if !matches!(reply,Response::Error{..})) {
+            runtime.activated();
+        }
+        // Persist only a confirmation attached to a successfully saved image.
+        // Failure to save this preference means asking again next time.
+        if let (Some(scope), Ok(Response::MomentSaved { .. })) = (confirmed_scope, &response) {
+            let _ = runtime.remember_screenshot(scope);
+        }
         {
             let mut inner = runtime.inner.lock().unwrap();
             if let Some(p) = inner.pending.get_mut(&key) {
@@ -969,6 +1246,133 @@ pub async fn entry_action(app: tauri::AppHandle, action: Action) -> Result<Actio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn screenshot_disclosure_is_explicit_shared_and_versioned() {
+        use DesktopScreenshotScope::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("entry-preferences.json");
+        let runtime = EntryRuntime::new(path.clone());
+        assert!(runtime.disclosed(Local));
+        assert!(!runtime.disclosed(DeepseekOriginalV1));
+        // Both initial and confirmation-time lookups are read-only. A late
+        // response, cancellation or changed queue cannot approve future shots.
+        for scope in [
+            DeepseekOriginalV1,
+            DeepseekOriginalV1,
+            DeepseekOriginalPausedV1,
+        ] {
+            assert!(runtime.disclosure_status(scope).needs_confirmation);
+            assert!(!path.exists());
+        }
+        runtime.remember_screenshot(Local).unwrap();
+        assert!(!path.exists());
+        runtime
+            .remember_screenshot(DeepseekOriginalPausedV1)
+            .unwrap();
+        assert!(
+            !runtime
+                .disclosure_status(DeepseekOriginalPausedV1)
+                .needs_confirmation
+        );
+        assert!(EntryRuntime::new(path.clone()).disclosed(DeepseekOriginalV1));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            saved.replace(SCREENSHOT_DISCLOSURE, "older-disclosure"),
+        )
+        .unwrap();
+        assert!(!runtime.disclosed(DeepseekOriginalV1));
+        std::fs::write(&path, b"{").unwrap();
+        assert!(!runtime.disclosed(DeepseekOriginalV1));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn changing_entry_layout_never_recreates_a_stale_screenshot_disclosure() {
+        use DesktopScreenshotScope::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("entry-preferences.json");
+        let runtime = EntryRuntime::new(path.clone());
+        let switch = |mode| {
+            let mut inner = runtime.inner.lock().unwrap();
+            runtime.update_preferences(&mut inner, |p| p.mode = mode)
+        };
+        // Existing installations have no disclosure. A successful explicit
+        // capture is shared by both entry modes and survives a fresh runtime.
+        std::fs::write(&path, br#"{"schema_version":1,"mode":"top"}"#).unwrap();
+        switch(Mode::Floating).unwrap();
+        assert!(!runtime.disclosed(DeepseekOriginalV1));
+        runtime.remember_screenshot(DeepseekOriginalV1).unwrap();
+        switch(Mode::Top).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(EntryRuntime::new(path.clone()).disclosed(DeepseekOriginalPausedV1));
+
+        // A stale window must neither overwrite a newer disclosure with its
+        // old approval nor treat an unreadable record as permission.
+        let newer = saved.replace(SCREENSHOT_DISCLOSURE, "deepseek-original-v2");
+        std::fs::write(&path, newer).unwrap();
+        switch(Mode::Floating).unwrap();
+        assert!(!runtime.disclosed(DeepseekOriginalV1));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("deepseek-original-v2")
+        );
+        runtime.remember_screenshot(DeepseekOriginalV1).unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        switch(Mode::Top).unwrap();
+        assert!(!runtime.disclosed(DeepseekOriginalV1));
+        runtime.remember_screenshot(DeepseekOriginalV1).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        switch(Mode::Floating).unwrap();
+        assert!(!EntryRuntime::new(path.clone()).disclosed(DeepseekOriginalV1));
+
+        for version in [1, 2] {
+            let positional = format!(r#"[{version},"top",null,"{SCREENSHOT_DISCLOSURE}"]"#);
+            std::fs::write(&path, positional).unwrap();
+            assert!(!runtime.disclosed(DeepseekOriginalV1));
+            switch(Mode::Top).unwrap();
+            assert!(!EntryRuntime::new(path.clone()).disclosed(DeepseekOriginalPausedV1));
+        }
+
+        // A newer incompatible preference file must not be silently downgraded.
+        let future = br#"{"schema_version":2,"mode":"other"}"#;
+        std::fs::write(&path, future).unwrap();
+        assert!(switch(Mode::Top).is_err());
+        assert!(runtime.remember_screenshot(DeepseekOriginalV1).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), future.as_slice());
+    }
+
+    #[test]
+    fn screenshot_receipt_never_dispatches_a_second_capture() {
+        let runtime = EntryRuntime::new(
+            std::env::temp_dir().join(format!("loppi-entry-{}.json", Uuid::new_v4())),
+        );
+        let mut inner = runtime.inner.lock().unwrap();
+        let id = Uuid::new_v4();
+        assert_eq!(inner.screenshot_result(id).outcome, "rejected");
+        let request = Request::CaptureDesktopScreenshot {
+            scope: DesktopScreenshotScope::Local,
+            anchor_ms: Some(1),
+            excluded_window_ids: vec![1],
+        };
+        inner.pending.insert(
+            "screenshot".into(),
+            Pending {
+                id,
+                request,
+                in_flight: true,
+                response: None,
+            },
+        );
+        assert_eq!(inner.screenshot_result(id).outcome, "uncertain");
+        assert_eq!(inner.screenshot_result(Uuid::new_v4()).outcome, "rejected");
+        assert!(inner.pending["screenshot"].in_flight);
+        inner.pending.get_mut("screenshot").unwrap().in_flight = false;
+        assert_eq!(inner.screenshot_result(id).outcome, "rejected");
+        assert!(!inner.pending.contains_key("screenshot"));
+    }
+
     #[test]
     fn saved_platform_position_preserves_floating_mode_on_reload() {
         #[cfg(target_os = "windows")]
@@ -1015,6 +1419,22 @@ mod tests {
         );
         std::fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn device_backoff_is_woken_only_on_the_matching_ready_edge() {
+        use loppi_protocol::AudioSource::*;
+        let mut s = state();
+        s.microphone_phase = Phase::Unavailable;
+        s.system_phase = Phase::Unavailable;
+        let mut devices = RecoveryEdges::default();
+        assert!(devices.observe(&s, [false, false]).is_empty());
+        assert_eq!(devices.observe(&s, [true, false]), vec![Microphone]);
+        assert!(devices.observe(&s, [true, false]).is_empty());
+        assert_eq!(devices.observe(&s, [true, true]), vec![System]);
+        s.system_phase = Phase::Disabled;
+        assert!(devices.observe(&s, [true, false]).is_empty());
+        assert!(devices.observe(&s, [true, true]).is_empty());
+    }
+
     fn state() -> ServiceState {
         serde_json::from_value(serde_json::json!({"revision":1,"enabled_intent":true,"paused_intent":false,"storage_paused":false,"microphone_enabled":true,"system_enabled":true,"capture_state":"recording","reason":null,"microphone_recording":true,"system_recording":true,"microphone_reason":null,"system_reason":null,"microphone_phase":"recording","system_phase":"recording","capture_blocker":"none"})).unwrap()
     }
@@ -1087,6 +1507,9 @@ mod tests {
         inner.observe(Ok(state()));
         let action = Action {
             id: Uuid::new_v4(),
+            screenshot_scope: None,
+            screenshot_confirmation: None,
+            control: None,
             kind: ActionKind::Control,
             anchor_ms: 100,
             text: None,
@@ -1138,6 +1561,9 @@ mod tests {
         inner.observe(Ok(state()));
         let first = Action {
             id: Uuid::new_v4(),
+            screenshot_scope: None,
+            screenshot_confirmation: None,
+            control: None,
             kind: ActionKind::Comment,
             anchor_ms: 100,
             text: Some("original".into()),
@@ -1146,6 +1572,9 @@ mod tests {
         inner.pending.get_mut("comment").unwrap().in_flight = false;
         let changed = Action {
             id: first.id,
+            screenshot_scope: None,
+            screenshot_confirmation: None,
+            control: None,
             kind: ActionKind::Comment,
             anchor_ms: 200,
             text: Some("changed".into()),
@@ -1161,6 +1590,9 @@ mod tests {
         assert!(inner.prepare("comment", &new, None).is_err());
         let pause = Action {
             id: Uuid::new_v4(),
+            screenshot_scope: None,
+            screenshot_confirmation: None,
+            control: None,
             kind: ActionKind::Control,
             anchor_ms: 200,
             text: None,

@@ -54,6 +54,142 @@ def main():
         env = os.environ | {"LOPPI_TEST_PARENT_PID": str(os.getpid()), 'LOPPI_DATA_DIR': str(directory), 'LOPPI_CORE_BIN': str(core)} | overrides
         return subprocess.run([driver, *action], env=env, capture_output=True, text=True, timeout=45)
 
+    with tempfile.TemporaryDirectory(prefix='loppi-wave-',dir='/tmp') as tmp:
+        directory=Path(tmp)
+        wrapper=directory/'launch'
+        wrapper.write_text("""#!/bin/sh
+if [ "$1" = serve ]; then
+  echo $$ >> "$LOPPI_DATA_DIR/attempts"
+  if [ -f "$LOPPI_DATA_DIR/fail" ]; then exit 1; fi
+fi
+exec "$REAL_CORE" "$@"
+""")
+        wrapper.chmod(0o700)
+        result=drive(directory,'disconnect',LOPPI_CORE_BIN=str(wrapper),REAL_CORE=str(core))
+        assert result.returncode==0,result.stderr
+        attempts=(directory/'attempts').read_text().splitlines()
+        assert len(attempts)==22,attempts
+        assert not (directory/'core.sock').exists()
+        for pid in attempts:
+            try:
+                os.kill(int(pid),0)
+            except ProcessLookupError:
+                continue
+            raise AssertionError('unreaped child')
+        print('PASS 8 simultaneous GUI callers, 20 failed waves and retry',result.stdout.strip(),flush=True)
+
+    # Delay only the GUI transport. A second, isolated, real Core still
+    # creates the archive and owns its own lock and database.
+    import tarfile
+    with tempfile.TemporaryDirectory(prefix='loppi-export-', dir='/tmp') as tmp:
+        root = Path(tmp)
+        directory, backend = root/'gui', root/'backend'
+        directory.mkdir()
+        backend.mkdir()
+        env = {k: v for k,v in os.environ.items() if not k.startswith('LOPPI_')}
+        env.update(LOPPI_TEST_PARENT_PID=str(os.getpid()), LOPPI_DATA_DIR=str(backend))
+        child = subprocess.Popen([core, 'serve', '--on-demand'], env=env,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        try:
+            assert not wait_status(backend, version)['state']['enabled_intent']
+            for trial in range(3):
+                for name in ('export-in-flight', 'frozen', 'core.sock', 'fixture.tar'):
+                    (directory/name).unlink(missing_ok=True)
+                with (directory/'core.lock').open('w') as owner, socket.socket(socket.AF_UNIX) as server:
+                    fcntl.flock(owner, fcntl.LOCK_EX)
+                    server.bind(str(directory/'core.sock'))
+                    server.listen()
+                    server.settimeout(10)
+                    actions = []
+                    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                        pending = pool.submit(drive, directory, 'slow-export')
+                        while True:
+                            conn, _ = server.accept()
+                            with conn:
+                                packet = json.loads(conn.makefile('rb').read())
+                                req = packet['request']
+                                action = req.get('action', req['type'])
+                                actions.append(action)
+                                if action == 'quit':
+                                    (directory/'core.sock').unlink()
+                                    owner.close()
+                                    conn.sendall(json.dumps(dict(id=packet['id'], type='lifecycle', allow_capture=False, normal_run=False)).encode())
+                                    break
+                                if action == 'export_range':
+                                    (directory/'export-in-flight').touch()
+                                    deadline = time.monotonic()+3
+                                    while not (directory/'frozen').is_file():
+                                        assert time.monotonic()<deadline
+                                        time.sleep(.005)
+                                    # Any quit in the next two seconds would
+                                    # race the outstanding command.
+                                    import select
+                                    assert not select.select([server], [], [], 2)[0]
+                                reply = rpc(backend, version, req)
+                                reply['id'] = packet['id']
+                                conn.sendall(json.dumps(reply).encode())
+                        result = pending.result(timeout=12)
+                    assert result.returncode == 0, result.stderr
+                    assert actions.count('export_range') == 1 and actions.count('quit') == 1
+                    assert actions == ['status', 'inspect', 'export_range', 'status', 'inspect', 'quit'], actions
+                    with tarfile.open(directory/'fixture.tar') as tf:
+                        assert tf.getnames()
+                    print('PASS GUI slow export before quit', trial, result.stdout.strip(), flush=True)
+        finally:
+            if child.poll() is None:
+                try:
+                    rpc(backend, version, dict(type='quit'))
+                    child.wait(timeout=8)
+                finally:
+                    if child.poll() is None:
+                        child.terminate()
+                        child.wait(timeout=5)
+
+    for late in (False,True):
+        with tempfile.TemporaryDirectory(prefix='loppi-uncertain-',dir='/tmp') as tmp:
+            directory=Path(tmp)
+            owner=(directory/'core.lock').open('w')
+            fcntl.flock(owner,fcntl.LOCK_EX)
+            server=socket.socket(socket.AF_UNIX)
+            server.bind(str(directory/'core.sock'))
+            server.listen()
+            server.settimeout(0.2)
+            stop=threading.Event()
+            actions=[]
+            def uncertain():
+                while not stop.is_set():
+                    try:
+                        conn,_=server.accept()
+                    except socket.timeout:
+                        continue
+                    with conn:
+                        packet=json.loads(conn.makefile('rb').read())
+                        req=packet['request']
+                        action=req.get('action',req['type'])
+                        actions.append(action)
+                        if action=='quit':
+                            if late:
+                                server.close()
+                                (directory/'core.sock').unlink()
+                                owner.close()
+                                return
+                            continue
+                        reply=dict(id=packet['id'],type=req['type'],build=build,allow_capture=False,normal_run=False)
+                        conn.sendall(json.dumps(reply).encode())
+            thread=threading.Thread(target=uncertain)
+            thread.start()
+            try:
+                result=drive(directory,'uncertain',**({'EXPECT_STOPPED':'1'} if late else {}))
+                assert result.returncode==0,result.stderr
+                assert actions.count('quit')==(1 if late else 20)
+                assert set(actions)=={'status','inspect','quit'}
+                print('PASS lost quit acknowledgement, owner stopped' if late else 'PASS 20 unconfirmed exits without reactivation',flush=True)
+            finally:
+                stop.set()
+                thread.join(timeout=3)
+                server.close()
+                owner.close()
+
     # A fresh directory is initialized once across simultaneous GUI requests.
     with tempfile.TemporaryDirectory(prefix='loppi-lifecycle-') as tmp:
         directory = Path(tmp)

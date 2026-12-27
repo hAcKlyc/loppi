@@ -1,13 +1,14 @@
 .capture-status-wrap {
 	position: relative;
-	flex: 0 0 auto;
+	min-width: 0;
 }
 .capture-status {
 	--capture-ink: var(--color-text-secondary);
 	--capture-wash: var(--color-sidebar);
-	display: flex;
+	display: grid;
+	grid-template-columns: auto minmax(0, auto) auto;
 	align-items: center;
-	gap: var(--space-6);
+	gap: var(--space-2) var(--space-5);
 }
 .capture-status.recording {
 	--capture-ink: var(--color-live-text);
@@ -16,30 +17,6 @@
 .capture-status.warning {
 	--capture-ink: var(--color-warning-strong);
 	--capture-wash: var(--color-warning-soft);
-}
-.capture-status-control {
-	position: relative;
-	display: flex;
-	align-items: center;
-	gap: var(--space-6);
-	padding: 0;
-	border: 0;
-	border-radius: var(--radius-xl);
-	background: transparent;
-	text-align: left;
-}
-.capture-status-control:disabled {
-	opacity: 1;
-}
-/* Button descendants are flattened by native accessibility trees. Keep the
-   live status outside the button, and expose it as its description as well. */
-.capture-status-announcement {
-	position: absolute;
-	width: var(--stroke-hairline);
-	height: var(--stroke-hairline);
-	overflow: hidden;
-	clip-path: inset(50%);
-	white-space: nowrap;
 }
 .capture-status-rabbit {
 	position: relative;
@@ -85,19 +62,6 @@
 	font-size: var(--type-meta);
 	text-align: center;
 }
-.capture-status-copy {
-	display: grid;
-	justify-items: start;
-	gap: var(--space-2);
-	min-width: var(--capture-status-copy-min-width);
-	transition: opacity var(--motion-fast);
-}
-.capture-status-control:hover .capture-status-copy,
-.capture-status-control:focus-visible .capture-status-copy,
-.capture-status-control:has(.capture-control-overlay[data-persistent="true"])
-	.capture-status-copy {
-	opacity: 0;
-}
 .capture-status.recording .capture-status-copy strong::before {
 	content: "";
 	display: inline-block;
@@ -118,49 +82,74 @@
 	font-size: var(--type-caption);
 	line-height: var(--leading-body);
 }
-.capture-control-overlay {
-	position: absolute;
-	inset: 0;
+.capture-status-copy {
+	display: grid;
+	gap: var(--space-1);
+}
+.capture-status-copy b {
+	color: var(--color-text);
+}
+.capture-status.warning .capture-status-copy > span {
+	color: var(--capture-ink);
+}
+.capture-status-control {
+	white-space: nowrap;
+	justify-self: end;
+}
+.capture-status:has(.capture-actions) .capture-status-rabbit {
+	grid-row: 1 / 3;
+}
+.capture-actions,
+.capture-status-feedback {
+	grid-column: 2 / -1;
 	display: flex;
 	align-items: center;
-	justify-content: center;
-	gap: var(--space-4);
-	border-radius: inherit;
-	background: var(--entry-control-overlay);
-	color: var(--entry-control-ink);
-	font-size: var(--type-meta);
-	font-weight: var(--weight-semibold);
-	opacity: 0;
-	transition: opacity var(--motion-fast);
-}
-.capture-status-control:hover .capture-control-overlay,
-.capture-status-control:focus-visible .capture-control-overlay,
-.capture-control-overlay[data-persistent="true"] {
-	opacity: 1;
-}
-.capture-control-overlay svg {
-	width: calc(var(--space-9) + var(--space-2));
-	height: calc(var(--space-9) + var(--space-2));
+	flex-wrap: wrap;
+	gap: var(--space-3);
 }
 .capture-status-feedback {
-	position: absolute;
-	right: 0;
-	top: calc(100% + var(--space-4));
-	z-index: var(--layer-floating-menu);
-	width: var(--capture-status-feedback-width);
-	padding: var(--space-6) var(--space-7);
-	border: var(--stroke-hairline) solid transparent;
-	border-radius: var(--radius-md);
-	background: var(--color-warning-surface);
 	color: var(--color-warning-strong);
 	font-size: var(--type-meta);
-	line-height: var(--leading-body);
-	box-shadow: var(--shadow-popover);
+	max-width: var(--capture-status-feedback-width);
 	overflow-wrap: anywhere;
 }
-@media (prefers-reduced-motion: reduce) {
-	.capture-control-overlay,
-	.capture-status-copy {
-		transition: none;
+.capture-actions .quiet-button {
+	color: var(--capture-ink);
+	background: transparent;
+	padding: var(--space-1) var(--space-2);
+	text-decoration: underline;
+	text-underline-offset: var(--space-2);
+}
+.capture-actions .quiet-button:hover {
+	background: var(--capture-wash);
+}
+.capture-banner {
+	background: var(--capture-wash);
+	padding: var(--space-4) var(--space-9);
+	grid-template-columns: 1fr auto;
+}
+.capture-banner .capture-status-copy {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--space-4);
+}
+.capture-banner .capture-actions,
+.capture-banner .capture-status-feedback {
+	grid-column: 1 / -1;
+}
+.capture-banner .capture-actions .quiet-button:hover {
+	background: var(--color-control-hover);
+}
+@media (max-width: 960px) {
+	.capture-status {
+		--layout-capture-rabbit: var(--space-12);
+		column-gap: var(--space-4);
+	}
+	.capture-status-control {
+		padding-inline: var(--space-4);
+	}
+	.capture-status-copy > .capture-stop {
+		display: none;
 	}
 }

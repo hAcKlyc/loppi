@@ -43,6 +43,11 @@ unsafe extern "C" {
     fn loppi_process_footprint(pid: i32) -> u64;
     fn loppi_background_footprint() -> u64;
 }
+impl Native {
+    fn critical(self) -> bool {
+        self.memory_pressure >= 2 || self.thermal >= 2
+    }
+}
 pub fn native() -> Native {
     let mut out = Native::default();
     unsafe { loppi_resource_snapshot(&mut out) };
@@ -146,26 +151,34 @@ pub struct Governor {
 }
 impl Governor {
     pub fn new() -> Arc<Self> {
+        Self::from_snapshot(native())
+    }
+    fn from_snapshot(os: Native) -> Arc<Self> {
         let now = Instant::now();
-        let physical = native().physical_memory;
-        let small = physical < 16 * 1024 * MIB;
+        let small = os.physical_memory < 16 * 1024 * MIB;
         Arc::new(Self {
             state: Mutex::new(State {
-                mode: Mode::Normal,
+                // Startup checks run before the first periodic sample. Admit
+                // no cold model while the very first OS reading is critical.
+                mode: if os.critical() {
+                    Mode::Critical
+                } else {
+                    Mode::Normal
+                },
                 since: now,
                 healthy: None,
                 pressured: None,
                 total: 0,
                 soft: if small { 768 * MIB } else { 1024 * MIB },
                 hard: if small { 1024 * MIB } else { 1536 * MIB },
-                low_power: false,
-                on_battery: false,
+                low_power: os.low_power != 0,
+                on_battery: os.on_battery != 0,
                 busy: [0; 5],
                 models: [None; 2],
                 waiting: [None; 2],
                 last_admission: [now - Duration::from_secs(60); 5],
                 backlog: Backlog::default(),
-                os: Native::default(),
+                os,
                 peak: 0,
                 transitions: 0,
                 latency_ms: 0,
@@ -282,10 +295,7 @@ impl Governor {
             .max()
             .unwrap_or(0);
         let latency = self.request_latency_ms.swap(0, Ordering::AcqRel);
-        let critical = os.memory_pressure >= 2
-            || os.thermal >= 2
-            || total > state.hard
-            || capture_lag > 10_000;
+        let critical = os.critical() || total > state.hard || capture_lag > 10_000;
         let pressure = os.memory_pressure >= 1
             || os.thermal >= 1
             || total > state.soft
@@ -309,9 +319,20 @@ impl Governor {
         self.state.lock().unwrap().mode
     }
     pub fn try_admit(self: &Arc<Self>, work: Work) -> Option<Permit> {
+        self.admit(work, false)
+    }
+    /// A load probe always starts another process. It cannot borrow the live
+    /// recognizer's memory credit, worker slot or place in the admission queue.
+    pub fn try_speech_check(self: &Arc<Self>) -> Option<Permit> {
+        self.admit(Work::Coarse, true)
+    }
+    fn admit(self: &Arc<Self>, work: Work, probe: bool) -> Option<Permit> {
         let mut s = self.state.lock().unwrap();
         let i = work as usize;
         if s.busy[i] != 0 || s.mode == Mode::Critical {
+            return None;
+        }
+        if probe && (s.models[i].is_some() || s.waiting[i].is_some()) {
             return None;
         }
         if i < 2 && !s.heavy_eligible(i) {
@@ -327,7 +348,7 @@ impl Governor {
         {
             return None;
         }
-        if i < 2 {
+        if i < 2 && !probe {
             s.waiting[i].get_or_insert_with(Instant::now);
             if s.can_handoff(i)
                 && s.waiting[1 - i].is_some_and(|other| {
@@ -337,12 +358,10 @@ impl Governor {
                 return None;
             }
         }
-        let interval = if s.mode == Mode::Constrained {
+        let interval = if probe && s.mode == Mode::Constrained {
             5
-        } else if s.mode == Mode::Recovering || s.low_power || s.on_battery {
-            1
         } else {
-            0
+            s.admission_interval(work)
         };
         if s.last_admission[i].elapsed() < Duration::from_secs(interval) {
             return None;
@@ -453,6 +472,41 @@ impl Governor {
     }
 }
 impl State {
+    fn admission_interval(&self, work: Work) -> u64 {
+        if self.mode == Mode::Constrained {
+            // Two sources can seal two jobs per five seconds. A persistent
+            // warning must not halve throughput on an otherwise healthy Mac.
+            // try_admit still checks the full peak reserve and model exclusion.
+            if work == Work::Coarse
+                && self.os.thermal <= 1
+                && !self.low_power
+                && !self.on_battery
+                && self.total <= self.soft
+                && self.latency_ms <= 500
+                && self.capture_lag_ms <= 6500
+                && self.backlog.store_wait_ms <= 500
+                && self.backlog.disk_free >= 2 * 1024 * MIB
+                && self.backlog.oldest_coarse_ms >= 10_000
+                && self.backlog.oldest_vad_ms <= 10_000
+            {
+                if self.os.memory_pressure == 0 && self.os.thermal == 1 {
+                    return 1;
+                }
+                // A memory warning only permits faster reuse of an existing
+                // measured worker. Never accelerate a cold model load here.
+                if self.os.memory_pressure == 1
+                    && self.total > 0
+                    && self.total.saturating_add(128 * MIB) <= self.soft
+                    && self.models[work as usize]
+                        .is_some_and(|(_, bytes)| bytes > 0 && bytes <= work.peak())
+                {
+                    return 1;
+                }
+            }
+            return 5;
+        }
+        u64::from(self.mode == Mode::Recovering || self.low_power || self.on_battery)
+    }
     fn can_handoff(&self, from: usize) -> bool {
         let to = 1 - from;
         if !self.heavy_eligible(to) || self.busy[from] != 0 || self.busy[to] != 0 {
@@ -588,6 +642,31 @@ mod tests {
         assert_eq!(snapshot["capture"][0]["active"], false);
     }
     #[test]
+    fn first_snapshot_blocks_cold_load_before_the_first_sample() {
+        for (memory_pressure, thermal) in [(2, 0), (0, 2), (3, 3)] {
+            let g = Governor::from_snapshot(Native {
+                memory_pressure,
+                thermal,
+                low_power: 1,
+                on_battery: 1,
+                ..Native::default()
+            });
+            assert_eq!(g.mode(), Mode::Critical);
+            assert!(g.try_speech_check().is_none());
+            assert!(g.try_admit(Work::Coarse).is_none());
+            let s = g.state.lock().unwrap();
+            assert!(s.low_power && s.on_battery);
+            assert_eq!(s.os.thermal, thermal);
+        }
+        let g = Governor::from_snapshot(Native {
+            memory_pressure: 1,
+            thermal: 1,
+            ..Native::default()
+        });
+        assert_eq!(g.mode(), Mode::Normal);
+        assert!(g.try_speech_check().is_some());
+    }
+    #[test]
     fn pressure_has_hysteresis_and_critical_cancels_immediately() {
         let governor = Governor::new();
         let now = Instant::now();
@@ -650,6 +729,127 @@ mod tests {
                 .iter()
                 .all(|v| v.load(Ordering::Acquire) == 0)
         );
+    }
+    #[test]
+    fn speech_probe_never_replaces_or_discounts_a_live_recognizer() {
+        let g = Governor::new();
+        {
+            let mut s = g.state.lock().unwrap();
+            s.soft = 1024 * MIB;
+            s.total = 740 * MIB;
+            s.models[0] = Some((17, 400 * MIB));
+        }
+        assert!(g.try_speech_check().is_none());
+        assert_eq!(g.state.lock().unwrap().models[0], Some((17, 400 * MIB)));
+        drop(g.try_admit(Work::Coarse).unwrap());
+        g.state.lock().unwrap().models[0] = None;
+        assert!(g.try_speech_check().is_none());
+        {
+            let mut s = g.state.lock().unwrap();
+            assert!(s.waiting[0].is_none());
+            s.total = 100 * MIB;
+            s.mode = Mode::Constrained;
+            s.os.thermal = 1;
+            s.backlog.oldest_coarse_ms = 14_000;
+            s.backlog.disk_free = 3 * 1024 * MIB;
+            s.last_admission[0] = Instant::now() - Duration::from_secs(2);
+            assert_eq!(s.admission_interval(Work::Coarse), 1);
+        }
+        assert!(g.try_speech_check().is_none());
+        {
+            let mut s = g.state.lock().unwrap();
+            s.last_admission[0] = Instant::now() - Duration::from_secs(6);
+            s.waiting[0] = Some(Instant::now());
+        }
+        assert!(g.try_speech_check().is_none());
+        assert!(g.state.lock().unwrap().waiting[0].is_some());
+        g.no_work(Work::Coarse);
+        let probe = g.try_speech_check().unwrap();
+        assert!(g.try_admit(Work::Coarse).is_none());
+        assert!(g.try_speech_check().is_none());
+        drop(probe);
+    }
+    #[test]
+    fn bounded_catch_up_only_for_aging_local_transcripts() {
+        let g = Governor::new();
+        let ready = |s: &mut State| {
+            s.mode = Mode::Constrained;
+            s.os.thermal = 1;
+            s.os.memory_pressure = 0;
+            s.total = 64 * MIB;
+            s.on_battery = false;
+            s.low_power = false;
+            s.latency_ms = 0;
+            s.capture_lag_ms = 0;
+            s.backlog = Backlog {
+                oldest_coarse_ms: 10_000,
+                disk_free: 3 * 1024 * MIB,
+                ..Default::default()
+            };
+            s.last_admission[0] = Instant::now() - Duration::from_secs(2);
+        };
+        {
+            let mut s = g.state.lock().unwrap();
+            ready(&mut s);
+            assert_eq!(s.admission_interval(Work::Coarse), 1);
+            for other in [Work::Voice, Work::Llm, Work::Asr, Work::Export] {
+                assert_eq!(s.admission_interval(other), 5);
+            }
+            let pressures: &[fn(&mut State)] = &[
+                |s| s.os.thermal = 0,
+                |s| s.os.thermal = 2,
+                |s| s.os.memory_pressure = 1,
+                |s| s.on_battery = true,
+                |s| s.low_power = true,
+                |s| s.latency_ms = 501,
+                |s| s.capture_lag_ms = 6501,
+                |s| s.total = s.soft + 1,
+                |s| s.backlog.disk_free = 1024 * MIB,
+                |s| s.backlog.oldest_coarse_ms = 9999,
+                |s| s.backlog.oldest_vad_ms = 10_001,
+                |s| s.backlog.store_wait_ms = 501,
+            ];
+            for pressure in pressures {
+                ready(&mut s);
+                pressure(&mut s);
+                assert_eq!(s.admission_interval(Work::Coarse), 5);
+            }
+            ready(&mut s);
+            s.os.memory_pressure = 1;
+            s.models[0] = Some((1, 0));
+            assert_eq!(s.admission_interval(Work::Coarse), 5);
+            s.models[0] = Some((1, 300 * MIB));
+            s.total = s.soft - 128 * MIB;
+            for heat in [0, 1] {
+                s.os.thermal = heat;
+                assert_eq!(s.admission_interval(Work::Coarse), 1);
+                assert_eq!(s.admission_interval(Work::Voice), 5);
+            }
+            s.total += 1;
+            assert_eq!(s.admission_interval(Work::Coarse), 5);
+            s.total = 360 * MIB;
+            s.os.memory_pressure = 2;
+            assert_eq!(s.admission_interval(Work::Coarse), 5);
+            s.os.memory_pressure = 1;
+            s.last_admission[0] = Instant::now();
+        }
+        assert!(g.try_admit(Work::Coarse).is_none());
+        g.state.lock().unwrap().last_admission[0] = Instant::now() - Duration::from_secs(2);
+        drop(g.try_admit(Work::Coarse).unwrap());
+        {
+            let mut s = g.state.lock().unwrap();
+            s.models[0] = None;
+            ready(&mut s);
+        }
+        let voice = g.try_admit(Work::Voice).unwrap();
+        assert!(g.try_admit(Work::Coarse).is_none());
+        drop(voice);
+        let coarse = g.try_admit(Work::Coarse).unwrap();
+        assert!(g.try_admit(Work::Voice).is_none());
+        drop(coarse);
+        assert!(g.try_admit(Work::Coarse).is_none());
+        g.state.lock().unwrap().mode = Mode::Critical;
+        assert!(g.try_admit(Work::Coarse).is_none());
     }
     #[test]
     fn constrained_cloud_admission_preserves_single_slot_and_backlog_prioritizes_vad() {

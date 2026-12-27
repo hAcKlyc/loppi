@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
+#import <CoreServices/CoreServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
 #include <stdint.h>
@@ -104,7 +105,7 @@ static BOOL hitRegion(LoppiEntryGeometry g, NSInteger mode, NSInteger view, BOOL
     return YES;
   }
   if(mode==1 && view!=0) {
-    if(roundedRegion(NSMakeRect(8,g.menu_y,116,167),20,p)) return YES;
+    if(roundedRegion(NSMakeRect(8,g.menu_y,g.width-16,167),20,p)) return YES;
     double detailX=g.rabbit_x<34 ? g.width-31 : 8;
     if(detail && roundedRegion(NSMakeRect(detailX,g.rabbit_y+19,23,23),8,p)) return YES;
   }
@@ -151,7 +152,7 @@ static BOOL hitRegion(LoppiEntryGeometry g, NSInteger mode, NSInteger view, BOOL
 - (void)notify:(int)kind value:(int)value { if(_callback) _callback(kind,value,_layoutGeneration); }
 - (BOOL)ownsKeyboard { return NSApp.isActive && _window.isKeyWindow; }
 - (BOOL)confirmFocus {
-  BOOL confirmed=_commentFocus && _mode==0 && _view!=0 && [self ownsKeyboard];
+  BOOL confirmed=_commentFocus && (_mode==0 || _view==3) && _view!=0 && [self ownsKeyboard];
   if(confirmed && !_focusConfirmed) {
     _focusConfirmed=YES;
     if(_callback) _callback(9,1,_focusGeneration);
@@ -254,6 +255,12 @@ static BOOL hitRegion(LoppiEntryGeometry g, NSInteger mode, NSInteger view, BOOL
     if(!_displayUUID && !_drag) _anchor=NSMakePoint(NSMaxX(visible)-54,NSMinY(visible)+54);
     if(!_drag) _anchor=floatingAnchor(visible,_anchor,YES);
     g=floatingLayout(visible,_anchor,!_drag && (_view!=0 || _feedback),&frame);
+    if(!_drag && (_view==3 || (_view!=0 && _detail) || _feedback)) {
+      // Keep the rabbit anchored while widening just the menu hit region.
+      g.width=320; frame.size.width=g.width;
+      frame.origin.x=MIN(MAX(_anchor.x-(_anchor.x>NSMidX(visible) ? g.width-34 : 34),NSMinX(visible)),NSMaxX(visible)-g.width);
+      g.rabbit_x=_anchor.x-frame.origin.x-26;
+    }
     _displayUUID=[self uuid:s]; _window.level=NSFloatingWindowLevel;
   }
   _geometry=g; _targetFrame=frame;
@@ -314,7 +321,7 @@ static BOOL hitRegion(LoppiEntryGeometry g, NSInteger mode, NSInteger view, BOOL
   }]];
   for(NSString *name in @[NSApplicationDidBecomeActiveNotification,NSApplicationDidResignActiveNotification]) {
     [_tokens addObject:[center addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){ (void)n;
-      if(!NSApp.isActive && weak.mode==0 && weak.view!=0) {
+      if(!NSApp.isActive && (weak.mode==0 || weak.view==3) && weak.view!=0) {
         weak.inhibited=YES;
         weak.view=0; [weak releaseFocus:NO]; [weak layout]; [weak notify:2 value:0];
       }
@@ -363,6 +370,34 @@ static BOOL hitRegion(LoppiEntryGeometry g, NSInteger mode, NSInteger view, BOOL
 }
 @end
 
+// AppKit's terminate: skips Tao's cancellable ExitRequested. Cancel only
+// ordinary quits, then let the same asynchronous coordinator exit via stop:.
+// Keep system session termination on the bounded native drain path.
+static __weak LoppiEntry *quitOwner;
+static NSApplicationTerminateReply routeQuit(LoppiEntry *owner, NSAppleEventDescriptor *event) {
+  if (!owner.callback || (event.eventID == kAEQuitApplication &&
+      ([event paramDescriptorForKeyword:kAEQuitReason] || [event attributeDescriptorForKeyword:kAEQuitReason])))
+    return NSTerminateNow;
+  dispatch_async(dispatch_get_main_queue(), ^{ [owner notify:15 value:0]; });
+  return NSTerminateCancel;
+}
+static NSApplicationTerminateReply shouldTerminate(id delegate, SEL cmd, NSApplication *sender) {
+  (void)delegate; (void)cmd; (void)sender;
+  return routeQuit(quitOwner, NSAppleEventManager.sharedAppleEventManager.currentAppleEvent);
+}
+static void installQuitHandler(LoppiEntry *owner) {
+  // Only add a missing optional method on our own Tao delegate. Never replace
+  // an existing handler or change any AppKit class.
+  Class cls=NSClassFromString(@"TaoAppDelegateParent");
+  if (!cls || object_getClass(NSApp.delegate)!=cls) return;
+  SEL sel=@selector(applicationShouldTerminate:);
+  if (!class_getInstanceMethod(cls, sel)) {
+    struct objc_method_description desc=protocol_getMethodDescription(@protocol(NSApplicationDelegate),sel,NO,YES);
+    if (desc.types) class_addMethod(cls,sel,(IMP)shouldTerminate,desc.types);
+  }
+  if (class_getMethodImplementation(cls,sel)==(IMP)shouldTerminate) quitOwner=owner;
+}
+
 static LoppiEntry *entry(void *window) { return objc_getAssociatedObject((__bridge NSWindow *)window,LoppiEntryKey); }
 void loppi_entry_install(void *window,LoppiEntryEvent callback) {
   NSWindow *w=(__bridge NSWindow *)window;
@@ -373,6 +408,7 @@ void loppi_entry_install(void *window,LoppiEntryEvent callback) {
   w.acceptsMouseMovedEvents=YES;
   w.excludedFromWindowsMenu=!NSApp.isActive;
   if(NSApp.isActive) { w.collectionBehavior=(w.collectionBehavior & ~NSWindowCollectionBehaviorIgnoresCycle)|NSWindowCollectionBehaviorParticipatesInCycle; [NSApp addWindowsItem:w title:w.title filename:NO]; }
+  installQuitHandler(e);
   [e install]; [e notify:4 value:NSApp.isActive];
 }
 LoppiEntryGeometry loppi_entry_layout(void *window,int mode,int view,int feedback,int detail,int suppress,uint64_t generation) {
@@ -393,7 +429,7 @@ LoppiEntryGeometry loppi_entry_layout(void *window,int mode,int view,int feedbac
 int loppi_entry_focus(void *window,int acquire,int restore,uint64_t generation) {
   LoppiEntry *e=entry(window);
   if(acquire) {
-    if(e.mode!=0 || e.view==0) return 0;
+    if((e.mode!=0 && e.view!=3) || e.view==0) return 0;
     if(e.commentFocus) return [e confirmFocus];
     if(!e.commentFocus) { e.previous=NSWorkspace.sharedWorkspace.frontmostApplication; e.previousWindow=NSApp.isActive ? NSApp.keyWindow : nil; }
     e.commentFocus=YES; e.focusConfirmed=NO; e.focusGeneration=generation;
@@ -422,6 +458,7 @@ void loppi_entry_dispose(void *window) {
     context.duration=0;
     [[e.window animator] setFrame:e.window.frame display:NO];
   } completionHandler:nil];
+  if (quitOwner==e) quitOwner=nil;
   [e dispose]; objc_setAssociatedObject((__bridge NSWindow *)window,LoppiEntryKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 

@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import type { ServiceState } from "./api";
 import { Button, Modal, Switch } from "./Controls";
 import { LoadBoundary } from "./LoadingState";
+import { recyclingStatus } from "./recycling.ts";
 import { useSettingMutation } from "./useSettingMutation";
 
 const GIB = 1_073_741_824;
@@ -99,11 +100,7 @@ export function AudioStorageSettings({
 									? "系统盘空间不足。空间稳定恢复后将继续录音。"
 									: "暂时无法读取磁盘空间。"
 								: storage?.audio_quota_reached
-									? storage.recycle_delete_failed
-										? "循环清理未能删除部分文件。请检查数据目录权限，或提高音频上限。"
-										: storage.recycle_audio && storage.can_recycle !== false
-											? "等待循环清理释放原声空间。"
-											: "音频存储已达上限，请释放空间或提高上限。"
+									? recyclingStatus(storage)
 									: "音频配额与系统盘空间分别计算。"}
 						</p>
 					</div>
@@ -129,6 +126,20 @@ export function AudioStorageSettings({
 					<p>
 						接近配额时清理最早且已完成处理的原声，保留转写、事件和笔记。关闭后满额将暂停录音并提醒。
 					</p>
+					{storage?.last_released_ms != null && (
+						<p role="status">
+							最近确认释放 ·{" "}
+							{new Date(storage.last_released_ms).toLocaleString()} ·{" "}
+							{((storage.last_released_bytes ?? 0) / 1_048_576).toFixed(2)} MB
+						</p>
+					)}
+					{storage?.recycling_observed_ms != null &&
+						storage.audio_quota_reached && (
+							<p>
+								上次检查 ·{" "}
+								{new Date(storage.recycling_observed_ms).toLocaleTimeString()}
+							</p>
+						)}
 					{lastRecycled && (
 						<p role="status">
 							最近清理 1 块原声 ·{" "}

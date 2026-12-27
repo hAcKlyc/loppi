@@ -132,6 +132,9 @@ static void testCompletionAndFocus(void) {
   }
   e.mode=1; e.view=1;
   assert(!loppi_entry_focus(handle,1,0,10)); // floating keeps its existing main-window comment path
+  e.view=3; e.keyboard=YES; // floating screenshot prompt accepts Escape
+  assert(loppi_entry_focus(handle,1,0,10));
+  loppi_entry_focus(handle,0,0,11);
   e.mode=0; e.view=0;
   assert(!loppi_entry_focus(handle,1,0,10));
 }
@@ -285,7 +288,21 @@ static void testFloating(void) {
   loppi_entry_layout(handle,0,0,0,0,0,1);
   assert(!e.dragPending && !e.drag && marks==1);
 }
+static void testQuitRouting(void) {
+  LoppiEntry *owner=[LoppiEntry new];
+  assert(routeQuit(owner,nil)==NSTerminateNow);
+  owner.callback=eventReceived;
+  assert(routeQuit(owner,nil)==NSTerminateCancel);
+  NSAppleEventDescriptor *event=[NSAppleEventDescriptor appleEventWithEventClass:kCoreEventClass
+    eventID:kAEQuitApplication targetDescriptor:nil returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
+  assert(routeQuit(owner,event)==NSTerminateCancel);
+  for (NSNumber *reason in @[@(kAEQuitAll),@(kAERestart),@(kAEShutDown),@(kAEReallyLogOut)]) {
+    [event setParamDescriptor:[NSAppleEventDescriptor descriptorWithEnumCode:reason.unsignedIntValue] forKeyword:kAEQuitReason];
+    assert(routeQuit(owner,event)==NSTerminateNow);
+  }
+}
 int main(void) {
+  testQuitRouting();
   testFloating();
   NSRect target=NSMakeRect(529,780,412,176);
   NSRect peak=expansionPeak(NSMakeRect(825,924,44,32),target);
@@ -327,6 +344,9 @@ int main(void) {
   assert(hitRegion(compact,0,0,NO,NSMakePoint(22,16)));
   assert(!hitRegion(compact,0,0,NO,NSMakePoint(0,0)));
   LoppiEntryGeometry floating={132,230,0,72,170,0,0,8};
+  LoppiEntryGeometry disclosure={320,230,0,260,170,8};
+  assert(hitRegion(disclosure,1,3,NO,NSMakePoint(275,128))); // confirm near right edge
+  assert(!hitRegion(disclosure,1,3,NO,NSMakePoint(317,128)));
   assert(hitRegion(floating,1,1,NO,NSMakePoint(98,196)));
   assert(hitRegion(floating,1,1,NO,NSMakePoint(50,100)));
   assert(!hitRegion(floating,1,1,NO,NSMakePoint(0,200)));

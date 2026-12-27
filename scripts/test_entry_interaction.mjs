@@ -51,9 +51,12 @@ registerHooks({
 const { default: React, act } = await import('react');
 const { createRoot } = await import('react-dom/client');
 const { mockIPC, mockWindows, clearMocks } = await import('@tauri-apps/api/mocks');
-const { emit } = await import('@tauri-apps/api/event');
+const { emit, listen } = await import('@tauri-apps/api/event');
 const { FloatingWidget } = await import('../src/FloatingWidget.tsx');
-const layouts = [], actions = [], focus = [], drags = [];
+const { CaptureStatus, useCaptureControl } = await import('../src/CaptureStatus.tsx');
+const layouts = [], actions = [], focus = [], drags = [], coreRequests = [], targets = [];
+let waitForRetry, shotCheck;
+globalThis.isTauri = true;
 let outcome = 'confirmed';
 let mode = 'top';
 let finishLayout = true, confirmFocus = true;
@@ -68,7 +71,23 @@ mockIPC(async (command, args) => {
     return { width: args.view === 'collapsed' ? 44 : 412, height: args.view === 'collapsed' ? 32 : 176, band: 32, top_band: 32, top_shift: args.feedback ? 178 : 296, rabbit_x: 8, rabbit_y: 2, menu_y: 8 };
   }
   if (command === 'entry_focus') { focus.push(args); return confirmFocus; }
-  if (command === 'entry_action') { actions.push(args.action); return { outcome, message: 'simulated failure' }; }
+  if (command === 'entry_screenshot_status') {
+    assert.equal(args?.confirm,undefined,'cancellable lookups never submit consent');
+    return shotCheck();
+  }
+  if (command === 'core_request') {
+    coreRequests.push(args.request);
+    return waitForRetry ?? {type:'ok'};
+  }
+  if (command === 'entry_action') {
+    actions.push(args.action);
+    if(args.action.kind === 'screenshot') {
+      assert.equal(layouts.at(-1).view,'collapsed','capture only happens after compact layout');
+      const image_state={local:null,deepseek_original_v1:'pending',deepseek_original_paused_v1:'paused'}[args.action.screenshot_scope];
+      return {outcome,response:{moment:{image_state}}};
+    }
+    return { outcome, message: 'simulated failure' };
+  }
   if (command === 'privacy_status') return { screen_and_system_audio: 1 };
   if (command === 'entry_drag' || command === 'plugin:window|start_dragging') { drags.push({ command, args }); return; }
 }, { shouldMockEvents: true });
@@ -171,6 +190,89 @@ try {
   await settle(() => document.querySelector('.entry-rabbit').focus());
   assert(panel(),'keyboard trigger reopens');
   assert.equal(document.activeElement,editor(),'keyboard opening also focuses editor');
+  await listen('loppi-open-settings',({payload})=>targets.push(payload));
+  const working={enabled_intent:true,paused_intent:false,microphone_enabled:true,system_enabled:true,microphone_recording:true,system_recording:false,microphone_phase:'recording',system_phase:'unavailable'};
+  const partial={sequence:2,mode,state:working,error:null,appearance:'partial',control:'pause',detail:'电脑声音暂不可用',notice:null};
+  const paused={...partial,appearance:'sleeping',control:'resume',detail:null,state:{...working,microphone_recording:false,paused_intent:true,microphone_phase:'idle',system_phase:'idle',recording_schedule:{enabled:true,next_action:'stop',next_at_ms:Date.now()+10_000,next_start_ms:Date.now()+60_000}}};
+  const observe=next=>settle(()=>emit('loppi-entry-snapshot',next));
+  await observe(partial);
+  const permission='电脑声音录制授权需要重新验证';
+  const permissionFault={...partial,state:{...working,system_permission_recheck:true,system_reason:'diagnostic only'}};
+  await observe(permissionFault);
+  assert(document.querySelector('.entry-message').textContent.includes(permission));
+  const beforeHealth=actions.length;
+  await click(persistentRabbit);
+  await click(button('检查电脑声音'));
+  assert.equal(targets.at(-1),'system');
+  assert.equal(actions.length,beforeHealth,'rabbit and settings never trigger pause');
+  await observe(paused);
+  assert.match(document.querySelector('.entry-message').textContent,/下次自动开录/);
+  assert.equal(button('查看计划'),undefined);
+  assert.equal(actions.length,beforeHealth,'showing the plan never triggers resume');
+  const shotCount=()=>actions.filter(a=>a.kind==='screenshot').length;
+  const prompt=(scope,needs_confirmation=true)=>({scope,needs_confirmation});
+  const cloud='deepseek_original_v1', queued='deepseek_original_paused_v1';
+  const reopen=async()=>{if(!panel())await click(document.querySelector('.entry-top .entry-rabbit'));};
+  const ask=async()=>{await reopen(); await click(button('截图'));};
+  let finishCheck;
+  shotCheck=()=>new Promise(resolve=>{finishCheck=resolve;});
+  await ask();
+  await escape();
+  await settle(()=>new Promise(resolve=>setTimeout(resolve,210)));
+  assert.equal(document.querySelector('[role=dialog]'),null,'late check cannot reopen after Escape');
+  await settle(()=>finishCheck(prompt('local',false)));
+  assert.equal(shotCount(),0,'canceled preflight never captures');
+  shotCheck=()=>prompt(cloud);
+  await ask();
+  assert.match(document.querySelector('[role=dialog]').textContent,/截图原图将发送给 DeepSeek/);
+  assert.equal(document.activeElement,button('取消'));
+  await escape();
+  await ask();
+  await click(button('取消'));
+  assert.equal(shotCount(),0,'Escape and cancel never capture');
+  for(const dismiss of ['cancel','Escape','switch']) {
+    shotCheck=()=>prompt(cloud);
+    await ask();
+    shotCheck=()=>new Promise(resolve=>{finishCheck=resolve});
+    await click(button('确认并截图'));
+    assert.match(document.querySelector('[role=dialog]').textContent,/正在核对截图设置/);
+    if(dismiss==='cancel') await click(button('取消'));
+    if(dismiss==='Escape') await escape();
+    if(dismiss==='switch') {
+      mode='floating'; await observe({...paused,mode});
+      mode='top'; await observe({...paused,mode});
+    }
+    await settle(()=>finishCheck(prompt(cloud)));
+    assert.equal(shotCount(),0,'late status cannot commit after '+dismiss);
+    assert.equal(document.querySelector('[role=dialog]'),null);
+    shotCheck=()=>prompt(cloud);
+    await ask();
+    assert(button('确认并截图'),'the next shot still needs approval');
+    await escape();
+  }
+  shotCheck=()=>{throw new Error('no status')};
+  await ask();
+  assert.match(document.querySelector('[role=dialog]').textContent,/无法核对/);
+  shotCheck=()=>prompt(cloud);
+  await click(button('重试'));
+  shotCheck=()=>prompt(queued);
+  await click(button('确认并截图'));
+  assert.match(document.querySelector('[role=dialog]').textContent,/恢复后可能发送给 DeepSeek/);
+  assert.equal(shotCount(),0,'changed disclosure must be reviewed');
+  const confirmButton=button('确认并截图');
+  await settle(()=>{confirmButton.click(); confirmButton.click();});
+  assert.equal(shotCount(),1,'double click commits once');
+  assert.equal(actions.at(-1).screenshot_confirmation,queued);
+  assert.match(document.querySelector('[role=status]').textContent,/等待队列恢复/);
+  shotCheck=()=>prompt('local',false);
+  await ask();
+  assert.equal(shotCount(),2); assert.equal(actions.at(-1).screenshot_confirmation,undefined);
+  assert.match(document.querySelector('[role=status]').textContent,/已保存在本机/);
+  shotCheck=()=>prompt(cloud);
+  await ask();
+  await click(button('确认并截图'));
+  assert.equal(shotCount(),3); assert.equal(actions.at(-1).screenshot_confirmation,cloud);
+  assert.match(document.querySelector('[role=status]').textContent,/等待云端处理/);
   mode = 'floating';
   await settle(() => emit('loppi-entry-snapshot', { sequence: 2, state: null, error: null, mode, appearance: 'sleeping', control: 'resume', detail: null, notice: null }));
   const rabbit = document.querySelector('.entry-rabbit');
@@ -212,7 +314,68 @@ try {
     if (platformDescriptor) Object.defineProperty(globalThis, 'navigator', platformDescriptor);
     else delete globalThis.navigator;
   }
-  console.log('PASS: hover/click, suppression, idempotence, comment focus/cancel/failure/retry, floating click/drag');
+  await native(7,0); await native(1,1);
+  shotCheck=()=>prompt(cloud,false);
+  await click(button('截图'));
+  assert.equal(shotCount(),4,'already confirmed scope is shared with floating menu');
+  assert.equal(document.querySelector('[role=dialog]'),null);
+  await native(7,0); await native(1,1);
+  shotCheck=()=>prompt(queued);
+  await click(button('截图'));
+  assert.equal(layouts.at(-1).view,'disclosure');
+  assert.equal(document.activeElement,button('取消'));
+  await escape();
+  assert.equal(shotCount(),4);
+
+  const onRefresh = async()=>{};
+  function MainCapture({snapshot}) {
+    const control=useCaptureControl({snapshot,onRefresh,onSettings:target=>targets.push(target)});
+    return React.createElement(CaptureStatus,{snapshot,control});
+  }
+  const renderMain=snapshot=>settle(()=>root.render(React.createElement(MainCapture,{snapshot})));
+  await renderMain(permissionFault);
+  assert(document.querySelector('.capture-status-copy').textContent.includes(permission));
+  assert(button('暂停记录') && button('检查电脑声音'));
+  await renderMain(partial);
+  const beforeMain=actions.length;
+  for(const selector of ['.capture-status-rabbit','.capture-status-copy','.capture-status']) await click(document.querySelector(selector));
+  await click(button('检查电脑声音'));
+  assert.equal(targets.at(-1),'system');
+  assert.equal(actions.length,beforeMain);
+  const retry=button('重试电脑声音');
+  await settle(()=>{retry.click();retry.click()});
+  assert.deepEqual(coreRequests,[{type:'retry_audio_source',source:'system'}]);
+  assert(button('电脑声音恢复中…').disabled,'acknowledgement is not recovery');
+  assert.match(document.querySelector('.capture-status-copy').textContent,/仅麦克风记录中电脑声音暂不可用/);
+  assert(!button('暂停记录').disabled);
+  await renderMain({...partial,appearance:'listening',state:{...working,system_recording:true,system_phase:'recording'}});
+  assert(!button('电脑声音恢复中…'));
+  await renderMain(partial);
+  let finishRetry;
+  waitForRetry=new Promise(resolve=>{finishRetry=resolve});
+  await click(button('重试电脑声音'));
+  await click(button('暂停记录'));
+  assert.equal(actions.at(-1).control,'pause');
+  await renderMain(paused);
+  await settle(()=>finishRetry({type:'ok'}));
+  assert.equal(actions.length,beforeMain+1,'late recovery never sends a resume');
+  assert.match(document.querySelector('.capture-status-copy').textContent,/已手动暂停下次自动开录/);
+  assert.equal(button('查看计划'),undefined);
+  assert.equal(document.querySelector('.capture-actions'),null);
+  await renderMain({...paused,state:{...paused.state,recording_schedule:{enabled:false}}});
+  assert.match(document.querySelector('.capture-status-copy').textContent,/定时录制已关闭/);
+  assert.equal(document.querySelector('.capture-actions'),null);
+  await renderMain({...paused,state:{...paused.state,recording_schedule:{enabled:true}}});
+  assert(button('重新检查'));
+  assert.equal(actions.length,beforeMain+1);
+  await renderMain({...partial,state:{...working,microphone_recording:false,microphone_phase:'unavailable',system_recording:true,system_phase:'recording'}});
+  assert.equal(button('重试电脑声音'),undefined);
+  await click(button('检查麦克风'));
+  assert.equal(targets.at(-1),'microphone');
+  waitForRetry=undefined;
+  await click(button('重试麦克风'));
+  assert.deepEqual(coreRequests.at(-1),{type:'retry_audio_source',source:'microphone'});
+  console.log('PASS: disclosure/cancel/queue/guard, independent capture controls, retry and plan, hover/click, suppression, idempotence, comment focus/cancel/failure/retry, floating click/drag');
 } finally {
   await settle(() => root.unmount());
   clearMocks();

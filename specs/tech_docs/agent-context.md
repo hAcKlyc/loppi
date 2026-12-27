@@ -19,7 +19,7 @@ flowchart LR
   Capture[既有采集与整理] --> Data
 ```
 
-Core 是数据、有效性和查询的唯一 owner。只读 context/MCP 入口只用 `send_existing`，不启动 Core、采集、精转或云任务；没有网络监听、独立 daemon 或客户端内容缓存。内部 IPC 版本为 27；对外结果版本为 `loppi.context.v1`。同 UID 的 socket 检查沿用现有实现。读取能力不意味着云端 Agent 的模型推理离线。
+Core 是数据、有效性和查询的唯一 owner。只读 context/MCP 入口只用 `send_existing`，不启动 Core、采集、精转或云任务；没有网络监听、独立 daemon 或客户端内容缓存。内部 IPC 版本为 30；对外结果版本为 `loppi.context.v1`。同 UID 的 socket 检查沿用现有实现。读取能力不意味着云端 Agent 的模型推理离线。
 
 GUI 日期导航使用只读 `CalendarAdjacent {from_ms,to_ms}`：输入为客户端本地日界（23–25 小时），输出 `newer_ms`/`older_ms` 为两侧最近可用材料的时间点或 `null`。GUI 以本地日界归日，不把时间点当 UTC 日期。投影与 `CalendarDays` 共用音频、粗转、未删除事件、现场记录及可见人工范围的可用性规则，排除 gap 与未来材料；一次查询覆盖全历史，无日期枚举或历史截断。协议 26 与 GUI/CLI/Core/worker 同步发布；旧组件按既有版本不匹配路径拒绝请求，无存储迁移或新增业务状态。
 
@@ -44,8 +44,9 @@ CLI/MCP 的默认参数、校验、描述、schema 和执行入口共用 `crates
 ## 证据与分页契约
 
 - 时间使用 `[from,to)`；date 为 today、yesterday 或 YYYY-MM-DD，from/to 为带偏移 RFC3339。IANA 时区默认本机，日期按当地日历处理夏令时。list 默认今天，search 默认全部历史。list 和按 time 读取最多 31×24 小时。
-- 所有内容读取经既有两个只读连接与 3 秒 SQL 截止时间，不持有跨请求快照。每页 JSON ≤24 KiB；正文按 2,000 Unicode 字符分片，返回 fragment 起止与 has_more。metadata 超出预算时报 `record_too_large`，不悄悄省略。
+- Core 从八个只读连接中租用一个短 WAL 快照，获取连接与 SQL 执行共用 3 秒预算，跨请求不持有快照。每个连接只缓存一页、最多 4 MiB，SQLite data_version 改变即失效。每页 JSON ≤24 KiB；正文按 2,000 Unicode 字符分片，返回 fragment 起止与 has_more。metadata 超出预算时报 `record_too_large`，不悄悄省略。
 - 默认 list/search/event/people 20 条，read 50 条；上限分别 100 / 200。必须原样带回 cursor 和原筛选参数；limit 可改。游标包含查询身份、解析后的时间范围、稳定顺序位置和 30 分钟有效期。分页一致性为 live；新数据可能在已经读过的位置出现，重新检索才能获得最新全貌。
+- list 保持查询起点为时间片原点，每片 86,400,000 毫秒，尾片按查询终点截断。23 或 25 小时的本地日仍使用客户端传入的真实边界。根据索引中首个可能存在材料的时刻和游标跳过前面的片，按原有起止时间和 ID 识别跨片事件。对齐原始时间片后逐片读取，满足本页和下一条探测后停止展开。现场记录按时间和稳定键独立读取并合并。覆盖统计始终基于完整查询范围，标签过滤不改变覆盖范围。
 - 旧 Core 无法解析新请求时，用现有稳定 Lifecycle Inspect 核对协议版本并返回 core_incompatible；不以 Status 成功推断版本兼容。
 - event 分页绑定内容版本，跨页发生文本或身份变化返回 `cursor_stale`。分片续读绑定该条内容，变化或消失也返回 stale；不拼接两版文字。
 - ref 编码记录类型、ID 和内容版本；按 ref 读取严格保留原证据，旧记录更正为 `available:false, reason:stale`，删除或不可见为 unavailable，不映射到另一段转录。
@@ -69,5 +70,7 @@ CLI/MCP 的默认参数、校验、描述、schema 和执行入口共用 `crates
 ## 验证
 
 `context::tests` 覆盖索引、引用、修正/身份/删除、粗精转覆盖、重复结果、长文本完整续读、游标、迁移、4200 条记录有界分页。协议与 CLI 测试验证日期、参数、MCP 握手及发现。`scripts/smoke_agent_context.py` 在临时数据目录启动真实 Core/CLI/MCP，验证 existing-only、结果一致、并发和安装保留。`scripts/test_agent_viewports.html` 运行真实页面的两种尺寸与交互回归，不接触真实录音数据。
+
+在 macOS 已准备原生依赖的工作区执行 `cargo test --locked --release -p loppi-core list_history_scale -- --ignored --nocapture`，可在合成库上重测长范围 list。夹具包含 30 万条 5 秒音频块和 7.5 万条粗转，分别测量 1、7、30 天的首屏，每组预热 5 次后采样 200 次，并比较完整翻页与大页读取的有序结果。输出仅含合成规模、耗时及计数。
 
 配置依据：[MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25)、[Codex MCP](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)、[Skills](https://learn.chatgpt.com/docs/build-skills)。
