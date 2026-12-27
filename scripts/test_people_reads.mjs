@@ -90,6 +90,12 @@ mockIPC((command,args)=>{
     if(blockEvent)return new Promise(resolve=>{lateEvent=()=>resolve(value)});
     return value;
   }
+  if(type==='draft_clears'){
+    const ranges=!valid&&args.request.generation<generation
+      ? [{generation:generation-1,from_ms:day,to_ms:event.ended_ms,sources:'both'}]
+      : [];
+    return {type,generation,ranges};
+  }
   if(type==='detail_valid'||type==='playback_valid')return {type,valid};
   if(type==='timeline'){
     const oldDay={type,items:[{...event,preview:{source:'microphone',is_precise:true,text:'sensitive excerpt'}}],gaps:[]};

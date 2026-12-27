@@ -96,7 +96,7 @@ test('entry surface corner radii agree with the native pointer masks', async () 
  const top=css.match(/\.notch-surface \{[\s\S]*?border-radius:\s*0 0 var\(--entry-top-radius\) var\(--entry-top-radius\);/);
  const menu=css.match(/\.rabbit-menu \{[\s\S]*?border-radius:\s*var\(--entry-menu-radius\);/);
  const topMask=native.match(/double radius=MIN\((\d+),g.width\/2\)/);
- const menuMask=native.match(/roundedRegion\(NSMakeRect\(8,g.menu_y,116,167\),(\d+),p\)/);
+ const menuMask=native.match(/roundedRegion\(NSMakeRect\(8,g\.menu_y,g\.width-16,167\),(\d+),p\)/);
  assert(top&&menu&&topMask&&menuMask,'Native/CSS geometry declarations must remain inspectable');
  assert.equal(px('entry-top-radius'),Number(topMask[1]),'top bottom-left corner');
  assert.equal(px('entry-top-radius'),Number(topMask[1]),'top bottom-right corner');

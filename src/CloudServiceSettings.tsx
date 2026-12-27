@@ -90,9 +90,9 @@ export function CloudServiceSettings({
 				<Modal title={title} busy={busy} onClose={close}>
 					<p className="schedule-note">
 						{provider === "llm"
-							? "配置后，新截图会发送给 DeepSeek，生成图片摘要和文字转录；事件文字会用于自动整理。"
+							? "配置后，DeepSeek 接收事件文字、时间、来源和主动保存的新截图原图，用于整理事件、生成图片摘要和提取文字。"
 							: "配置后，需要精转的音频会发送给火山引擎进行语音识别。"}
-						验证会连接服务商，可能产生费用。
+						验证会发送测试文字或合成音频。验证和实际使用都可能产生费用。
 					</p>
 					<CloudKeyInput
 						provider={provider}

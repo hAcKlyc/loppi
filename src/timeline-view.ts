@@ -150,3 +150,34 @@ export function liveCard(
 		? newest
 		: null;
 }
+
+/** Positive evidence only. An empty excerpt can also mean processing is blocked. */
+export function retainedAudio(item: TimelineItem) {
+	return item.has_audio ?? item.processing_state === "raw_audio";
+}
+
+export function clearedAudio(item: TimelineItem) {
+	return (
+		item.has_audio === false &&
+		item.audio_coverage?.some((gap) => gap.reasons.includes("cleared_audio"))
+	);
+}
+
+export function rawOnly(item: TimelineItem, moments: Moment[]) {
+	return (
+		item.processing_state === "raw_audio" &&
+		retainedAudio(item) &&
+		!item.id &&
+		!item.title &&
+		!item.manual_range_id &&
+		!item.manual_asr_state &&
+		!item.has_moments &&
+		!item.preview?.text?.trim() &&
+		!item.local_analysis_failures &&
+		!item.audio_coverage?.length &&
+		!item.fit_state &&
+		!moments.some(
+			(m) => m.anchor_ms >= item.started_ms && m.anchor_ms < item.ended_ms,
+		)
+	);
+}

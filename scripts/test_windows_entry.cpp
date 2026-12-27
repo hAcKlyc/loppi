@@ -13,16 +13,20 @@ int main(){
   const double anchors[][2]={{2500,200},{-5000,-5000},{100000,100000},{1e200,-1e200},{0,0}};
   for(auto& anchor:anchors){
     loppi_entry_restore(window,"",anchor[0],anchor[1]);
-    for(int view:{0,1,2}){
+    for(int view:{0,1,2,3}){
       Geometry geometry=loppi_entry_layout(window,1,view,0,0,1,view+1);
       assert(geometry.rabbit_x>=0&&geometry.rabbit_y>=0);
       assert(geometry.rabbit_x+52<=geometry.width&&geometry.rabbit_y+52<=geometry.height);
       HRGN region=CreateRectRgn(0,0,0,0);assert(GetWindowRgn(window,region)!=ERROR);
       double dpi=scale(window);assert(PtInRegion(region,int((geometry.rabbit_x+26)*dpi),int((geometry.rabbit_y+26)*dpi)));
+      if(view==3) {
+        assert(geometry.width==320);
+        assert(PtInRegion(region,int(275*dpi),int((geometry.menu_y+120)*dpi)));
+      }
       DeleteObject(region);
     }
   }
-  for(int view:{1,2}){
+  for(int view:{1,2,3}){
     for(int detail:{0,1}){
       int before=completions;
       uint64_t generation=uint64_t(10+view*2+detail);

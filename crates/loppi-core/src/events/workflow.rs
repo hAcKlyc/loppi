@@ -409,15 +409,18 @@ fn scope(db: &Connection, id: &str) -> Result<Option<Scope>, String> {
     Ok(range)
 }
 
-fn recorded_status(db: &Connection, scope: &Scope) -> Result<Option<(EventStatus, bool)>, String> {
-    db.query_row(
-        "SELECT CASE WHEN w.labels IS NOT NULL THEN (SELECT json_group_array(json_object(
+// Use current tag names with historical names as a fallback, also in cleanup review.
+pub(crate) const DISPLAY_LABELS: &str = "CASE WHEN w.labels IS NOT NULL THEN (SELECT json_group_array(json_object(
              'id',json_extract(label.value,'$.id'),'name',coalesce(
                (SELECT json_extract(tag.value,'$.name') FROM workflow_config c,
                    json_each(c.document,'$.tags') tag
                    WHERE c.id=1 AND json_extract(tag.value,'$.id')=json_extract(label.value,'$.id')),
-               json_extract(label.value,'$.name')))) FROM json_each(w.labels) label) END,
-          tag_state,manual,decided_version,auto_asr FROM event_workflow w WHERE event_id=?1",
+               json_extract(label.value,'$.name')))) FROM json_each(w.labels) label) END";
+
+fn recorded_status(db: &Connection, scope: &Scope) -> Result<Option<(EventStatus, bool)>, String> {
+    db.query_row(
+        &format!("SELECT {DISPLAY_LABELS},
+          tag_state,manual,decided_version,auto_asr FROM event_workflow w WHERE event_id=?1"),
         [&scope.id],
         |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?,
             row.get::<_, Option<String>>(3)?, row.get::<_, bool>(4)?)),

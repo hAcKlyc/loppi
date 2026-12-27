@@ -1366,14 +1366,20 @@ fn current_scope_segments(
             |r| r.get(0),
         )
         .map_err(|_| "speaker is unknown".to_owned())?;
+    // Check current task membership in the same read as group membership.
+    // Shared ASR tasks can appear in multiple events. EXISTS keeps one row per
+    // segment even when several current references contain it.
     let mut stmt = db
-        .prepare(
+        .prepare(&format!(
             "SELECT p.id,p.source,p.started_ms,p.ended_ms FROM precise_group_membership g
-         CROSS JOIN precise_segments p ON p.id=g.segment_id
-         WHERE g.group_id=?1 ORDER BY p.started_ms,p.id",
-        )
+             CROSS JOIN precise_segments p ON p.id=g.segment_id
+             WHERE g.group_id=?1 AND EXISTS (
+               SELECT 1 FROM transcript_tasks t WHERE t.id=p.task_id
+               AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms AND {PRECISE_VISIBLE}
+             ) ORDER BY p.started_ms,p.id"
+        ))
         .map_err(|e| e.to_string())?;
-    let candidates = stmt
+    let selected = stmt
         .query_map(params![group], |r| {
             let id: String = r.get(0)?;
             Ok((
@@ -1386,13 +1392,6 @@ fn current_scope_segments(
         .map_err(|error| error.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
-    let mut selected = Vec::new();
-    for candidate in candidates {
-        if (!entire && candidate.0 != segment_id) || visible_segment(db, candidate.0)?.is_none() {
-            continue;
-        }
-        selected.push(candidate);
-    }
     if selected.is_empty() || !selected.iter().any(|item| item.0 == segment_id) {
         return Err("speaker is no longer current".to_owned());
     }

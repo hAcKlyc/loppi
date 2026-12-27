@@ -37,6 +37,7 @@ pub struct Tracker {
     saved_until_ms: Option<i64>,
     failed: bool,
     denied: bool,
+    permission_recheck: bool,
     retry_pending: bool,
 }
 
@@ -116,9 +117,14 @@ impl Tracker {
             self.retry_pending = false;
             self.failed = false;
             self.denied = false;
+            self.permission_recheck = false;
             self.active_since = self.active_since.map(|t| t.max(saved));
             self.accumulated = Duration::ZERO;
         }
+    }
+
+    pub fn permission_recheck(&self) -> bool {
+        self.permission_recheck && !self.denied
     }
 
     pub fn ended(&mut self, session: Uuid, error: Option<&str>) {
@@ -127,6 +133,9 @@ impl Tracker {
         }
         self.session = None;
         self.failed |= error.is_some();
+        // A failed Tap probe warrants a recheck, not a denial. Keep the
+        // diagnosis across automatic retries until a durable block arrives.
+        self.permission_recheck |= error.is_some_and(|e| e.contains("permission probe"));
         if let Some(error) = error {
             self.denied |= matches!(error,
                 "microphone permission unavailable (status 1)" |
@@ -278,6 +287,32 @@ mod tests {
         assert_eq!(mic.stage(stalled, None), Indexing);
         assert_eq!(mic.stage(stalled, Some(5000)), Saved);
         assert_eq!(runtime.system.stage(stalled, None), Idle);
+    }
+
+    #[test]
+    fn permission_probe_recheck_tracks_the_session_until_durable_recovery() {
+        let mut t = Tracker::default();
+        let at = Instant::now();
+        let first = Uuid::new_v4();
+        let next = Uuid::new_v4();
+        t.intent(true, true, at);
+        t.attempt(first);
+        t.ended(
+            first,
+            Some("system audio permission probe received no frames"),
+        );
+        assert!(t.permission_recheck());
+        assert_eq!(t.stage(at, None), NoSamples);
+        t.attempt(next);
+        t.observe(first, &sample(240_000), at);
+        t.observe(next, &sample(0), at);
+        assert!(t.permission_recheck());
+        t.observe(next, &sample(240_000), at);
+        assert!(!t.permission_recheck());
+        t.ended(next, Some("system audio permission probe timed out"));
+        assert!(t.permission_recheck());
+        t.intent(false, true, at);
+        assert!(!t.permission_recheck());
     }
 
     #[test]

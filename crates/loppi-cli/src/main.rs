@@ -1138,11 +1138,13 @@ fn main() {
             limit,
         },
         Command::Mark { at_ms } => Request::AddMoment {
+            cleanup_generation: None,
             kind: MomentKind::Mark,
             anchor_ms: at_ms.unwrap_or_else(current_ms),
             text: None,
         },
         Command::Comment { text, at_ms } => Request::AddMoment {
+            cleanup_generation: None,
             kind: MomentKind::Comment,
             anchor_ms: at_ms.unwrap_or_else(current_ms),
             text: Some(text),
@@ -1532,6 +1534,7 @@ fn main() {
             | Response::CloudStatus { .. }
             | Response::CloudTasks { .. }
             | Response::Timeline { .. }
+            | Response::DraftClears { .. }
             | Response::CalendarDays { .. }
             | Response::CalendarAdjacent { .. }
             | Response::DetailValid { .. }

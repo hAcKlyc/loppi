@@ -51,3 +51,13 @@ test('pending and unknown receipts never claim success; definite failures allow 
  mockIPC(()=>({type:'error',id:'e',code:'provider_http_401',message:'rejected'}));
  await assert.rejects(saveCloud('asr','test'),/401/);assert.equal(cloudOperation('asr'),undefined);clearMocks();
 });
+test('only the matching verification receipt can resolve an uncertain submission',async()=>{
+ mockIPC(()=>{throw new Error('lost')});await assert.rejects(saveCloud('llm','test'));
+ const id=cloudOperation('llm');
+ for(const response of [{type:'cloud_status',id:'different'},{type:'ok',id}]){
+  mockIPC(()=>({type:'cloud_configuration_receipt',id:'q',pending:false,response}));
+  await assert.rejects(confirmCloud('llm'));assert.equal(cloudOperation('llm'),id);
+ }
+ mockIPC(()=>({type:'cloud_configuration_receipt',id:'q',pending:false,response:{type:'cloud_status',id}}));
+ assert.equal(await confirmCloud('llm'),'saved');clearMocks();
+});

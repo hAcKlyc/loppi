@@ -1,0 +1,138 @@
+/* Contact, schedule and screenshot consent share the native entry window. */
+.entry-top .entry-rabbit[hidden] {
+	display: none;
+}
+.entry-top .entry-rabbit[data-ready="true"] {
+	pointer-events: none;
+}
+.entry-record-control,
+.entry-message button,
+.entry-disclosure button {
+	padding: var(--space-2) var(--space-4);
+	color: var(--entry-text);
+	background: var(--entry-action);
+	border-radius: var(--radius-sm);
+	white-space: nowrap;
+	font-weight: var(--weight-semibold);
+	font-size: var(--type-caption);
+	line-height: var(--leading-body);
+}
+.entry-record-control {
+	position: absolute;
+	left: var(--space-14);
+	transform: translateX(-50%);
+	top: calc(var(--entry-band) + var(--space-13) + var(--space-12));
+	min-width: var(--space-14);
+}
+.entry-message {
+	display: flex;
+	align-items: center;
+	gap: var(--space-3);
+	justify-content: space-between;
+	font-size: var(--type-caption);
+	color: var(--entry-text-secondary);
+}
+.entry-top .entry-message {
+	position: absolute;
+	bottom: var(--space-4);
+	left: var(--space-8);
+	right: var(--space-8);
+}
+.entry-message b {
+	color: var(--entry-text);
+}
+.entry-disclosure button {
+	padding: var(--space-3) var(--space-6);
+	font-size: var(--type-meta);
+}
+.entry-message button {
+	color: var(--entry-warning);
+}
+.entry-floating .rabbit-menu:has(.entry-message) {
+	display: grid;
+	grid-template-columns: repeat(3, 1fr);
+	grid-template-rows: 1fr 1fr;
+	padding: var(--space-6);
+	align-items: center;
+}
+.entry-floating .entry-message {
+	grid-column: 1 / -1;
+	flex-wrap: wrap;
+}
+.entry-floating .entry-message button {
+	padding: var(--space-2) var(--space-3);
+	height: auto;
+	color: var(--entry-warning);
+	font-size: var(--type-caption);
+	line-height: var(--leading-body);
+}
+.entry-disclosure {
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	color: var(--entry-text);
+	font-size: var(--type-meta);
+	line-height: var(--leading-body);
+	gap: var(--space-3);
+	position: absolute;
+}
+.entry-top .entry-disclosure {
+	left: var(--space-9);
+	right: var(--space-9);
+	top: var(--entry-band);
+	bottom: var(--space-4);
+}
+.entry-floating .entry-disclosure {
+	top: var(--entry-menu-y);
+	left: var(--space-4);
+	right: var(--space-4);
+	height: var(--rabbit-menu-height);
+	padding: var(--space-6) var(--space-7);
+	border-radius: var(--entry-menu-radius);
+	background: var(--entry-menu);
+}
+.entry-disclosure strong {
+	font-size: var(--type-body);
+}
+.entry-disclosure p {
+	margin: 0;
+	color: var(--entry-text-secondary);
+}
+.entry-disclosure > div {
+	display: flex;
+	justify-content: flex-end;
+	gap: var(--space-4);
+}
+.entry-record-control:hover,
+.entry-message button:hover,
+.entry-disclosure button:hover {
+	background: var(--entry-action-hover);
+}
+.entry-disclosure button.entry-approve {
+	background: var(--entry-accent);
+	color: var(--entry-surface);
+}
+.entry-disclosure button.entry-approve:hover {
+	background: var(--entry-text);
+}
+.entry-top .notch-surface[data-ready="false"] > .entry-record-control,
+.entry-top .notch-surface[data-ready="false"] > .entry-message {
+	visibility: hidden;
+}
+.entry-floating .rabbit-menu:has(.entry-message) > button {
+	justify-content: center;
+	font-size: var(--type-meta);
+	padding: var(--space-2);
+	gap: var(--space-2);
+}
+.entry-floating .entry-feedback {
+	left: var(--space-7);
+	right: var(--space-7);
+}
+.entry-floating[data-menu-down="true"] .entry-feedback {
+	top: calc(var(--space-14) + var(--space-2));
+}
+.entry-top[data-detail="true"]:has(.notch-surface[data-view="panel"])
+	.entry-feedback {
+	bottom: calc(var(--space-11) + var(--space-2));
+}

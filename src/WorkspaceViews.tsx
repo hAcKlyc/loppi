@@ -1,11 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { save } from "@tauri-apps/plugin-dialog";
 import { useEffect, useId, useRef, useState } from "react";
 import { AnalysisOverview } from "./AnalysisOverview";
 import { AudioStorageSettings } from "./AudioStorageSettings";
 import {
-	type CleanupPreview,
 	type CloudProvider,
 	type CloudQueue,
 	type CloudTask,
@@ -13,10 +11,8 @@ import {
 	dateTitle,
 	dayBounds,
 	type PreciseSegment,
-	queueCleanup,
 	type ReviewItem,
 	type ServiceState,
-	type Sources,
 	type TimelineItem,
 	time,
 	userError,
@@ -26,15 +22,17 @@ import {
 	Button,
 	Icon,
 	IconButton,
-	Modal,
 	SegmentedOptions,
 	SettingRow,
 	Switch,
 	TabPanel,
 	Tabs,
 } from "./Controls";
+import type { CaptureTarget } from "./capture-status";
+import type { CleanupObserver, DataEntry } from "./cleanup-review";
 import { queueNote } from "./cloud-queue";
 import { taskNeedsRecognition, taskStatus } from "./cloud-task-status";
+import { DataDialog } from "./DataDialog";
 import {
 	type EntryMode,
 	type EntrySnapshot,
@@ -55,11 +53,6 @@ type Mutation = (
 	request: { type: string; [key: string]: unknown },
 	success: string,
 ) => Promise<boolean>;
-
-function localInput(timestamp: number): string {
-	const d = new Date(timestamp);
-	return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}T${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-}
 
 function taskRange(task: CloudTask): string {
 	const started = new Date(task.started_ms);
@@ -590,6 +583,7 @@ export function SettingsView({
 	onCleanupWatch,
 	onMessage,
 	cloudProvider,
+	captureTarget,
 }: {
 	update?: AppUpdate;
 	date: Date;
@@ -606,13 +600,26 @@ export function SettingsView({
 	busy: boolean;
 	onStatus: () => Promise<void>;
 	onContext: () => Promise<void>;
-	onCleanupWatch: (token: string, watch: boolean) => void;
+	onCleanupWatch: CleanupObserver;
 	onMutate: Mutation;
 	onMessage: (message: string) => void;
 	cloudProvider?: CloudProvider | null;
+	captureTarget?: { row: CaptureTarget };
 }) {
-	const [dialogError, setDialogError] = useState("");
-	const previewBack = useRef<HTMLButtonElement>(null);
+	const settingsRoot = useRef<HTMLElement>(null);
+	const focusedTarget = useRef<typeof captureTarget>(undefined);
+	const captureRowReady = !!state && !!privacy;
+	useEffect(() => {
+		if (!captureTarget || focusedTarget.current === captureTarget) return;
+		if (captureTarget.row !== "schedule" && !captureRowReady) return;
+		const row = settingsRoot.current?.querySelector<HTMLElement>(
+			`[data-capture-target="${captureTarget.row}"]`,
+		);
+		if (!row) return;
+		focusedTarget.current = captureTarget;
+		row.scrollIntoView({ block: "center" });
+		row.focus({ preventScroll: true });
+	}, [captureTarget, captureRowReady]);
 	const [entryMode, setEntryMode] = useState<EntryMode | null>(null);
 	const [entryError, setEntryError] = useState("");
 	const [entryReload, setEntryReload] = useState(0);
@@ -649,168 +656,15 @@ export function SettingsView({
 			await invoke("entry_mode", { mode });
 			setEntryMode(mode);
 		} catch (error) {
-			setDialogError(userError(error));
 			onMessage(userError(error));
 		} finally {
 			setSwitchingEntry(false);
 		}
 	};
-	const [cleanupOpen, setCleanupOpen] = useState(selection?.kind === "cleanup");
-	const [cleanupPreview, setCleanupPreview] = useState<CleanupPreview | null>(
-		null,
-	);
-	const [affectedTitles, setAffectedTitles] = useState<string[]>([]);
-	const [cleanupMode, setCleanupMode] = useState<"raw_audio" | "all_data">(
-		"raw_audio",
-	);
-	const [exportOpen, setExportOpen] = useState(selection?.kind === "export");
-	const [exportPath, setExportPath] = useState("");
-	const [exportAudio, setExportAudio] = useState(false);
-	const [exportScreenshots, setExportScreenshots] = useState(false);
-	const [working, setWorking] = useState(false);
-	const [previewing, setPreviewing] = useState(false);
-	const previewGeneration = useRef(0);
-	const closeDataDialog = () => {
-		previewGeneration.current++;
-		setPreviewing(false);
-		setCleanupOpen(false);
-		setExportOpen(false);
-		setCleanupPreview(null);
-	};
-	const [dayStart, dayEnd] = dayBounds(date);
-	const [scope, setScope] = useState<"selection" | "custom" | "all">(
-		selection ? "selection" : "custom",
-	);
-	const [from, setFrom] = useState(
-		localInput(selection?.item.started_ms ?? dayStart),
-	);
-	const [to, setTo] = useState(localInput(selection?.item.ended_ms ?? dayEnd));
-	const [sources, setSources] = useState<Sources>(
-		selection?.item.sources ?? "both",
-	);
-	const selectedRange = (): {
-		from_ms: number;
-		to_ms: number;
-		sources: Sources;
-	} => {
-		if (scope === "all")
-			return { from_ms: 0, to_ms: Date.now() + 1_000, sources: "both" };
-		if (scope === "selection" && selection)
-			return {
-				from_ms: selection.item.started_ms,
-				to_ms: selection.item.ended_ms,
-				sources: selection.item.sources,
-			};
-		const from_ms = new Date(from).getTime();
-		const to_ms = new Date(to).getTime();
-		if (
-			!Number.isFinite(from_ms) ||
-			!Number.isFinite(to_ms) ||
-			from_ms < 0 ||
-			to_ms <= from_ms
-		)
-			throw new Error("请选择有效的时间范围");
-		return { from_ms, to_ms, sources };
-	};
-
-	const preview = async () => {
-		const generation = ++previewGeneration.current;
-		setDialogError("");
-		setPreviewing(true);
-		try {
-			const chosen = selectedRange();
-			const response = await core<{
-				type: "cleanup_preview";
-				id: string;
-				preview: CleanupPreview;
-			}>({
-				type: "preview_cleanup",
-				...chosen,
-				mode: cleanupMode,
-			});
-			const names = await Promise.all(
-				response.preview.affected_events.slice(0, 8).map(async (event_id) => {
-					try {
-						const found = await core<{
-							type: "event";
-							id: string;
-							event: TimelineItem;
-						}>({ type: "event_detail", event_id, offset: 0, limit: 1 });
-						return found.event.title || "未命名事件";
-					} catch {
-						return "受影响事件";
-					}
-				}),
-			);
-			if (generation !== previewGeneration.current) return;
-			setAffectedTitles(names);
-			setCleanupPreview(response.preview);
-			requestAnimationFrame(() => previewBack.current?.focus());
-		} catch (error) {
-			if (generation !== previewGeneration.current) return;
-			setDialogError(userError(error));
-			onMessage(userError(error));
-		} finally {
-			if (generation === previewGeneration.current) setPreviewing(false);
-		}
-	};
-
-	const cleanup = async () => {
-		setDialogError("");
-		if (!cleanupPreview) return;
-		const { token } = cleanupPreview;
-		setWorking(true);
-		onCleanupWatch(token, true);
-		try {
-			await queueCleanup(token, cleanupPreview.mode === "all_data");
-			setCleanupOpen(false);
-			setCleanupPreview(null);
-		} catch (error) {
-			onCleanupWatch(token, false);
-			setDialogError(userError(error));
-			onMessage(userError(error));
-		} finally {
-			setWorking(false);
-		}
-	};
-
-	const exportHistory = async () => {
-		setDialogError("");
-		setWorking(true);
-		try {
-			const chosen = selectedRange();
-			await core({
-				type: "export_range",
-				...chosen,
-				include_audio: exportAudio,
-				include_screenshots: exportScreenshots,
-				destination: exportPath.trim(),
-			});
-			onMessage("导出已完成");
-			setExportOpen(false);
-		} catch (error) {
-			setDialogError(userError(error));
-			onMessage(userError(error));
-		} finally {
-			setWorking(false);
-		}
-	};
-
-	const chooseExportPath = async () => {
-		try {
-			const path = await save({
-				defaultPath: `loppi-${localInput(dayStart).slice(0, 10)}.tar`,
-				filters: [{ name: "loppi 归档", extensions: ["tar"] }],
-			});
-			if (path) setExportPath(path);
-		} catch (error) {
-			setDialogError(userError(error));
-			onMessage(userError(error));
-		}
-	};
+	const [dataEntry, setDataEntry] = useState<DataEntry | null>(selection);
 
 	return (
-		<section className="page-container settings-page">
+		<section className="page-container settings-page" ref={settingsRoot}>
 			<div className="page-heading" data-tauri-drag-region>
 				<h1>设置</h1>
 			</div>
@@ -882,7 +736,6 @@ export function SettingsView({
 									);
 									await onContext();
 								} catch (error) {
-									setDialogError(userError(error));
 									onMessage(userError(error));
 								} finally {
 									setSwitchingLogin(false);
@@ -948,7 +801,7 @@ export function SettingsView({
 					<Button
 						type="button"
 						tone="quiet"
-						onClick={() => setExportOpen(true)}
+						onClick={() => setDataEntry({ kind: "export" })}
 					>
 						导出
 					</Button>
@@ -956,278 +809,25 @@ export function SettingsView({
 				<div className="setting-row">
 					<div>
 						<strong>清理记录</strong>
-						<p>默认清除原始音频</p>
+						<p>默认只清所选日期的原声，确认前可查看影响</p>
 					</div>
 					<Button
 						type="button"
 						tone="quiet"
-						onClick={() => {
-							setCleanupMode("raw_audio");
-							setCleanupPreview(null);
-							setDialogError("");
-							setCleanupOpen(true);
-						}}
+						onClick={() => setDataEntry({ kind: "cleanup" })}
 					>
 						清理
 					</Button>
 				</div>
 			</div>
-			{(cleanupOpen || exportOpen) && (
-				<Modal
-					title={cleanupOpen ? "清理记录" : "导出记录"}
-					busy={working}
-					feedback={dialogError}
-					onClose={closeDataDialog}
-				>
-					{cleanupPreview ? (
-						<>
-							<p className="preview-scope">
-								{scope === "selection" && selection
-									? selection.item.title || "未整理时间块"
-									: scope === "all"
-										? "全部历史"
-										: "所选时间范围"}{" "}
-								· {new Date(cleanupPreview.from_ms).toLocaleString("zh-CN")} —{" "}
-								{new Date(cleanupPreview.to_ms).toLocaleString("zh-CN")}
-							</p>
-							<p>
-								此范围包含 {cleanupPreview.audio_blocks} 段音频，约{" "}
-								{(cleanupPreview.audio_bytes / 1_048_576).toFixed(1)} MB。
-								{cleanupPreview.mode === "all_data"
-									? `还将移除 ${cleanupPreview.coarse_segments + cleanupPreview.precise_segments} 段文字、${cleanupPreview.moment_count} 条时刻记录（含 ${cleanupPreview.screenshot_count} 张截图）及 ${cleanupPreview.voice_samples} 个声纹样例。时刻记录不属于某一路声音，也会按所选时间清理。`
-									: "文字与声纹特征会保留。"}
-							</p>
-							{cleanupPreview.affected_event_count > 0 && (
-								<p>
-									涉及 {cleanupPreview.affected_event_count} 个事件
-									{affectedTitles.length > 0
-										? `：${affectedTitles.join("、")}${cleanupPreview.affected_event_count > affectedTitles.length ? "等" : ""}`
-										: ""}
-									。
-								</p>
-							)}
-							{cleanupPreview.asr_tasks_awaiting_upload > 0 && (
-								<p className="warning-text">
-									{cleanupPreview.asr_tasks_awaiting_upload}{" "}
-									项待上传精转将无法再使用原音频。
-								</p>
-							)}
-							{cleanupPreview.voice_extractions_awaiting_audio > 0 && (
-								<p className="warning-text">
-									{cleanupPreview.voice_extractions_awaiting_audio}{" "}
-									项说话人声纹提取仍需要原音频。
-								</p>
-							)}
-							{cleanupPreview.overlap_may_remove_whole_sentences && (
-								<p className="warning-text">边界内的句子可能需要整句移除。</p>
-							)}
-							<div className="modal-actions">
-								<Button
-									type="button"
-									tone="quiet"
-									ref={previewBack}
-									disabled={working}
-									onClick={() => setCleanupPreview(null)}
-								>
-									返回
-								</Button>
-								<Button
-									type="button"
-									tone="danger"
-									disabled={working}
-									onClick={() => void cleanup()}
-								>
-									{cleanupPreview.mode === "all_data"
-										? "继续清除全部数据"
-										: "清除原始音频"}
-								</Button>
-							</div>
-						</>
-					) : (
-						<>
-							<label>
-								范围
-								<select
-									disabled={working || previewing}
-									value={scope}
-									onChange={(event) =>
-										setScope(
-											event.target.value as "selection" | "custom" | "all",
-										)
-									}
-								>
-									{selection && (
-										<option value="selection">
-											{selection.item.title || "未整理时间块"}
-										</option>
-									)}
-									<option value="custom">自定时间</option>
-									<option value="all">全部历史</option>
-								</select>
-							</label>
-							{scope === "selection" && selection && (
-								<p className="preview-scope">
-									{new Date(selection.item.started_ms).toLocaleString("zh-CN")}{" "}
-									— {new Date(selection.item.ended_ms).toLocaleString("zh-CN")}
-								</p>
-							)}
-							{scope === "all" && (
-								<p className="preview-scope">
-									从第一条记录至现在，包含全部声音来源与时刻动作。
-								</p>
-							)}
-							{scope === "custom" && (
-								<div className="field-grid">
-									<label>
-										开始
-										<input
-											disabled={working || previewing}
-											type="datetime-local"
-											value={from}
-											onChange={(event) => setFrom(event.target.value)}
-										/>
-									</label>
-									<label>
-										结束
-										<input
-											disabled={working || previewing}
-											type="datetime-local"
-											value={to}
-											onChange={(event) => setTo(event.target.value)}
-										/>
-									</label>
-								</div>
-							)}
-							{scope === "custom" && (
-								<label>
-									声音来源
-									<select
-										disabled={working || previewing}
-										value={sources}
-										onChange={(event) =>
-											setSources(event.target.value as Sources)
-										}
-									>
-										<option value="both">双路声音</option>
-										<option value="microphone">麦克风</option>
-										<option value="system">电脑声音</option>
-									</select>
-								</label>
-							)}
-							{cleanupOpen ? (
-								<>
-									<div className="choice-list">
-										<label
-											className={cleanupMode === "raw_audio" ? "selected" : ""}
-										>
-											<input
-												disabled={working || previewing}
-												type="radio"
-												checked={cleanupMode === "raw_audio"}
-												onChange={() => setCleanupMode("raw_audio")}
-											/>
-											<span>
-												<strong>清除原始音频</strong>
-												<small>文字和已提取声纹特征继续保留</small>
-											</span>
-										</label>
-										<label
-											className={cleanupMode === "all_data" ? "selected" : ""}
-										>
-											<input
-												disabled={working || previewing}
-												type="radio"
-												checked={cleanupMode === "all_data"}
-												onChange={() => setCleanupMode("all_data")}
-											/>
-											<span>
-												<strong>清除全部数据</strong>
-												<small>还会移除文字、截图和相关声纹样例</small>
-											</span>
-										</label>
-									</div>
-									<div className="modal-actions">
-										<Button
-											type="button"
-											tone="quiet"
-											disabled={working}
-											onClick={closeDataDialog}
-										>
-											取消
-										</Button>
-										<Button
-											type="button"
-											tone="primary"
-											disabled={working || previewing}
-											onClick={() => void preview()}
-										>
-											{previewing ? "正在检查…" : "查看影响"}
-										</Button>
-									</div>
-								</>
-							) : (
-								<>
-									<label>
-										保存位置
-										<div className="export-picker">
-											<input
-												disabled={working || previewing}
-												value={exportPath}
-												readOnly
-												placeholder="选择保存位置"
-											/>
-											<Button
-												type="button"
-												tone="quiet"
-												onClick={() => void chooseExportPath()}
-											>
-												选择…
-											</Button>
-										</div>
-									</label>
-									<label className="check-line">
-										<input
-											disabled={working || previewing}
-											type="checkbox"
-											checked={exportAudio}
-											onChange={(event) => setExportAudio(event.target.checked)}
-										/>
-										包含原始音频
-									</label>
-									<label className="check-line">
-										<input
-											disabled={working || previewing}
-											type="checkbox"
-											checked={exportScreenshots}
-											onChange={(event) =>
-												setExportScreenshots(event.target.checked)
-											}
-										/>
-										包含截图
-									</label>
-									<div className="modal-actions">
-										<Button
-											type="button"
-											tone="quiet"
-											disabled={working}
-											onClick={() => setExportOpen(false)}
-										>
-											取消
-										</Button>
-										<Button
-											type="button"
-											tone="primary"
-											disabled={working || !exportPath.trim()}
-											onClick={() => void exportHistory()}
-										>
-											导出
-										</Button>
-									</div>
-								</>
-							)}
-						</>
-					)}
-				</Modal>
+			{dataEntry && (
+				<DataDialog
+					date={date}
+					entry={dataEntry}
+					onClose={() => setDataEntry(null)}
+					onMessage={onMessage}
+					onCleanupWatch={onCleanupWatch}
+				/>
 			)}
 		</section>
 	);

@@ -36,6 +36,7 @@ mod diagnostic_report;
 #[cfg(test)]
 mod diagnostic_tests;
 mod diagnostics;
+mod drafts;
 mod events;
 mod ingestion;
 mod inventory;
@@ -2775,6 +2776,8 @@ impl CoreState {
             let now = Instant::now();
             state.microphone_progress = runtime.microphone.project(&store.db, now)?;
             state.system_progress = runtime.system.project(&store.db, now)?;
+            state.system_permission_recheck =
+                state.system_enabled && runtime.system.permission_recheck();
         }
         drop(store);
         let free = fs2::available_space(&self.directory).ok();
@@ -3398,6 +3401,10 @@ fn handle_request(
         "sha256:{:x}",
         Sha256::digest(serde_json::to_vec(&envelope.request).map_err(|error| error.to_string())?)
     );
+    let desktop_scope = match &envelope.request {
+        Request::CaptureDesktopScreenshot { scope, .. } => Some(*scope),
+        _ => None,
+    };
     let request_started = Instant::now();
     let explicit_quit = matches!(
         envelope.request,
@@ -3428,6 +3435,7 @@ fn handle_request(
             | "log"
             | "playback_valid"
             | "cleanup_result"
+            | "draft_clears"
             | "cloud_status"
             | "people"
             | "models"
@@ -4446,7 +4454,19 @@ fn handle_request(
                 });
                 read_response(envelope.id, result)
             }
+            Request::DraftClears { generation } => {
+                let result = shared.readers.snapshot().and_then(|db| {
+                    let (generation, ranges) = drafts::clears(&db, generation)?;
+                    Ok(Response::DraftClears {
+                        id: envelope.id,
+                        generation,
+                        ranges,
+                    })
+                });
+                read_response(envelope.id, result)
+            }
             Request::AddMoment {
+                cleanup_generation,
                 kind,
                 anchor_ms,
                 text,
@@ -4454,6 +4474,9 @@ fn handle_request(
                 let _gate = shared.cleanup_gate.lock().map_err(|e| e.to_string())?;
                 let mut store = shared.store.lock().map_err(|e| e.to_string())?;
                 match store.mutate_response(envelope.id, &mutation_fingerprint, |tx| {
+                    if let Some(generation) = cleanup_generation {
+                        drafts::validate_note(tx, generation, anchor_ms)?;
+                    }
                     let moment = moments::add(tx, kind, anchor_ms, text.as_deref(), now_ms()?)?;
                     Ok(Response::MomentSaved {
                         id: envelope.id,
@@ -4471,18 +4494,37 @@ fn handle_request(
             Request::CaptureScreenshot {
                 excluded_window_ids,
                 anchor_ms,
+            }
+            | Request::CaptureDesktopScreenshot {
+                excluded_window_ids,
+                anchor_ms,
+                ..
             } => {
                 let received_ms = now_ms()?;
                 let trigger_ms = anchor_ms.unwrap_or(received_ms);
-                let (prior, generation) = {
+                let (prior, generation, allowed) = {
                     let store = shared.store.lock().map_err(|e| e.to_string())?;
+                    let allowed = match (envelope.client, desktop_scope) {
+                        (ClientKind::Gui, Some(scope)) => {
+                            moments::desktop_scope_matches(&store.db, scope)?
+                        }
+                        (ClientKind::Gui, None) | (_, Some(_)) => false,
+                        (_, None) => true,
+                    };
                     (
                         store.prior_mutation_response(envelope.id, &mutation_fingerprint)?,
                         ingestion::cleanup_generation(&store.db)?,
+                        allowed,
                     )
                 };
                 if let Some(prior) = prior {
                     prior
+                } else if !allowed {
+                    Response::Error {
+                        id: envelope.id,
+                        code: "screenshot_scope_changed".into(),
+                        message: "screenshot settings changed".into(),
+                    }
                 } else {
                     match moments::capture(
                         &shared.directory,
@@ -4496,6 +4538,11 @@ fn handle_request(
                             let mut store = shared.store.lock().map_err(|e| e.to_string())?;
                             let saved =
                                 store.mutate_response(envelope.id, &mutation_fingerprint, |tx| {
+                                    if let Some(scope) = desktop_scope
+                                        && !moments::desktop_scope_matches(tx, scope)?
+                                    {
+                                        return Err("screenshot_scope_changed".into());
+                                    }
                                     moments::publish_capture(
                                         tx,
                                         &shared.directory,
@@ -4516,7 +4563,11 @@ fn handle_request(
                                 Ok(response) => response,
                                 Err(message) => Response::Error {
                                     id: envelope.id,
-                                    code: "screenshot_invalid".into(),
+                                    code: if message == "screenshot_scope_changed" {
+                                        message.clone()
+                                    } else {
+                                        "screenshot_invalid".into()
+                                    },
                                     message,
                                 },
                             }
@@ -4613,7 +4664,12 @@ fn handle_request(
                 mode,
             } => {
                 let store = shared.store.lock().map_err(|e| e.to_string())?;
-                match cleanup::preview(&store.db, from_ms, to_ms, sources, mode, now_ms()?) {
+                let read_preview = if matches!(envelope.client, ClientKind::Gui) {
+                    cleanup::desktop_preview
+                } else {
+                    cleanup::preview
+                };
+                match read_preview(&store.db, from_ms, to_ms, sources, mode, now_ms()?) {
                     Ok(preview) => Response::CleanupPreview {
                         id: envelope.id,
                         preview,
@@ -6481,8 +6537,10 @@ impl Store {
             | Request::ResolveReview { .. }
             | Request::Search { .. }
             | Request::Moments { .. }
+            | Request::DraftClears { .. }
             | Request::AddMoment { .. }
             | Request::CaptureScreenshot { .. }
+            | Request::CaptureDesktopScreenshot { .. }
             | Request::ScreenshotData { .. }
             | Request::PlaybackChunk { .. }
             | Request::PlaybackValid { .. }
@@ -6722,6 +6780,7 @@ fn read_state(db: &Connection) -> Result<ServiceState, String> {
                 capture_blocker: loppi_protocol::CaptureBlocker::None,
                 microphone_reason: None,
                 system_reason: None,
+                system_permission_recheck: false,
             })
         },
     )

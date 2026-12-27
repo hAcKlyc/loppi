@@ -45,14 +45,14 @@ const row = (prefix, index, width) => ({ id: `${prefix}-${index}`, source: 'micr
 let coarse = Array.from({ length: 120 }, (_, i) => row('coarse', i, 20_000));
 let precise = Array.from({ length: 465 }, (_, i) => ({ ...row('precise', i, 5_000), revision: 0 }));
 const base = { id: 'fixture', title: '分页回归', started_ms: from, ended_ms: from + 2_400_000, sources: 'microphone', processing_state: 'partial_transcript', coarse_segments: [], precise_segments: [] };
-let hit, replaced = false;
+let hit, replaced = false, moments = [], expectedAt, restore;
 let version = 0, key = 0, initialAt, failOffset = null, holdOffset = null, hold, release, calls = [], cleanupGeneration;
 mockIPC(async (command, { request }) => {
   if (request.type === 'detail_window') {
     const {at_ms, hit, cursor, limit, scope} = request.query;
     assert.equal(scope.event_id, base.id);
     assert.equal(limit, pageSize);
-    assert.equal(at_ms, initialAt);
+    assert.equal(at_ms, expectedAt ?? initialAt);
     calls.push(cursor?.before ? 'before' : 'seek');
     const match = hit ? precise.find(s=>s.id===hit.item_id) : precise.find(s=>s.started_ms<=at_ms&&s.ended_ms>at_ms);
     const center = match ? precise.indexOf(match) : precise.length - 1;
@@ -73,12 +73,13 @@ mockIPC(async (command, { request }) => {
     return { type: 'event', cleanup_generation: cleanupGeneration, event: { ...base, coarse_segments: coarse.slice(request.offset, request.offset + request.limit), precise_segments: precise.slice(request.offset, request.offset + request.limit) } };
   }
   if (request.type === 'session_speakers') return { type: 'session_speakers', speakers: [] };
-  if (request.type === 'moments') return { type: 'moments', moments: [] };
+  if (request.type === 'moments') return { type: 'moments', moments };
+  if (request.type === 'draft_clears') return {type:'draft_clears',generation:cleanupGeneration??request.generation,ranges:[]};
   throw Error(`unexpected request ${request.type}`);
 });
 const root = createRoot(document.getElementById('root'));
 const settle = async (fn = () => {}) => act(async () => { await fn(); await new Promise(r => setTimeout(r, 0)); });
-const render = () => root.render(React.createElement(DetailDrawer, { key, item: base, initialAt, hit, people: [], refreshToken: version,
+const render = () => root.render(React.createElement(DetailDrawer, { key, item: base, initialAt, hit, restore, people: [], refreshToken: version,
   onClose: () => root.render(null), onEdit() {}, onTools() {}, onQueue() {}, onDataAction() {}, onChanged() {}, onMessage() {} }));
 const q = selector => document.querySelector(selector);
 const rows = () => [...document.querySelectorAll('.transcript-row')];
@@ -196,6 +197,40 @@ try {
   assert.equal(q('.transcript-row.is-current').dataset.segment,'precise-3','old target cannot overwrite current text');
   base.ended_ms=from+2400000;
   precise = Array.from({ length: 250 }, (_, i) => ({ ...row('precise', i, 5_000), revision: 0 }));
+
+  // A note in a later page seeks the actual row without replaying the prefix.
+  key++;calls=[];initialAt=undefined;base.has_audio=false;
+  expectedAt=precise[244].started_ms;
+  moments=[{id:'late-note',kind:'comment',text:'尾页笔记',anchor_ms:expectedAt,created_ms:expectedAt}];
+  await settle(render);
+  const transcript=q('.transcript-list');
+  const rect=HTMLElement.prototype.getBoundingClientRect;
+  HTMLElement.prototype.getBoundingClientRect=function(){
+    if(!this.matches('.transcript-row'))return rect.call(this);
+    const top=rows().indexOf(this)*30-transcript.scrollTop;
+    return {top,bottom:top+30};
+  };
+  block('seek');await settle(()=>q('.note-time').click());
+  assert.deepEqual(calls,[0,'seek']);
+  assert(!q('[data-segment="precise-244"]'));
+  await unblock();
+  const targetRow=q('.transcript-row.is-current');
+  assert.equal(targetRow.dataset.segment,'precise-244');
+  assert.equal(targetRow.getBoundingClientRect().top,0,'wait for the target page instead of scrolling an unrelated old row');
+  HTMLElement.prototype.getBoundingClientRect=rect;
+  assert(rows().length<=pageSize);
+  assert.deepEqual(calls,[0,'seek']);
+
+  // A queue return restores the reading position separately from the playhead.
+  key++;calls=[];initialAt=from;moments=[];
+  restore={item:base,at:initialAt,tab:'transcript',readAt:expectedAt,scrollTop:0,notesTop:0,
+    playbackSource:'microphone',transcriptSource:'best',editing:null,
+    readHit:{kind:'precise',source:'microphone',item_id:precise[244].id,started_ms:expectedAt,ended_ms:precise[244].ended_ms}};
+  await settle(render);
+  assert.deepEqual(calls,['seek']);
+  assert(q('[data-segment="precise-244"]'));
+  assert.match(q('.audio-missing').textContent,/暂无可回听的原声/);
+  restore=undefined;expectedAt=undefined;delete base.has_audio;
 
   // Refresh supersedes pagination; the old result cannot overwrite newer pages.
   initialAt = undefined; coarse = []; key++; calls = [];

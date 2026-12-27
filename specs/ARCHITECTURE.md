@@ -148,7 +148,13 @@ Windows 使用 CPAL 麦克风与 WASAPI 进程树排除采集；QPC 坐标映射
 
 Windows 资源桥提供内存负载、进程 private bytes、电源与暂停/恢复代次；没有热传感读数，零仅为中性输入。journal 发布锁是受限普通锁文件；文件 flush 后由 MoveFileExW WRITE_THROUGH 发布，目录检查不伪称 POSIX fsync。Windows Credential Manager 复用原 service/reference 抽象。平台源码、依赖闭包与实测边界见 [Windows 支持说明](tech_docs/windows-support.md)。
 
+Core 的录制计划快照分别提供最近动作和下次开始的绝对时刻。主窗和常驻入口按本地日期显示，不从停止动作推算开始时刻。现有调度器决定启停，重试受理不代表硬件已采集。
+
+日视图的音频可用性与现场记录存在性由 Core 投影。详情笔记和修正的未提交版本仅由主窗内存持有。宿主协调退出确认，Core 提供已提交清理的范围，界面据此移除受影响的草稿。持久化和导出只读取实际提交的数据。
+
 ## 5. 外发、修订与清理边界
+
+桌面截图前根据是否配置和队列状态告知用户。桌面宿主保留告知范围，Core 在准备入队时再次核对外发条件。清理预览按执行范围投影具体影响，受理前检查时效与影响变化。受理后固定时间、声源、模式，执行时仍包含同一范围内后到的资料。
 
 循环清理原声复用已有媒体屏障、短事务、清理代次和文件删除日志。只在 Core 正常运行时按块选择最早的合格原声。待本地处理、候选归属未定、精转尚待规划、录入待办及导出正在使用的原声仍保留。提交前重查资格和设置，阅读及播放沿用清理代次。用户查询型启动只收尾已提交的删除。通知由 Core 确认可操作阻断并保存去重标识，macOS 由 Core 登录应用提交，Windows 由已有图形宿主的托盘呈现。主窗口从同一状态读取原因。
 
@@ -224,7 +230,7 @@ GUI 上下文刷新合并在途请求，仅前台聚焦时周期刷新。时间�
 
 首次 GUI 路由由 Tauri 的 `onboarding.json` 管理（app_config_dir；隔离运行时为 `LOPPI_DATA_DIR/gui`），仅含 schema_version 与 completed，原子受限写入。缺失时以 Core 的 enabled_intent 或双供应商已配置迁移既有用户；损坏显式恢复，不能根据历史空白重置。完成会重新读取 Core 模型、来源、双云和原生权限，保存元数据后进入首页，不写 Start/Resume、登录项或录制计划。CLI 不依赖 GUI 标记。
 
-`SetupGroups` 在设置和首次页面共用模型/来源操作；`refreshContext` 仍是 GUI 观察入口。`CloudKeyInput` 保留未保存草稿在组件内，`setup.ts` 仅在当前 WebView 保存未确认请求 ID。云配置使用既有稳定 ID 与 mutation_receipts，`CloudConfigurationReceipt` 是只读查询；失败回执也记录，不因传输失败自动重复供应商验证。凭据只由 Core 验证并交给系统安全存储。设置页并列显示两个云服务，独立弹窗显式验证并保存；首次引导 compact 输入仍维持既有提交方式。
+`SetupGroups` 在设置和首次页面共用模型/来源操作；`refreshContext` 仍是 GUI 观察入口。`CloudKeyInput` 保留未保存草稿在组件内，`setup.ts` 仅在当前 WebView 保存未确认请求 ID。云配置使用既有稳定 ID 与 mutation_receipts，`CloudConfigurationReceipt` 是只读查询；失败回执也记录，不因传输失败自动重复供应商验证。凭据只由 Core 验证并交给系统安全存储。设置页并列显示两个云服务，独立弹窗显式验证并保存；首次引导也只在激活验证按钮时提交，失焦、回车和完成引导均不代为验证。
 
 必要语音模型在启动校验或显式安装后通过 Governor 的 Coarse 预算准入，以现有 AnalysisClient 运行 VAD 和 X-ASR 合成静音加载检查；每次各有 30 秒请求上限，退出回收子进程，不建立业务录音或发云请求。ModelState 提供 checking/downloading/installing/verifying/loading/ready/failed 和分组件错误。CampPlus 独立失败不阻断完成。模型安装按锁定包体和解包文件预算加 2 GiB 录音余量检查磁盘；废弃暂存清理、完整包复用，未完成下载重新开始。
 

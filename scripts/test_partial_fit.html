@@ -17,7 +17,7 @@ document.getElementById('run').onclick=async()=>{const out=document.getElementBy
  assert(document.querySelectorAll('.event-card').length===2,'失败素材被隐藏');
  assert(document.body.textContent.includes('部分整理失败'),'局部异常没有独立说明');
  assert(document.body.textContent.includes('精转完成 · 1 段无文字'),'精转进度被整理异常覆盖');
- assert(!document.body.textContent.includes('模拟粗转正文'),'隐藏粗转时泄露正文');
+ assert(document.body.textContent.includes('模拟粗转正文'),'整理失败时丢失已保存的摘录');
  document.querySelector('.event-card').click();await frames();assert(selected?.processing_state==='fit_failed','失败入口不可点击');
  assert(!document.querySelector('.coarse-filter'),'仍存在粗转切换按钮');
  assert(document.querySelector('.create-event'),'新建事件入口消失');

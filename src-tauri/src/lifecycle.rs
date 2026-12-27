@@ -29,6 +29,12 @@ pub struct View {
 }
 
 impl View {
+    // Only a new quit needs approval. Continuing after an unconfirmed
+    // shutdown returns to Running and therefore re-arms the draft guard.
+    fn needs_draft_check(&self) -> bool {
+        matches!(self.phase, Running | Connecting | Disconnected)
+    }
+
     fn transition(&mut self, next: Phase, message: String) -> bool {
         let valid = matches!(
             (self.phase, next),
@@ -99,6 +105,14 @@ pub fn desktop_lifecycle(app: AppHandle) -> View {
 }
 
 pub fn request_quit(app: &AppHandle) {
+    // Native Cmd-Q, Dock Quit and ExitRequested all pass through here.
+    if desktop_lifecycle(app.clone()).needs_draft_check() && crate::draft_guard::intercept(app) {
+        return;
+    }
+    quit_after_drafts(app);
+}
+
+pub(crate) fn quit_after_drafts(app: &AppHandle) {
     if !set(app, Stopping, String::new()) {
         return;
     }
@@ -200,6 +214,30 @@ pub async fn lifecycle_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn draft_approval_covers_quit_retries_but_expires_when_returning_to_work() {
+        let mut state = View::default();
+        assert!(state.needs_draft_check());
+        for phase in [Connecting, Disconnected] {
+            assert!(state.transition(phase, String::new()));
+            assert!(state.needs_draft_check());
+        }
+        for phase in [
+            Stopping,
+            Unconfirmed,
+            Checking,
+            Unconfirmed,
+            Stopping,
+            Unconfirmed,
+            Continuing,
+        ] {
+            assert!(state.transition(phase, String::new()));
+            assert!(!state.needs_draft_check());
+        }
+        assert!(state.transition(Running, String::new()));
+        assert!(state.needs_draft_check());
+    }
+
     #[test]
     fn failure_late_reconnect_check_and_continue_are_serial() {
         let mut state = View::default();

@@ -7,6 +7,7 @@ use std::process::Stdio;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 use tauri::Manager;
+mod draft_guard;
 mod entry;
 mod lifecycle;
 mod onboarding;
@@ -116,6 +117,7 @@ fn affects_entry(request: &loppi_protocol::Request) -> bool {
             | Timeline { .. }
             | CalendarDays { .. }
             | CalendarAdjacent { .. }
+            | DraftClears { .. }
             | DetailValid { .. }
             | DetailWindow { .. }
             | EventDetail { .. }
@@ -144,15 +146,15 @@ fn affects_entry(request: &loppi_protocol::Request) -> bool {
 #[tauri::command]
 async fn core_request(
     app: tauri::AppHandle,
-    mut request: loppi_protocol::Request,
+    request: loppi_protocol::Request,
     request_id: Option<uuid::Uuid>,
 ) -> Result<loppi_protocol::Response, String> {
-    if let loppi_protocol::Request::CaptureScreenshot {
-        excluded_window_ids,
-        ..
-    } = &mut request
-    {
-        *excluded_window_ids = vec![entry::screenshot_window(app.clone()).await?];
+    if matches!(
+        request,
+        loppi_protocol::Request::CaptureScreenshot { .. }
+            | loppi_protocol::Request::CaptureDesktopScreenshot { .. }
+    ) {
+        return Err("请从桌面兔子核对截图设置".into());
     }
     if matches!(
         request,
@@ -195,9 +197,55 @@ async fn core_request(
     .map_err(|error| error.to_string())?
 }
 
+#[cfg(target_os = "macos")]
+async fn confirm_cleanup(window: tauri::WebviewWindow, prompt: String) -> Result<bool, String> {
+    use std::ffi::{CString, c_char, c_void};
+    use tokio::sync::oneshot;
+
+    unsafe extern "C" {
+        fn loppi_confirm_cleanup(
+            window: *mut c_void,
+            message: *const c_char,
+            context: *mut c_void,
+            finish: extern "C" fn(*mut c_void, bool),
+        );
+    }
+
+    extern "C" fn finish(context: *mut c_void, confirmed: bool) {
+        // AppKit returns this sender once, on dismissal or failed presentation.
+        let sender = unsafe { Box::from_raw(context.cast::<oneshot::Sender<bool>>()) };
+        let _ = sender.send(confirmed);
+    }
+
+    let message = CString::new(prompt).map_err(|_| "cleanup_invalid: invalid summary")?;
+    let (sender, result) = oneshot::channel::<bool>();
+    let owner = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let Ok(native) = owner.ns_window() else {
+                return;
+            };
+            // The sheet copies the prompt before returning. No nested event
+            // loop or synchronous wait on the main thread while the user reads.
+            unsafe {
+                loppi_confirm_cleanup(
+                    native,
+                    message.as_ptr(),
+                    Box::into_raw(Box::new(sender)).cast(),
+                    finish,
+                );
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    result
+        .await
+        .map_err(|_| "cleanup_cancelled: 无法显示清理确认".into())
+}
+
 #[tauri::command]
 async fn cleanup_request(
-    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    summary: Option<String>,
     request: loppi_protocol::Request,
 ) -> Result<loppi_protocol::Response, String> {
     let (confirmed_all_data, request_id) = match &request {
@@ -210,22 +258,18 @@ async fn cleanup_request(
         } => (*confirmed_all_data, uuid::Uuid::new_v4()),
         _ => return Err("cleanup request required".into()),
     };
-    #[cfg(windows)]
     if confirmed_all_data {
-        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-        let confirmed=tauri::async_runtime::spawn_blocking(move||app.dialog().message("将永久清除选中范围的录音、文字、笔记、截图和相关声纹样例。已经导出或发送给服务商的副本无法从这里撤回。")
-            .title("清除全部数据").kind(MessageDialogKind::Warning).buttons(MessageDialogButtons::OkCancelCustom("清除全部数据".into(),"取消".into())).blocking_show()).await.map_err(|e|e.to_string())?;
-        if !confirmed {
-            return Err("cleanup_cancelled: 已取消清除全部数据".into());
-        }
-    }
-    #[cfg(unix)]
-    if confirmed_all_data {
-        let confirmed = tauri::async_runtime::spawn_blocking(|| {
-            loppi_protocol::platform::command("/usr/bin/osascript")
-                .args(["-e", "display dialog \"将永久清除选中范围的录音、文字、笔记、截图和相关声纹样例。已经导出或发送给服务商的副本无法从这里撤回。\" with title \"清除全部数据\" buttons {\"取消\", \"清除全部数据\"} default button \"取消\" cancel button \"取消\" with icon caution"])
-                .output()
-                .is_ok_and(|result| result.status.success() && String::from_utf8_lossy(&result.stdout).contains("button returned:清除全部数据"))
+        let summary = summary
+            .filter(|s| !s.trim().is_empty() && !s.contains('\0') && s.chars().count() <= 1024)
+            .ok_or("cleanup_invalid: missing confirmation summary")?;
+        let prompt = format!(
+            "{summary}\n\n所选资料将永久移除。清理不会撤回已发送给服务商的内容，也不会删除导出副本。"
+        );
+        #[cfg(target_os = "macos")]
+        let confirmed = window.label() == "main" && confirm_cleanup(window, prompt).await?;
+        #[cfg(windows)]
+        let confirmed = tauri::async_runtime::spawn_blocking(move || {
+            loppi_protocol::platform::confirm_cleanup_summary(&prompt)
         })
         .await
         .map_err(|error| error.to_string())?;
@@ -621,6 +665,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            draft_guard::set_draft_guard,
+            draft_guard::quit_after_drafts,
             updater::update_status,
             updater::check_update,
             updater::install_update,
@@ -651,6 +697,8 @@ pub fn run() {
             entry_layout,
             entry_focus,
             entry_action,
+            entry::entry_screenshot_status,
+            entry::entry_screenshot_result,
             playback_output::playback_output
         ])
         .build(tauri::generate_context!())

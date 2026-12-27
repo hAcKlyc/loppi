@@ -216,7 +216,7 @@ test('transcripts remain visible for both current and historical unorganized mat
       assert.match(html, /历史粗转摘录/);
     }
     const emptyDay=render(state,true,new Date(now-86400000));
-    assert.match(emptyDay, /暂无有效事件/);
+    assert.match(emptyDay, /这一天没有记录/);
     assert.doesNotMatch(emptyDay, /原始摘录|历史粗转摘录/);
   } finally { await server.close(); }
 });
@@ -237,12 +237,40 @@ test('default timeline shows all saved transcripts and preserves the notes-only 
     const html=render(state);
     assert.doesNotMatch(html,/coarse-filter|显示粗转|隐藏粗转/);
     assert.match(html,/create-event/);
-    assert.equal((html.match(/class="event-card /g)||[]).length,7);
+    assert.equal((html.match(/class="event-card /g)||[]).length,8);
     for(const text of ['实时摘录','普通待整理素材','事件摘要','手动范围摘录','事件整理失败','失败原文','部分本地分析失败 · 2 项','本地失败原文','保留的现场笔记']) assert(html.includes(text),text);
     assert.doesNotMatch(html,/命名原文/);
     const paused=render({...state,paused_intent:true});
-    assert.equal((paused.match(/class="event-card /g)||[]).length,7);
+    assert.equal((paused.match(/class="event-card /g)||[]).length,8);
     assert.match(paused,/实时摘录/);
     assert.doesNotMatch(paused,/recording-label|coarse-filter/);
   } finally { await server.close(); }
+});
+
+test('raw-only, mixed, incomplete and text-only days keep truthful counts and playback hints', async () => {
+  const { createServer } = await import('vite');
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const server=await createServer({server:{middlewareMode:true},appType:'custom'});
+  try {
+    const {TimelineView} = await server.ssrLoadModule('/src/TimelineView.tsx');
+    const date=new Date(2026,9,23), start=date.getTime()+9*3600000;
+    const rows=['both','system','microphone'].map((sources,i)=>({...item,preview:null,sources,started_ms:start+i*600000,ended_ms:start+i*600000+300000,processing_state:'raw_audio',has_audio:true}));
+    const render=(items,extra={})=>renderToStaticMarkup(createElement(TimelineView,{date,items,moments:[],gaps:[],recordingState:null,loading:false,hideCoarse:true,...extra}));
+    const raw=render(rows);
+    assert.match(raw,/record-count">3/);
+    assert.equal((raw.match(/class="event-card /g)||[]).length,3);
+    assert.equal((raw.match(/>回听</g)||[]).length,3);
+    const named={...rows[1],id:'e1',title:'讨论',processing_state:'transcribed'};
+    const text={...rows[2],has_audio:false,preview:item.preview,processing_state:'unorganized',audio_coverage:[{source:'microphone',reasons:['cleared_audio'],duration_ms:300000,interval_count:1}]};
+    const mixed=render([...rows.slice(0,2),named,text]);
+    assert.match(mixed,/record-count">4/);assert.match(mixed,/其中 2 段仅原声/);
+    assert.match(mixed,/原声已清理/);assert.match(mixed,/查看转写/);assert.doesNotMatch(mixed,/>回听</);
+    const delayed=render([{...rows[0],processing_state:'moment_only',has_audio:false,has_moments:true},named]);
+    assert.match(delayed,/正在读取现场记录/);assert.match(delayed,/暂无关联录音/);
+    const uncertain=render([{...text,has_audio:undefined,audio_coverage:[],preview:null}]);
+    assert.match(uncertain,/查看详情/);assert.doesNotMatch(uncertain,/已保留原声|>回听</);
+    const stale=render([named],{loadError:'temporary'});
+    assert.match(stale,/未更新/);assert.match(stale,/讨论/);
+  } finally {await server.close();}
 });

@@ -1867,71 +1867,61 @@ pub fn timeline(db: &Connection, start: i64, end: i64) -> Result<Vec<TimelineIte
         .map_err(|error| error.to_string())?;
     let manual_ranges = visible_manual_ranges(db, start, end)?;
     let mut output = Vec::new();
-    let mut uncovered = Vec::new();
-    for (source, bit) in [("microphone", 1), ("system", 2)] {
-        let bounds: (Option<i64>, Option<i64>) = db
-            .query_row(
-                "SELECT min(started_ms),max(ended_ms) FROM (
-              SELECT started_ms,ended_ms FROM audio_blocks
-                WHERE source=?3 AND media_path IS NOT NULL AND started_ms < ?2 AND ended_ms > ?1
-              UNION ALL SELECT started_ms,ended_ms FROM coarse_segments
-                WHERE source=?3 AND started_ms < ?2 AND ended_ms > ?1)",
-                params![start, end, source],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+    // Sweep real half-open spans. Touching blocks coalesce, but an actual
+    // pause must not fill the other source's track or absorb a standalone note.
+    // The last two counters subtract only the sources owned by named events.
+    let mut edges = std::collections::BTreeMap::<i64, [i32; 4]>::new();
+    let mut span = |a: i64, b: i64, index: usize| {
+        let (a, b) = (a.max(start), b.min(end));
+        if a < b {
+            edges.entry(a).or_default()[index] += 1;
+            edges.entry(b).or_default()[index] -= 1;
+        }
+    };
+    let mut material = db
+        .prepare(
+            "SELECT started_ms,ended_ms FROM audio_blocks
+              WHERE source=?3 AND media_path IS NOT NULL AND started_ms < ?2 AND ended_ms > ?1
+             UNION ALL SELECT started_ms,ended_ms FROM coarse_segments
+              WHERE source=?3 AND started_ms < ?2 AND ended_ms > ?1",
+        )
+        .map_err(|e| e.to_string())?;
+    for (index, source) in ["microphone", "system"].into_iter().enumerate() {
+        let bit = 1 << index;
+        let rows = material
+            .query_map(params![start, end, source], |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(|e| e.to_string())?;
-        let mut first = bounds.0;
-        let mut last = bounds.1;
+        for row in rows {
+            let (a, b) = row.map_err(|e| e.to_string())?;
+            span(a, b, index);
+        }
         for (_, a, b, mask, _) in &manual_ranges {
             if mask & bit != 0 {
-                first = Some(first.map_or(*a, |value| value.min(*a)));
-                last = Some(last.map_or(*b, |value| value.max(*b)));
+                span(*a, *b, index);
             }
         }
-        let (Some(first), Some(last)) = (first, last) else {
-            continue;
-        };
-        let first = first.max(start);
-        let last = last.min(end);
-        let mut cursor = first;
         for (_, a, b, _, _, mask, _) in &events {
-            if mask & bit == 0 || *b <= cursor || *a >= last {
-                continue;
+            if mask & bit != 0 {
+                span(*a, *b, index + 2);
             }
-            let a = (*a).max(first);
-            let b = (*b).min(last);
-            if a > cursor {
-                uncovered.push((cursor, a, bit));
-            }
-            cursor = cursor.max(b);
-        }
-        if cursor < last {
-            uncovered.push((cursor, last, bit));
         }
     }
-    let mut points: Vec<i64> = uncovered.iter().flat_map(|(a, b, _)| [*a, *b]).collect();
-    points.sort_unstable();
-    points.dedup();
     let mut merged: Vec<(i64, i64, i64)> = Vec::new();
-    for pair in points.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if b <= a {
-            continue;
-        }
-        let mask = uncovered
-            .iter()
-            .filter(|(s, e, _)| *s < b && *e > a)
-            .fold(0, |m, (_, _, bit)| m | bit);
-        if mask == 0 {
-            continue;
-        }
-        if let Some(last) = merged.last_mut() {
-            if last.1 == a && last.2 == mask {
-                last.1 = b;
-                continue;
+    let mut active = [0; 4];
+    let mut cursor = start;
+    for (at, delta) in edges {
+        let mask = i64::from(active[0] > 0 && active[2] == 0)
+            | (i64::from(active[1] > 0 && active[3] == 0) << 1);
+        if mask != 0 {
+            match merged.last_mut() {
+                Some(last) if last.1 == cursor && last.2 == mask => last.1 = at,
+                _ => merged.push((cursor, at, mask)),
             }
         }
-        merged.push((a, b, mask));
+        for (count, change) in active.iter_mut().zip(delta) {
+            *count += change;
+        }
+        cursor = at;
     }
     let mut projected: Vec<(i64, i64, i64, Option<String>)> = Vec::new();
     for (a, b, mask) in merged {
@@ -2021,6 +2011,8 @@ pub fn timeline(db: &Connection, start: i64, end: i64) -> Result<Vec<TimelineIte
                 mask,
             )?,
             fit_state: Some(event_fit_state(db, &id)?),
+            has_moments: false,
+            has_audio: Some(retained_audio(db, a.max(start), b.min(end), mask)?),
             audio_coverage: audio_coverage(db, a, b, mask)?,
             processing_state: event_state(db, &id, &asr_version(mask, a, b))?,
             transcription: transcription_progress(
@@ -2061,10 +2053,15 @@ pub fn timeline(db: &Connection, start: i64, end: i64) -> Result<Vec<TimelineIte
     let mut moment_gaps: std::collections::BTreeMap<(i64, i64), (i64, i64)> =
         std::collections::BTreeMap::new();
     for anchor in anchors {
-        if output
-            .iter()
-            .any(|item| item.started_ms <= anchor && item.ended_ms > anchor)
+        let mut attached = false;
+        for item in output
+            .iter_mut()
+            .filter(|item| item.started_ms <= anchor && item.ended_ms > anchor)
         {
+            item.has_moments = true;
+            attached = true;
+        }
+        if attached {
             continue;
         }
         let left = output
@@ -2086,7 +2083,9 @@ pub fn timeline(db: &Connection, start: i64, end: i64) -> Result<Vec<TimelineIte
     for (_, (first, last)) in moment_gaps {
         // A mark can precede the next sealed audio block. Keep that point in
         // its actual material-free gap; it must not widen or merge audio.
-        output.push(unorganized(db, first, (last + 1).min(end), 3)?);
+        let mut item = unorganized(db, first, (last + 1).min(end), 3)?;
+        item.has_moments = true;
+        output.push(item);
     }
     for item in output.iter_mut().filter(|item| item.id.is_none()) {
         let mask = match item.sources {
@@ -2217,12 +2216,13 @@ pub(crate) const RANGE_AUDIO_EXISTS: &str =
 		 AND started_ms<?2 AND ended_ms>?1 AND
 		 source IN (CASE WHEN ?3&1!=0 THEN 'microphone' END, CASE WHEN ?3&2!=0 THEN 'system' END))";
 
+fn retained_audio(db: &Connection, start: i64, end: i64, mask: i64) -> Result<bool, String> {
+    db.query_row(RANGE_AUDIO_EXISTS, params![start, end, mask], |row| row.get(0))
+        .map_err(|error| error.to_string())
+}
+
 fn unorganized(db: &Connection, start: i64, end: i64, mask: i64) -> Result<TimelineItem, String> {
-    let has_audio: bool = db
-        .query_row(RANGE_AUDIO_EXISTS, params![start, end, mask], |row| {
-            row.get(0)
-        })
-        .map_err(|error| error.to_string())?;
+    let has_audio = retained_audio(db, start, end, mask)?;
     let has_sound: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM audio_blocks WHERE speech_active=1 AND retention_decision!='all_data'
          AND started_ms<?2 AND ended_ms>?1 AND
@@ -2278,6 +2278,8 @@ fn unorganized(db: &Connection, start: i64, end: i64, mask: i64) -> Result<Timel
         fit_state: None,
         transcription: None,
         audio_coverage: audio_coverage(db, start, end, mask)?,
+        has_moments: false,
+        has_audio: Some(has_audio),
         processing_state: if !has_sound {
             if has_audio {
                 "raw_audio"
@@ -2285,7 +2287,7 @@ fn unorganized(db: &Connection, start: i64, end: i64, mask: i64) -> Result<Timel
                 "moment_only"
             }
         } else {
-            status.as_ref().map_or("pending_fit", |(state, error)| {
+            status.as_ref().map_or("unorganized", |(state, error)| {
                 candidate_status(state, error.as_deref())
             })
         }
@@ -2425,6 +2427,8 @@ fn event_metadata(db: &Connection, id: Uuid) -> Result<TimelineItem, String> {
         local_analysis_failures: asr::local_analysis_failures(db, start, end, mask)?,
         fit_state: Some(event_fit_state(db, &id.to_string())?),
         audio_coverage: audio_coverage(db, start, end, mask)?,
+        has_moments: false,
+        has_audio: Some(retained_audio(db, start, end, mask)?),
         processing_state: event_state(db, &id.to_string(), &version)?,
         transcription: transcription_progress(db, "event", &id.to_string(), &version, true)?,
         manual_asr_state: None,
@@ -7640,7 +7644,7 @@ mod tests {
             mark_recording_items(&db, &mut items, &[AudioSource::Microphone], 10_000).unwrap();
             items
         };
-        let before = serde_json::to_value(projection()).unwrap();
+        let mut before = projection();
         // Includes an early point, two points beyond the sealed tail and a
         // point already covered by audio. Only real material-free gaps group.
         for anchor in [500, 9_500, 9_600, 4_000] {
@@ -7655,13 +7659,19 @@ mod tests {
             .iter()
             .filter(|item| item.processing_state != "moment_only")
             .collect();
-        assert_eq!(serde_json::to_value(audio).unwrap(), before);
+        // The day list may now advertise a moment before its detail is loaded.
+        // Nothing about the underlying intervals, content or sources may move.
+        for item in &mut before {
+            item.has_moments = item.started_ms <= 4_000 && item.ended_ms > 4_000;
+        }
+        assert_eq!(serde_json::to_value(audio).unwrap(), serde_json::to_value(before).unwrap());
         let points: Vec<_> = after
             .iter()
             .filter(|item| item.processing_state == "moment_only")
             .collect();
         assert_eq!(points.len(), 2);
         assert!(points.iter().all(|item| item.recording_sources.is_empty()));
+        assert!(points.iter().all(|item| item.has_moments && item.has_audio == Some(false)));
         assert!(
             points
                 .iter()
@@ -7689,7 +7699,57 @@ mod tests {
         let items = timeline(&db, 0, 10_000).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].processing_state, "raw_audio");
+        assert_eq!(items[0].has_audio, Some(true));
+        assert!(!retained_audio(&db, 1_000, 6_000, 2).unwrap());
+        assert!(!retained_audio(&db, 6_000, 7_000, 3).unwrap());
+        assert!(retained_audio(&db, 5_999, 7_000, 3).unwrap());
         assert_eq!(items[0].sources, EventSources::Microphone);
+    }
+
+    #[test]
+    fn timeline_keeps_separate_recordings_and_notes_in_real_pauses() {
+        let db = db();
+        for (id, a, b) in [("one", 0, 300), ("two", 600, 900), ("three", 1200, 1500)] {
+            media(&db, id, a * 1000, b * 1000);
+        }
+        let spans = |rows: &[TimelineItem]| rows.iter().rev()
+            .filter(|r| r.has_audio == Some(true))
+            .map(|r| (r.started_ms, r.ended_ms, r.sources))
+            .collect::<Vec<_>>();
+        use EventSources::{Both, Microphone, System};
+        assert_eq!(spans(&timeline(&db, 0, 2_000_000).unwrap()), vec![
+            (0,300_000,Microphone),(600_000,900_000,Microphone),(1_200_000,1_500_000,Microphone)
+        ]);
+        media(&db, "sys", 0, 300_000);
+        db.execute("UPDATE audio_blocks SET source='system' WHERE id IN ('sys','two')", []).unwrap();
+        db.execute("INSERT INTO moments(id,kind,anchor_ms,created_ms) VALUES(?1,'mark',400000,400000)",
+            params![Uuid::new_v4().to_string()]).unwrap();
+        let items = timeline(&db, 0, 2_000_000).unwrap();
+        assert_eq!(spans(&items), vec![
+            (0,300_000,Both),(600_000,900_000,System),(1_200_000,1_500_000,Microphone)
+        ]);
+        assert_eq!(items.len(), 4);
+        assert!(items.iter().any(|i| i.started_ms == 400_000 && i.processing_state == "moment_only"));
+    }
+
+    #[test]
+    fn timeline_retention_does_not_infer_audio_from_text_or_gaps() {
+        let db = db();
+        media(&db, "mic", 1_000, 10_000);
+        media(&db, "sys", 3_000, 6_000);
+        db.execute("UPDATE audio_blocks SET source='system' WHERE id='sys'", []).unwrap();
+        let items = timeline(&db, 0, 20_000).unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().all(|item| item.has_audio == Some(true) && !item.has_moments));
+        assert_eq!(items[1].sources, EventSources::Both);
+        coarse(&db, "speech", 1_000, 2_000, "转写保留");
+        db.execute("UPDATE audio_blocks SET media_path=NULL", []).unwrap();
+        db.execute("INSERT INTO clear_ranges VALUES('clear',1000,10000,3,'raw_audio',11000)", []).unwrap();
+        let items = timeline(&db, 0, 20_000).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].has_audio, Some(false));
+        assert_eq!(items[0].preview.as_ref().unwrap().text, "转写保留");
+        assert!(items[0].audio_coverage[0].reasons.iter().any(|r| r == "cleared_audio"));
     }
 
     #[test]

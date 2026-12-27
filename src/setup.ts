@@ -112,7 +112,14 @@ export async function confirmCloud(
 		pending: boolean;
 		response: CoreResponse | null;
 	}>({ type: "cloud_configuration_receipt", provider, request_id });
+	if (result.type !== "cloud_configuration_receipt")
+		throw new Error("验证结果待确认");
 	if (result.response) {
+		if (
+			result.response.id !== request_id ||
+			!["cloud_status", "error"].includes(result.response.type)
+		)
+			throw new Error("验证结果待确认");
 		cloudOperations.delete(provider);
 		if (result.response.type === "error")
 			throw new Error(`${result.response.code}: ${result.response.message}`);
