@@ -80,6 +80,18 @@ import { useWorkflowRequestId, workflow } from "./workflow-api";
 
 const PAGE_SIZE = 30;
 
+function correctionHit(
+	sentence: NonNullable<DetailDraft["sentence"]>,
+): DetailHit {
+	return {
+		kind: "precise",
+		item_id: sentence.id,
+		source: sentence.source === "both" ? null : sentence.source,
+		started_ms: sentence.start,
+		ended_ms: sentence.end,
+	};
+}
+
 type Props = {
 	cleanupGeneration?: number;
 	cleanupKey?: string;
@@ -380,14 +392,7 @@ function ActiveDetail({
 	const restoreEdit = useRef(restore?.editing ?? entrySentence?.id);
 	const readHit = useMemo<DetailHit | undefined>(() => {
 		if (restore) return restore.readHit;
-		if (!entrySentence) return hit;
-		return {
-			kind: "precise",
-			item_id: entrySentence.id,
-			source: entrySentence.source === "both" ? null : entrySentence.source,
-			started_ms: entrySentence.start,
-			ended_ms: entrySentence.end,
-		};
+		return entrySentence ? correctionHit(entrySentence) : hit;
 	}, [restore, entrySentence, hit]);
 	const transcriptRef = useRef<HTMLDivElement>(null);
 	const [more, setMore] = useState<TranscriptMore>({
@@ -506,7 +511,7 @@ function ActiveDetail({
 			paging = false,
 			refresh = false,
 			direction: Direction = "after",
-			seekAt?: number | "start",
+			seekAt?: number | "start" | DetailHit,
 		): Promise<void> {
 			if (
 				refresh &&
@@ -562,9 +567,11 @@ function ActiveDetail({
 				const target =
 					seek === "start"
 						? undefined
-						: seek !== undefined
-							? { at_ms: entryTime(current, seek) }
-							: (visibleTarget ?? prior?.target ?? at);
+						: typeof seek === "object"
+							? { at_ms: entryTime(current, seek.started_ms), hit: seek }
+							: seek !== undefined
+								? { at_ms: entryTime(current, seek) }
+								: (visibleTarget ?? prior?.target ?? at);
 				if (target) {
 					const readPage = () =>
 						readWindow(
@@ -720,7 +727,11 @@ function ActiveDetail({
 				// validation. Playback can move while a note's seek is still pending.
 				if (nextReading) {
 					scrollAnchor.current =
-						seek === undefined ? visibleRow(transcriptRef.current) : null;
+						typeof seek === "object"
+							? { id: seek.item_id, top: 0, targetInView: true }
+							: seek === undefined
+								? visibleRow(transcriptRef.current)
+								: null;
 					if (pendingMoment.current !== undefined) {
 						initialScroll.current = pendingMoment.current;
 						pendingMoment.current = undefined;
@@ -1428,6 +1439,23 @@ function ActiveDetail({
 					: bestSegments(detail, more),
 		[transcriptSource, detail, more, reading],
 	);
+	// The saved reading row and the active correction may be many pages apart.
+	// A missing row is only a conflict after an explicit lookup of that sentence.
+	const editorLoaded =
+		editing !== null && segments.some((s) => s.id === editing);
+	const unloadedCorrection =
+		detailReady &&
+		!editorLoaded &&
+		transcriptSource === "best" &&
+		draftForEdit &&
+		!draftHidden(draftForEdit)
+			? draftForEdit.sentence
+			: undefined;
+	const correctionMissing =
+		unloadedCorrection &&
+		reading?.target.hit?.kind === "precise" &&
+		reading.target.hit.item_id === unloadedCorrection.id &&
+		(reading.status === "replaced" || reading.status === "cleared");
 	useEffect(() => {
 		const sentinel = moreRef.current;
 		const list = transcriptRef.current;
@@ -1438,7 +1466,7 @@ function ActiveDetail({
 			pageError ||
 			detailError ||
 			tab !== "transcript" ||
-			editing !== null ||
+			editorLoaded ||
 			assigning !== null ||
 			!sentinel ||
 			!list
@@ -1460,7 +1488,7 @@ function ActiveDetail({
 		pageError,
 		detailError,
 		tab,
-		editing,
+		editorLoaded,
 		assigning,
 		load,
 	]);
@@ -2257,6 +2285,25 @@ function ActiveDetail({
 							)}
 							{tab === "transcript" && (
 								<div className="transcript-toolbar">
+									{unloadedCorrection && !correctionMissing && (
+										<Button
+											type="button"
+											tone="quiet"
+											disabled={busy || loadingPage || !!assigning}
+											onClick={() => {
+												pendingMoment.current = undefined;
+												void load(
+													0,
+													false,
+													false,
+													"after",
+													correctionHit(unloadedCorrection),
+												);
+											}}
+										>
+											定位到修正句
+										</Button>
+									)}
 									{detail.coarse_segments.length > 0 &&
 										detail.precise_segments.length > 0 && (
 											<Button
@@ -2343,7 +2390,7 @@ function ActiveDetail({
 										<Button
 											type="button"
 											tone="quiet"
-											disabled={loadingPage || !!editing || !!assigning}
+											disabled={loadingPage || editorLoaded || !!assigning}
 											onClick={() => void load(0, true, false, "before")}
 										>
 											加载更早的文字
@@ -2351,30 +2398,25 @@ function ActiveDetail({
 									)}
 								</div>
 							)}
-							{detailReady &&
-								editing &&
-								draftForEdit &&
-								!draftHidden(draftForEdit) &&
-								transcriptSource === "best" &&
-								!segments.some((s) => s.id === editing) && (
-									<div className="draft-status">
-										原句已变化。请复制草稿后重新核对。
-										<textarea
-											readOnly
-											aria-label="原句已变化的修正草稿"
-											value={draftForEdit.value}
-										/>
-										<Button
-											tone="quiet"
-											onClick={() => {
-												forgetDraft(draftForEdit);
-												setEditing(null);
-											}}
-										>
-											放弃修改
-										</Button>
-									</div>
-								)}
+							{correctionMissing && draftForEdit && (
+								<div className="draft-status">
+									原句已变化。请复制草稿后重新核对。
+									<textarea
+										readOnly
+										aria-label="原句已变化的修正草稿"
+										value={draftForEdit.value}
+									/>
+									<Button
+										tone="quiet"
+										onClick={() => {
+											forgetDraft(draftForEdit);
+											setEditing(null);
+										}}
+									>
+										放弃修改
+									</Button>
+								</div>
+							)}
 							{detailReady && segments.length === 0 && !hasMore && (
 								<div className="detail-empty">
 									<strong>还没有转录文字</strong>

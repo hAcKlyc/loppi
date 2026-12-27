@@ -115,6 +115,7 @@ if(surface){
     }
     if(t==='status')return reply({state});
     if(t==='timeline')return reply({items:[],gaps:[]});
+    if(t==='draft_clears')return reply({generation:0,ranges:[]});
     if(t==='calendar_days')return reply({days:[]});
     if(t==='calendar_adjacent')return reply({older_ms:null,newer_ms:null});
     if(t==='models')return reply({state:{phase:'ready',speaker_phase:'ready',progress_percent:100}});
