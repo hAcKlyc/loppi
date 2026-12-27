@@ -1022,6 +1022,50 @@ fn enrollment_preparation_keeps_the_request_after_an_evidence_read_failure() {
 }
 
 #[test]
+fn enrollment_reuses_segment_queries_but_reads_current_evidence() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (mut db, _, segments) = fixture(&[("A", 0, 1800), ("A", 2000, 3800)]);
+    let p = person(&mut db);
+    let tx = db.transaction().unwrap();
+    bind_speaker(&tx, segments[0].id, p, true, 71_000).unwrap();
+    tx.commit().unwrap();
+
+    // SQLite authorizes column reads when compiling a statement, including
+    // automatic recompilation of a prepared statement after binding new IDs.
+    db.flush_prepared_statement_cache();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&reads);
+    db.authorizer(Some(move |context: AuthContext<'_>| {
+        if let AuthAction::Read {
+            table_name: "precise_segments" | "voice_observation_quality",
+            ..
+        } = context.action
+        {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        Authorization::Allow
+    }))
+    .unwrap();
+    let before = prepare_request(&db).unwrap().unwrap();
+    assert!(reads.load(Ordering::Relaxed) > 0);
+    db.execute(
+        "UPDATE precise_segments SET ended_ms=ended_ms-100 WHERE id=?1",
+        [segments[1].id.to_string()],
+    )
+    .unwrap();
+    reads.store(0, Ordering::Relaxed);
+    let after = prepare_request(&db).unwrap().unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        after.candidates[0].0.parts[1].end,
+        before.candidates[0].0.parts[1].end - 100
+    );
+}
+
+#[test]
 #[ignore = "wall-clock fixture run separately by the required verification suite"]
 fn long_scene_preparation_fits_the_background_read_budget() {
     let utterances: Vec<_> = (0..1000).map(|i| ("A", i * 50, i * 50 + 8)).collect();

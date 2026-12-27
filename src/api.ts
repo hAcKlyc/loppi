@@ -12,6 +12,7 @@ const errorLabels: Record<string, string> = {
 	range_invalid: "请选择有效的精转时间和声音来源",
 	invalid_time_range: "请选择有效的时间范围",
 	invalid_calendar_range: "请选择有效的日期范围",
+	detail_window_changed: "记录范围已变化，请重新定位",
 	invalid_transcript_page: "转录分页参数无效，请重新打开详情",
 	event_not_found: "事件已删除，请返回时间线重新选择",
 	query_timeout: "记录查询超时，请稍后重试",
@@ -192,7 +193,23 @@ export type AttentionKind =
 	| "setup"
 	| "models";
 
+export interface SourceProgress {
+	stage:
+		| "idle"
+		| "connecting"
+		| "buffering"
+		| "saved"
+		| "indexing"
+		| "no_samples"
+		| "save_stalled"
+		| "permission_denied";
+	saved_until_ms: number | null;
+	confirmed_until_ms: number | null;
+	active_without_progress_ms: number;
+}
+
 export interface ServiceState {
+	cleanup_generation?: number;
 	recording_schedule: RecordingSchedule;
 	revision: number;
 	enabled_intent: boolean;
@@ -206,8 +223,24 @@ export interface ServiceState {
 		recycle_audio: boolean;
 		disk_space_known: boolean;
 		can_recycle: boolean | null;
+		recycling_phase?:
+			| "scanning"
+			| "ready"
+			| "busy"
+			| "deleting"
+			| "protected"
+			| "unavailable"
+			| "failed"
+			| "delete_failed"
+			| "stale"
+			| null;
+		recycling_observed_ms?: number | null;
+		recycling_stalled?: boolean;
+		last_released_ms?: number | null;
+		last_released_bytes?: number;
 		pending_recycle_bytes: number;
 		recycle_delete_failed: boolean;
+		recycle_delete_denied?: boolean;
 		last_recycled: {
 			started_ms: number;
 			ended_ms: number;
@@ -222,6 +255,8 @@ export interface ServiceState {
 	storage_warning: boolean;
 	microphone_enabled: boolean;
 	system_enabled: boolean;
+	microphone_progress?: SourceProgress;
+	system_progress?: SourceProgress;
 	microphone_recording: boolean;
 	system_recording: boolean;
 	microphone_phase:
@@ -381,6 +416,18 @@ export interface ReviewItem {
 }
 
 export interface CloudQueue {
+	checking?: boolean;
+	progress?: {
+		revision: number;
+		in_flight: boolean;
+		saving: boolean;
+		local_saving: boolean;
+		ready: number;
+		oldest_wait_ms: number | null;
+		waiting_input: number;
+		deferred: number;
+		cooldown_ms: number;
+	};
 	provider: CloudProvider;
 	configured: boolean;
 	paused: boolean;

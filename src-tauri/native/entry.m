@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
+#import <CoreServices/CoreServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
 #include <stdint.h>
@@ -363,6 +364,34 @@ static BOOL hitRegion(LoppiEntryGeometry g, NSInteger mode, NSInteger view, BOOL
 }
 @end
 
+// AppKit's terminate: skips Tao's cancellable ExitRequested. Cancel only
+// ordinary quits, then let the same asynchronous coordinator exit via stop:.
+// Keep system session termination on the bounded native drain path.
+static __weak LoppiEntry *quitOwner;
+static NSApplicationTerminateReply routeQuit(LoppiEntry *owner, NSAppleEventDescriptor *event) {
+  if (!owner.callback || (event.eventID == kAEQuitApplication &&
+      ([event paramDescriptorForKeyword:kAEQuitReason] || [event attributeDescriptorForKeyword:kAEQuitReason])))
+    return NSTerminateNow;
+  dispatch_async(dispatch_get_main_queue(), ^{ [owner notify:15 value:0]; });
+  return NSTerminateCancel;
+}
+static NSApplicationTerminateReply shouldTerminate(id delegate, SEL cmd, NSApplication *sender) {
+  (void)delegate; (void)cmd; (void)sender;
+  return routeQuit(quitOwner, NSAppleEventManager.sharedAppleEventManager.currentAppleEvent);
+}
+static void installQuitHandler(LoppiEntry *owner) {
+  // Only add a missing optional method on our own Tao delegate. Never replace
+  // an existing handler or change any AppKit class.
+  Class cls=NSClassFromString(@"TaoAppDelegateParent");
+  if (!cls || object_getClass(NSApp.delegate)!=cls) return;
+  SEL sel=@selector(applicationShouldTerminate:);
+  if (!class_getInstanceMethod(cls, sel)) {
+    struct objc_method_description desc=protocol_getMethodDescription(@protocol(NSApplicationDelegate),sel,NO,YES);
+    if (desc.types) class_addMethod(cls,sel,(IMP)shouldTerminate,desc.types);
+  }
+  if (class_getMethodImplementation(cls,sel)==(IMP)shouldTerminate) quitOwner=owner;
+}
+
 static LoppiEntry *entry(void *window) { return objc_getAssociatedObject((__bridge NSWindow *)window,LoppiEntryKey); }
 void loppi_entry_install(void *window,LoppiEntryEvent callback) {
   NSWindow *w=(__bridge NSWindow *)window;
@@ -373,6 +402,7 @@ void loppi_entry_install(void *window,LoppiEntryEvent callback) {
   w.acceptsMouseMovedEvents=YES;
   w.excludedFromWindowsMenu=!NSApp.isActive;
   if(NSApp.isActive) { w.collectionBehavior=(w.collectionBehavior & ~NSWindowCollectionBehaviorIgnoresCycle)|NSWindowCollectionBehaviorParticipatesInCycle; [NSApp addWindowsItem:w title:w.title filename:NO]; }
+  installQuitHandler(e);
   [e install]; [e notify:4 value:NSApp.isActive];
 }
 LoppiEntryGeometry loppi_entry_layout(void *window,int mode,int view,int feedback,int detail,int suppress,uint64_t generation) {
@@ -422,6 +452,7 @@ void loppi_entry_dispose(void *window) {
     context.duration=0;
     [[e.window animator] setFrame:e.window.frame display:NO];
   } completionHandler:nil];
+  if (quitOwner==e) quitOwner=nil;
   [e dispose]; objc_setAssociatedObject((__bridge NSWindow *)window,LoppiEntryKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 

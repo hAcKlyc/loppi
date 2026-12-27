@@ -55,6 +55,8 @@ const series = { requests: 2, count: 2, input_tokens: 1200, output_tokens: 80, c
 const precise = { id: 'new-segment', source: 'microphone', started_ms: 1000, ended_ms: 5000, text: '合成候选句段' };
 const requests = [];
 let cloudReadMode = 'ready';
+let queueConflict = null;
+let delayedQueueReply = null;
 let cloudReleases = [];
 let partialTasks = [], partialReviews = [];
 let timelineItems = [];
@@ -118,6 +120,11 @@ mockIPC((command, args) => {
     };
     if (holdWorkflowWrite) return new Promise(resolve => { releaseWorkflowWrite = () => resolve(finish()); });
     return finish();
+  }
+  if (r.type === 'set_cloud_paused' && delayedQueueReply) return delayedQueueReply;
+  if (r.type === 'set_cloud_paused' && queueConflict) {
+    queues[0] = queueConflict;
+    return { type: 'error', code: 'cloud_revision_conflict', message: 'stale intent' };
   }
   if (r.type === 'cloud_status') {
     if (cloudReadMode === 'failure') throw Error('合成队列读取失败');
@@ -271,10 +278,67 @@ test('recognition settings navigation uses existing pages, focuses the service r
       assert.equal(document.activeElement.dataset.cloudProvider, 'llm');
     });
 
+    await t.test('a stale queue action only confirms a usable resume or a persisted pause', async () => {
+      const blocked = { ...baseQueue, blocked_reason: 'provider_http_402', progress: { revision: 1, oldest_wait_ms: null } };
+      try {
+        for (const [name, next, paused, expected] of [
+          ['blocked', blocked, false, '队列仍受阻，请查看服务提示'],
+          ['unconfigured', { ...baseQueue, configured: false }, false, '服务尚未配置，请检查服务设置'],
+          ['resumed', baseQueue, false, '队列已继续'],
+          ['paused', { ...blocked, paused: true }, true, '队列已暂停'],
+        ]) {
+          queues[0] = blocked;
+          queueConflict = { ...next, progress: { revision: 3, oldest_wait_ms: null } };
+          await settle(() => root.render(h(App, { key: `queue-conflict-${name}` })));
+          await click(select('智能分析'));
+          const before = requests.length;
+          const card = document.querySelector('.recognition-card');
+          await click(card.querySelector(paused ? '[role=switch]' : '.queue-blocked button'));
+          assert.equal(document.querySelector('.toast')?.textContent, expected, name);
+          const actions = requests.slice(before).filter(r => r.type === 'set_cloud_paused');
+          assert.deepEqual(actions, [{ type: 'set_cloud_paused', provider: 'llm', paused, expected_revision: 1 }]);
+          assert(requests.slice(before).some(r => r.type === 'cloud_status'));
+          assert.equal(card.querySelector('[role=switch]').disabled, !next.configured);
+        }
+      } finally {
+        queues[0] = baseQueue;
+        queueConflict = null;
+      }
+    });
+
+    await t.test('a delayed pause receipt cannot announce success after a newer resume', async () => {
+      const snapshot = (revision, paused) => ({ ...baseQueue, paused, pending: revision, progress: { revision, oldest_wait_ms: null } });
+      const { promise, resolve } = Promise.withResolvers();
+      try {
+        queues[0] = snapshot(10, false);
+        delayedQueueReply = promise;
+        await settle(() => root.render(h(App, { key: 'delayed-pause' })));
+        await click(select('智能分析'));
+        const card = document.querySelector('.recognition-card');
+        const control = card.querySelector('[role=switch]');
+        const before = requests.length;
+        await click(control);
+        // Core took the pause at revision 11. A CLI resume reaches the UI first.
+        queues[0] = snapshot(12, false);
+        await settle(() => window.dispatchEvent(new Event('focus')));
+        assert.equal(card.querySelector('.queue-counts span').firstChild.textContent, '12');
+        await settle(() => resolve({ type: 'cloud_status', queues: [snapshot(11, true), queues[1]] }));
+        assert.equal(control.getAttribute('aria-checked'), 'true');
+        assert.equal(control.disabled, false);
+        assert.equal(document.querySelector('.toast')?.textContent, '队列状态已更新，请查看当前状态');
+        assert.deepEqual(requests.slice(before).filter(r => r.type === 'set_cloud_paused'),
+          [{ type: 'set_cloud_paused', provider: 'llm', paused: true, expected_revision: 10 }]);
+      } finally {
+        queues[0] = baseQueue;
+        delayedQueueReply = null;
+      }
+    });
+
     await t.test('necessary warnings, counts and original pause requests survive every card state', async () => {
       for (const provider of ['llm', 'asr']) {
         for (const [changes, warning] of [
           [{}, null], [{ paused: true }, null], [{ configured: false }, '尚未配置'],
+          [{ blocked_reason: 'provider_http_402', paused: false }, '余额不足'],
           [{ blocked_reason: 'provider_http_402', paused: true }, '余额不足'], [{ blocked_reason: 'future_block' }, '处理受阻'],
         ]) {
           const queue = { ...baseQueue, provider, ...changes };
@@ -288,14 +352,21 @@ test('recognition settings navigation uses existing pages, focuses the service r
           assert.equal(card.querySelector('.queue-blocked')?.textContent.includes(warning) ?? null, warning ? true : null);
           assert.deepEqual([...card.querySelectorAll('.queue-counts span')].map(element => element.firstChild.textContent), ['72', '2', '3']);
           const control = card.querySelector('[role=switch]');
-          assert.equal(control.getAttribute('aria-checked'), String(queue.configured && !queue.paused && !queue.blocked_reason));
+          assert.equal(control.getAttribute('aria-checked'), String(queue.configured && !queue.paused));
           assert.equal(control.disabled, !queue.configured);
+          const recover = card.querySelector('.queue-blocked button');
+          assert.equal(Boolean(recover), Boolean(queue.blocked_reason && queue.configured && !queue.paused));
+          if (recover) {
+            assert.equal(recover.textContent,'恢复处理');
+            await click(recover);
+            assert.deepEqual(mutations.splice(0), [{type:'set_cloud_paused',provider,paused:false}]);
+          }
           await click(select(`${recognitionServices[provider].title}设置`));
           assert.deepEqual(locations, [provider]);
           assert.equal(mutations.length, 0);
           if (queue.configured) {
             await click(control);
-            assert.deepEqual(mutations, [{ type: 'set_cloud_paused', provider, paused: !queue.paused && !queue.blocked_reason }]);
+            assert.deepEqual(mutations, [{ type: 'set_cloud_paused', provider, paused: !queue.paused }]);
           }
         }
       }

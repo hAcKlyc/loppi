@@ -776,3 +776,222 @@ fn vocabulary_entities_resolve_across_days_and_disabled_injection() {
         }
     }
 }
+
+/// R10, synthetic files and real SQLite read leases. The measured interval
+/// includes pool acquisition, the entire projection and JSON budget checks.
+#[test]
+#[ignore = "release benchmark: 300,000 blocks and 615 read snapshots"]
+fn list_history_scale() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut store = crate::Store::new(Connection::open(&path).unwrap()).unwrap();
+    let count = 300_000_i64;
+    let end = 1_790_000_000_000_i64;
+    let from = end - count * 5000;
+    let tx = store.db.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO recording_sessions VALUES('s','microphone',?1,?2,?2,'closed')",
+        params![from, end],
+    )
+    .unwrap();
+    {
+        let mut block = tx.prepare("INSERT INTO audio_blocks (id,session_id,source,started_ms,ended_ms,sample_start,frames,bytes,media_path,retention_decision,analysis_state,speech_active) VALUES(?1,'s','microphone',?2,?2+5000,?3,240000,30000,?4,'retain_speech_v2','complete',1)").unwrap();
+        let mut job = tx.prepare("INSERT INTO coarse_jobs(id,block_id,session_id,source,start_sample,end_sample,started_ms,ended_ms,state) VALUES(?1,?2,'s','microphone',?3,?4,?5,?6,'complete')").unwrap();
+        let mut segment = tx.prepare("INSERT INTO coarse_segments VALUES (?1,?2,'s','microphone',?3,?4,'项目周会，研发进度同步 planning','fixture')").unwrap();
+        for i in 0..count {
+            let id = Uuid::from_u128((i + 1) as u128).to_string();
+            let t = from + i * 5000;
+            block
+                .execute(params![
+                    id,
+                    t,
+                    i * 240000,
+                    format!("media/microphone/{id}.opus")
+                ])
+                .unwrap();
+            if i % 4 == 3 {
+                let sid = Uuid::from_u128((count + i + 1) as u128).to_string();
+                job.execute(params![
+                    sid,
+                    id,
+                    (i - 3) * 80000,
+                    (i + 1) * 80000,
+                    t - 15000,
+                    t + 5000
+                ])
+                .unwrap();
+                segment
+                    .execute(params![sid, id, t - 15000, t + 5000])
+                    .unwrap();
+            }
+        }
+    }
+    tx.commit().unwrap();
+    store.db.execute_batch("ANALYZE").unwrap();
+    let pool = crate::reads::Pool::open(&path).unwrap();
+    let mut failed = false;
+    for days in [1_i64, 7, 30] {
+        let time = json!({"from":api::timestamp(end-days*86_400_000),"to":api::timestamp(end)});
+        let q = Query::parse("list", json!({"time":time,"limit":1})).unwrap();
+        let mut samples = Vec::new();
+        let mut errors = 0;
+        for i in 0..205 {
+            let start = std::time::Instant::now();
+            let value = query(&pool.snapshot().unwrap(), &q, Uuid::nil());
+            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            if value["ok"] != true
+                || value["data"]["items"]
+                    .as_array()
+                    .is_none_or(|v| v.len() != 1)
+            {
+                errors += 1;
+                if i >= 5 {
+                    samples.push(f64::INFINITY);
+                }
+            } else if i >= 5 {
+                samples.push(elapsed);
+            }
+        }
+        let mut sorted = samples.clone();
+        sorted.sort_by(f64::total_cmp);
+        let reference = run(&store.db, "list", json!({"time":time,"limit":100}));
+        assert_eq!(reference["page"]["has_more"], false);
+        let mut args = json!({"time":time,"limit":1});
+        let mut combined = Vec::new();
+        let pagination = std::time::Instant::now();
+        loop {
+            let value = run(&pool.snapshot().unwrap(), "list", args.clone());
+            assert_eq!(value["quality"], reference["quality"]);
+            combined.extend_from_slice(value["data"]["items"].as_array().unwrap());
+            if value["page"]["has_more"] != true {
+                break;
+            }
+            args["cursor"] = value["page"]["next_cursor"].clone();
+            assert!(combined.len() <= 100);
+        }
+        assert_eq!(combined, *reference["data"]["items"].as_array().unwrap());
+        println!(
+            "R10 {}",
+            json!({"days":days,"warmup":5,"n":samples.len(),"errors":errors,"items":combined.len(),"pagination_ms":pagination.elapsed().as_secs_f64()*1000.,"p50":sorted[99],"p95":sorted[189],"p99":sorted[197],"max":sorted.last(),"ms":samples})
+        );
+        failed |= errors > 0 || (days == 30 && sorted[189] > 500.);
+    }
+    assert!(!failed);
+}
+
+#[test]
+fn list_slices_keep_boundaries_cursor_and_live_order() {
+    const DAY: i64 = 86_400_000;
+    let db = db();
+    let from = 10_000;
+    let to = from + DAY * 4;
+    let time = json!({"from":api::timestamp(from),"to":api::timestamp(to)});
+    // One event crosses the original slice boundary. A second slice contains
+    // overlapping material but must not emit that event a second time.
+    let event = Uuid::new_v4();
+    db.execute("INSERT INTO named_events(id,started_ms,ended_ms,title,source_mask,revision,origin,boundary_locked,title_locked,asr_required,created_ms)
+       VALUES(?1,?2,?3,'synthetic',1,1,'manual',1,1,0,0)",params![event.to_string(),from+DAY-1000,from+DAY+3000]).unwrap();
+    for i in 0..4 {
+        let start = from + i * DAY;
+        speech(&db, start + 5000, start + DAY + 1500, "synthetic");
+        for _ in 0..2 {
+            db.execute(
+                "INSERT INTO moments(id,kind,anchor_ms,created_ms) VALUES(?1,'mark',?2,?2)",
+                params![Uuid::new_v4().to_string(), start + 5000],
+            )
+            .unwrap();
+        }
+    }
+    let full = run(&db, "list", json!({"time":time,"limit":100}));
+    let expected = full["data"]["items"].as_array().unwrap();
+    assert_eq!(
+        expected
+            .iter()
+            .filter(|v| v["event_id"] == event.to_string())
+            .count(),
+        1
+    );
+    assert_eq!(expected.iter().filter(|v| v["kind"] == "mark").count(), 8);
+    assert!(expected.iter().any(|v| v["kind"] == "unorganized_range"));
+    let mut args = json!({"time":time,"limit":1});
+    let mut seen = Vec::new();
+    loop {
+        let reply = run(&db, "list", args.clone());
+        assert_eq!(reply["quality"], full["quality"]);
+        seen.extend_from_slice(reply["data"]["items"].as_array().unwrap());
+        if reply["page"]["has_more"] != true {
+            break;
+        }
+        args["cursor"] = reply["page"]["next_cursor"].clone();
+        args["limit"] = json!(if seen.len() % 2 == 1 { 3 } else { 1 });
+        assert!(seen.len() <= expected.len());
+    }
+    assert_eq!(seen, *expected);
+    let tagged = run(&db, "list", json!({"time":time,"tag_id":Uuid::new_v4()}));
+    assert!(tagged["data"]["items"].as_array().unwrap().is_empty());
+
+    let page = run(&db, "list", json!({"time":time,"limit":1}));
+    let token = page["page"]["next_cursor"].as_str().unwrap();
+    let mut cursor: Cursor = decode(token).unwrap();
+    let expires = cursor.expires;
+    assert!((api::now_ms() + 1_795_000..=api::now_ms() + 1_800_000).contains(&expires));
+    let new = Uuid::new_v4();
+    db.execute(
+        "INSERT INTO moments(id,kind,anchor_ms,created_ms) VALUES(?1,'mark',?2,?2)",
+        params![new.to_string(), from + 2 * DAY + 1234],
+    )
+    .unwrap();
+    let next = run(&db, "list", json!({"time":time,"limit":100,"cursor":token}));
+    assert!(
+        next["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["item_id"] == new.to_string())
+    );
+    db.execute("DELETE FROM moments WHERE id=?1", [new.to_string()])
+        .unwrap();
+    let changed = run(&db, "list", json!({"time":time,"limit":100,"cursor":token}));
+    assert_eq!(changed["data"]["items"], json!(&expected[1..]));
+    cursor.expires = api::now_ms() - 1;
+    for invalid in [
+        json!({"time":time,"cursor":encode(&cursor)}),
+        json!({"time":time,"cursor":token,"sources":"system"}),
+    ] {
+        let q = Query::parse("list", invalid).unwrap();
+        assert_eq!(query(&db, &q, Uuid::nil())["error"]["code"], "cursor_stale");
+    }
+}
+
+#[test]
+fn list_handles_short_regular_and_long_local_day_without_shifting_selectors() {
+    for hours in [23_i64, 24, 25] {
+        let db = db();
+        let from = 10_000;
+        let to = from + hours * 3_600_000;
+        speech(&db, from - 1, to + 1, "crosses both ends");
+        let time = json!({"from":api::timestamp(from),"to":api::timestamp(to)});
+        let result = run(&db, "list", json!({"time":time,"limit":1}));
+        assert_eq!(
+            result["data"]["items"][0]["matched_from"],
+            api::timestamp(from)
+        );
+        assert_eq!(
+            result["data"]["items"][0]["matched_to"],
+            api::timestamp(to.min(from + 86_400_000))
+        );
+        assert_eq!(result["page"]["has_more"], hours > 24);
+        if hours > 24 {
+            let next = run(
+                &db,
+                "list",
+                json!({"time":time,"cursor":result["page"]["next_cursor"]}),
+            );
+            assert_eq!(
+                next["data"]["items"][0]["matched_from"],
+                api::timestamp(from + 86_400_000)
+            );
+            assert_eq!(next["data"]["items"][0]["matched_to"], api::timestamp(to));
+        }
+    }
+}

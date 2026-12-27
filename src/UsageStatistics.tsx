@@ -97,6 +97,11 @@ export function UsageChart({
 		0,
 	);
 	const requests = days.reduce((sum, entry) => sum + entry[kind].requests, 0);
+	const submissions = days.reduce(
+		(sum, entry) => sum + (entry[kind].submissions ?? entry[kind].requests),
+		0,
+	);
+	const accepted = days.reduce((sum, entry) => sum + entry[kind].count, 0);
 	const nothingSelected = visible.length === 0;
 	return (
 		<section className="usage-chart panel-card" aria-labelledby={titleId}>
@@ -110,6 +115,14 @@ export function UsageChart({
 							? "次数按独立受理请求统计 · 成本按音频时长计算"
 							: "缓存 Token 包含在输入 Token 中"}
 					</p>
+					{requests > 0 && (
+						<p>
+							提交 {submissions} 次 · 确认受理 {accepted} 次
+							{kind === "asr"
+								? ` · 补传 ${submissions - requests} 次`
+								: " · 自动重提可能再次计费"}
+						</p>
+					)}
 				</div>
 				<fieldset
 					className="usage-legend"

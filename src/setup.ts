@@ -44,6 +44,8 @@ export function setupBlocker(
 		state.audio_used_bytes >= state.audio_limit_bytes
 	)
 		return "录音空间不足，请释放磁盘空间或到设置中调整音频上限";
+	if (models.phase === "waiting_resources")
+		return "语音组件等待系统资源，将自动重试";
 	if (models.phase !== "ready")
 		return "请等待本地语音组件检查完成；失败时可重新检查";
 	if (!state.microphone_enabled && !state.system_enabled)
@@ -122,6 +124,7 @@ export async function confirmCloud(
 }
 export const modelLabels: Record<string, string> = {
 	missing: "组件文件缺失",
+	waiting_resources: "等待系统资源，将自动重试",
 	checking: "正在检查文件…",
 	downloading: "正在准备…",
 	verifying: "正在校验…",
@@ -134,8 +137,9 @@ export const modelErrors: Record<string, string> = {
 	model_bundle_missing: "组件文件缺失，请重新安装完整的 loppi 应用",
 	model_bundle_unreadable: "无法读取组件文件，请检查应用权限或重新安装 loppi",
 	model_manifest: "组件版本不匹配，请重新安装完整的 loppi 应用",
-	model_checksum: "组件文件损坏，请重新安装完整的 loppi 应用",
-	model_resources_busy: "电脑资源繁忙，请稍后重试加载检查",
+	model_checksum: "模型校验失败，请重新安装完整的 loppi 应用",
+	model_resources_busy: "等待系统资源，将自动重试",
+	model_assets_changed: "组件已更新，正在重新检查",
 	model_worker_missing: "语音组件无法启动，请重新安装完整的 loppi 应用",
 	model_load_timeout: "模型加载检查超时，请稍后重试",
 	model_load_failed: "模型加载检查未通过，请重试；如仍失败，请重新安装 loppi",

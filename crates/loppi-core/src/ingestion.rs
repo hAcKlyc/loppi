@@ -111,6 +111,15 @@ pub fn init(db: &Connection) -> Result<(), String> {
 /// Lifecycle gaps belong to the session, including after cleanup splits them.
 /// The DB owner applies the same source/generation tombstones as late journals.
 pub fn record_tail_gap(db: &Connection, id: &str, reason: &str) -> Result<(), String> {
+    record_tail_gap_until(db, id, reason, None)
+}
+
+pub fn record_tail_gap_until(
+    db: &Connection,
+    id: &str,
+    reason: &str,
+    boundary: Option<i64>,
+) -> Result<(), String> {
     let row = db
         .query_row(
             "SELECT s.source,s.last_confirmed_ms,coalesce(g.generation,0)
@@ -130,8 +139,12 @@ pub fn record_tail_gap(db: &Connection, id: &str, reason: &str) -> Result<(), St
         return Ok(());
     };
     let mask = if source == "microphone" { 1 } else { 2 };
-    let cuts = cleared_ranges(db, generation, mask, start, i64::MAX, true)?;
-    let mut ranges = vec![(start, i64::MAX)];
+    let end = boundary.unwrap_or(i64::MAX);
+    if end <= start {
+        return Ok(());
+    }
+    let cuts = cleared_ranges(db, generation, mask, start, end, true)?;
+    let mut ranges = vec![(start, end)];
     for (from, to) in cuts {
         ranges = ranges
             .into_iter()

@@ -4,7 +4,7 @@ export function taskStatus(task: CloudTask): string {
 	const states: Record<string, string> = {
 		pending: "等待处理",
 		processing: "处理中",
-		submitted: "等待识别结果",
+		submitted: "正在找回结果",
 		complete: "已完成",
 		no_transcript: "无可识别文字",
 		failed: "处理失败",
@@ -13,7 +13,16 @@ export function taskStatus(task: CloudTask): string {
 	const retrying =
 		(task.state === "pending" || task.state === "submitted") &&
 		!!task.error_code;
-	const state = retrying ? "等待重试" : (states[task.state] ?? "状态待确认");
+	if (task.state === "failed" && task.error_code === "paid_retry_exhausted")
+		return "处理失败 · 已达到付费重试上限";
+	if (
+		task.state === "failed" &&
+		task.error_code === "asr_submit_account_unverified"
+	)
+		return "原连接无法核实，已停止自动上传";
+	if (retrying && task.error_code === "recovering_result")
+		return "正在找回结果";
+	const state = retrying ? "将自动重试" : (states[task.state] ?? "状态待确认");
 	if ((!retrying && task.state !== "failed") || !task.error_code) return state;
 	const reason = task.error_code;
 	if (reason === "reorganization_revision_conflict")

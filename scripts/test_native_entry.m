@@ -285,7 +285,21 @@ static void testFloating(void) {
   loppi_entry_layout(handle,0,0,0,0,0,1);
   assert(!e.dragPending && !e.drag && marks==1);
 }
+static void testQuitRouting(void) {
+  LoppiEntry *owner=[LoppiEntry new];
+  assert(routeQuit(owner,nil)==NSTerminateNow);
+  owner.callback=eventReceived;
+  assert(routeQuit(owner,nil)==NSTerminateCancel);
+  NSAppleEventDescriptor *event=[NSAppleEventDescriptor appleEventWithEventClass:kCoreEventClass
+    eventID:kAEQuitApplication targetDescriptor:nil returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
+  assert(routeQuit(owner,event)==NSTerminateCancel);
+  for (NSNumber *reason in @[@(kAEQuitAll),@(kAERestart),@(kAEShutDown),@(kAEReallyLogOut)]) {
+    [event setParamDescriptor:[NSAppleEventDescriptor descriptorWithEnumCode:reason.unsignedIntValue] forKeyword:kAEQuitReason];
+    assert(routeQuit(owner,event)==NSTerminateNow);
+  }
+}
 int main(void) {
+  testQuitRouting();
   testFloating();
   NSRect target=NSMakeRect(529,780,412,176);
   NSRect peak=expansionPeak(NSMakeRect(825,924,44,32),target);

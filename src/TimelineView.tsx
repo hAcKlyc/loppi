@@ -22,10 +22,11 @@ import { Button, Icon, IconButton } from "./Controls";
 import { DayMapCursor } from "./DayMapCursor";
 import { LoadBoundary } from "./LoadingState";
 import { RecordCalendar } from "./RecordCalendar";
-import { TimelineSearch } from "./TimelineSearch";
+import { type DetailHit, TimelineSearch } from "./TimelineSearch";
 import { cardExcerpt, dayMapPoint, daySpan, liveCard } from "./timeline-view";
 
 type Props = {
+	cleanupKey?: string;
 	captureStatus: ReactNode;
 	date: Date;
 	recordedDays: number[] | null;
@@ -40,7 +41,7 @@ type Props = {
 	onRetry?: () => void;
 	hideCoarse: boolean;
 	onDate: (date: Date) => void;
-	onSelect: (item: TimelineItem, at?: number) => void;
+	onSelect: (item: TimelineItem, at?: number, hit?: DetailHit) => void;
 	onCreate: () => void;
 };
 
@@ -77,6 +78,7 @@ function gapReason(reason: string): string {
 }
 
 export function TimelineView({
+	cleanupKey,
 	captureStatus,
 	date,
 	recordedDays,
@@ -361,7 +363,19 @@ export function TimelineView({
 											aria-label={label}
 											disabled={!item}
 											onClick={() => {
-												if (item) onSelect(item, moment.anchor_ms);
+												if (item)
+													onSelect(item, moment.anchor_ms, {
+														kind:
+															moment.kind === "mark"
+																? "mark"
+																: moment.kind === "comment"
+																	? "note"
+																	: "ocr",
+														item_id: moment.id,
+														source: null,
+														started_ms: moment.anchor_ms,
+														ended_ms: moment.anchor_ms + 1,
+													});
 											}}
 										/>
 									);
@@ -415,18 +429,30 @@ export function TimelineView({
 			</div>
 			<TimelineSearch
 				key={selectedKey}
+				cleanupKey={cleanupKey}
 				from={from}
 				to={to}
 				select={(hit) => {
-					const item = visible.find(
-						(entry) =>
-							entry.started_ms < hit.ended_ms &&
-							entry.ended_ms > hit.started_ms &&
-							(!hit.source ||
-								entry.sources === "both" ||
-								entry.sources === hit.source),
-					);
-					if (item) onSelect(item, hit.started_ms);
+					const { kind, item_id, source, started_ms, ended_ms, owner } = hit;
+					const target = { kind, item_id, source, started_ms, ended_ms };
+					const item = owner
+						? visible.find(
+								(entry) =>
+									entry.id === owner.id &&
+									entry.manual_range_id === owner.manual_range_id &&
+									entry.started_ms === owner.started_ms &&
+									entry.ended_ms === owner.ended_ms &&
+									entry.sources === owner.sources,
+							)
+						: visible.find(
+								(entry) =>
+									entry.started_ms < hit.ended_ms &&
+									entry.ended_ms > hit.started_ms &&
+									(!hit.source ||
+										entry.sources === "both" ||
+										entry.sources === hit.source),
+							);
+					if (item) onSelect(item, hit.started_ms, target);
 					else
 						onSelect(
 							{
@@ -435,6 +461,7 @@ export function TimelineView({
 								started_ms: hit.started_ms,
 								ended_ms: Math.max(hit.ended_ms, hit.started_ms + 1),
 								sources: hit.source ?? "both",
+								...owner,
 								title: null,
 								summary: null,
 								revision: null,
@@ -449,6 +476,7 @@ export function TimelineView({
 								precise_segments: [],
 							},
 							hit.started_ms,
+							target,
 						);
 				}}
 			/>

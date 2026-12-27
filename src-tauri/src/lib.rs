@@ -8,6 +8,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tauri::Manager;
 mod entry;
+mod lifecycle;
 mod onboarding;
 mod playback_output;
 mod updater;
@@ -98,6 +99,48 @@ fn open_local_diagnostics(legacy_directory: bool) -> Result<(), String> {
         .map_err(|_| "不能打开本机目录".to_owned())
 }
 
+// A pure read cannot change capture state. Keep the five-second safety poll
+// and foreground refresh, without an AppOpened round trip per playback chunk.
+fn affects_entry(request: &loppi_protocol::Request) -> bool {
+    use loppi_protocol::Request::*;
+    !matches!(
+        request,
+        Status
+            | Context { .. }
+            | Diagnose { .. }
+            | Models
+            | CloudStatus
+            | CloudConfigurationReceipt { .. }
+            | UsageStatistics { .. }
+            | CloudTasks { .. }
+            | Timeline { .. }
+            | CalendarDays { .. }
+            | CalendarAdjacent { .. }
+            | DetailValid { .. }
+            | DetailWindow { .. }
+            | EventDetail { .. }
+            | RangeDetail { .. }
+            | PlaybackChunk { .. }
+            | PlaybackValid { .. }
+            | ObjectRevision { .. }
+            | SessionSpeakers { .. }
+            | People
+            | VoiceSamples { .. }
+            | ReviewItems
+            | Search { .. }
+            | Moments { .. }
+            | ScreenshotData { .. }
+            | PreviewCleanup { .. }
+            | CleanupResult { .. }
+            | ExportRange { .. }
+            | Log { .. }
+            | Logs { .. }
+            | Workflow {
+                action: loppi_protocol::workflow::Action::Output { .. }
+            }
+    )
+}
+
 #[tauri::command]
 async fn core_request(
     app: tauri::AppHandle,
@@ -120,11 +163,10 @@ async fn core_request(
     }
     let runtime = Arc::clone(&app.state::<Arc<EntryRuntime>>());
     let status = matches!(request, loppi_protocol::Request::Status);
-    let refresh_entry = !matches!(
-        &request,
-        loppi_protocol::Request::Workflow {
-            action: loppi_protocol::workflow::Action::Output { .. },
-        }
+    let refresh_entry = affects_entry(&request);
+    let activate = matches!(
+        request,
+        loppi_protocol::Request::Start { .. } | loppi_protocol::Request::Resume { .. }
     );
     tauri::async_runtime::spawn_blocking(move || {
         if status {
@@ -143,6 +185,7 @@ async fn core_request(
             request,
             request_id.unwrap_or_else(uuid::Uuid::new_v4),
         );
+        if activate && matches!(&result,Ok(response) if !matches!(response,loppi_protocol::Response::Error{..})) {runtime.activated();}
         if refresh_entry {
             runtime.request_refresh();
         }
@@ -326,13 +369,34 @@ fn privacy_snapshot() -> PrivacyStatus {
     }
 }
 
+fn microphone_permission_result(status: i32) -> Result<i32, String> {
+    // The native wait can time out while the OS prompt is still pending.
+    // Preserve denied/restricted statuses for the system-settings action.
+    if status < 0 {
+        return Err("麦克风授权等待超时，请确认系统提示后重试".to_owned());
+    }
+    Ok(status)
+}
+
+#[test]
+fn microphone_timeout_is_visible_and_does_not_claim_permission_was_denied() {
+    assert!(
+        microphone_permission_result(-1)
+            .unwrap_err()
+            .contains("超时")
+    );
+    for status in 0..=3 {
+        assert_eq!(microphone_permission_result(status), Ok(status));
+    }
+}
+
 #[tauri::command]
 async fn request_microphone_permission() -> Result<i32, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let _guard = PRIVACY_REQUEST
             .try_lock()
             .map_err(|_| "另一项授权正在进行，请完成后重试")?;
-        Ok(unsafe { loppi_request_microphone_authorization() })
+        microphone_permission_result(unsafe { loppi_request_microphone_authorization() })
     })
     .await
     .map_err(|error| error.to_string())?
@@ -506,6 +570,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updater::Updates::default())
+        .manage(lifecycle::Coordinator::default())
         .setup(|app| {
             #[cfg(target_os = "windows")]
             if let Some(main) = app.get_webview_window("main") {
@@ -524,6 +589,7 @@ pub fn run() {
                     .join("entry-preferences.json"),
             );
             app.manage(Arc::clone(&runtime));
+            lifecycle::listen(app.handle());
             let window = tauri::WebviewWindowBuilder::new(
                 app,
                 "float",
@@ -566,6 +632,8 @@ pub fn run() {
             onboarding::open_privacy_settings,
             onboarding::open_setup_help,
             core_request,
+            lifecycle::desktop_lifecycle,
+            lifecycle::lifecycle_action,
             legacy_audio_storage,
             open_local_diagnostics,
             cleanup_request,
@@ -588,9 +656,9 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| match event {
-            // macOS's native terminate: (default menu, Cmd-Q and Dock Quit)
-            // delivers Exit directly, without ExitRequested. Always drain here
-            // too. quit_gui_core is idempotent and never starts a missing Core.
+            // System session termination can still deliver Exit directly.
+            // User quits go through the cancellable lifecycle first.
+            // This fallback is idempotent and never starts a missing Core.
             tauri::RunEvent::Exit => {
                 playback_output::shutdown();
                 app.state::<Arc<EntryRuntime>>().stop();
@@ -600,17 +668,10 @@ pub fn run() {
                 }
                 entry::dispose(app);
             }
-            tauri::RunEvent::ExitRequested { api, .. } => {
-                app.state::<Arc<EntryRuntime>>().stop();
-                match loppi_protocol::quit_gui_core() {
-                    Ok(()) => entry::dispose(app),
-                    Err(error) => {
-                        api.prevent_exit();
-                        eprintln!("loppi exit incomplete: {error}");
-                        // Keep the GUI alive rather than silently abandoning a
-                        // recording Core; the user can retry the Quit action.
-                        show_exit_error(&error, false);
-                    }
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                if code != Some(tauri::RESTART_EXIT_CODE) && !lifecycle::finished(app) {
+                    api.prevent_exit();
+                    lifecycle::request_quit(app);
                 }
             }
             #[cfg(target_os = "macos")]

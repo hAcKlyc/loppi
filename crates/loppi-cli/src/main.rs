@@ -1080,10 +1080,12 @@ fn main() {
                 }
             }
             CloudCommand::Pause { provider } => Request::SetCloudPaused {
+                expected_revision: None,
                 provider: provider.into(),
                 paused: true,
             },
             CloudCommand::Resume { provider } => Request::SetCloudPaused {
+                expected_revision: None,
                 provider: provider.into(),
                 paused: false,
             },
@@ -1532,6 +1534,7 @@ fn main() {
             | Response::Timeline { .. }
             | Response::CalendarDays { .. }
             | Response::CalendarAdjacent { .. }
+            | Response::DetailValid { .. }
             | Response::Event { .. }
             | Response::Accepted { .. }
             | Response::TranscriptionQueued { .. }

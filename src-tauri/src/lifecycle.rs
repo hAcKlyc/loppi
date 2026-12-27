@@ -1,0 +1,229 @@
+//! Only the transition and the UI notification run on the event loop.
+//! Never hold the view lock across an IPC call or main-thread dispatch.
+use crate::entry::EntryRuntime;
+use serde::Serialize;
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager};
+
+#[derive(Clone, Copy, Serialize, PartialEq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    #[default]
+    Running,
+    Connecting,
+    Disconnected,
+    Updating,
+    Stopping,
+    Unconfirmed,
+    Checking,
+    Continuing,
+    Finished,
+}
+use Phase::*;
+
+#[derive(Clone, Default, Serialize)]
+pub struct View {
+    phase: Phase,
+    sequence: u64,
+    message: String,
+}
+
+impl View {
+    fn transition(&mut self, next: Phase, message: String) -> bool {
+        let valid = matches!(
+            (self.phase, next),
+            (
+                Running | Connecting | Disconnected,
+                Connecting | Running | Disconnected | Updating | Stopping
+            ) | (Updating, Running)
+                | (Stopping, Unconfirmed | Finished)
+                | (Unconfirmed, Checking | Continuing | Stopping)
+                | (Checking, Unconfirmed)
+                | (Continuing, Running | Unconfirmed)
+        );
+        if valid {
+            self.phase = next;
+            self.message = message;
+            self.sequence += 1;
+        }
+        valid
+    }
+}
+
+#[derive(Default)]
+pub struct Coordinator(Mutex<View>);
+
+fn set(app: &AppHandle, next: Phase, message: String) -> bool {
+    let snapshot = {
+        let state = app.state::<Coordinator>();
+        let mut view = state.0.lock().unwrap();
+        if !view.transition(next, message) {
+            return false;
+        }
+        view.clone()
+    };
+    let _ = app.emit_to("main", "loppi-lifecycle", snapshot);
+    true
+}
+
+pub fn listen(app: &AppHandle) {
+    let host = app.clone();
+    loppi_protocol::set_gui_recovery_listener(move |status| {
+        let (phase, message) = match status {
+            None => (Connecting, String::new()),
+            Some(Ok(())) => (Running, String::new()),
+            Some(Err(reason)) => (Disconnected, reason),
+        };
+        if desktop_lifecycle(host.clone()).phase != Updating {
+            set(&host, phase, message);
+        }
+    });
+}
+
+pub fn start_update(app: &AppHandle) -> Result<(), String> {
+    if !set(app, Updating, String::new()) {
+        return Err("请先核查后台退出状态".into());
+    }
+    Ok(())
+}
+pub fn end_update(app: &AppHandle) {
+    set(app, Running, String::new());
+}
+pub fn finished(app: &AppHandle) -> bool {
+    desktop_lifecycle(app.clone()).phase == Finished
+}
+
+#[tauri::command]
+pub fn desktop_lifecycle(app: AppHandle) -> View {
+    app.state::<Coordinator>().0.lock().unwrap().clone()
+}
+
+pub fn request_quit(app: &AppHandle) {
+    if !set(app, Stopping, String::new()) {
+        return;
+    }
+    loppi_protocol::freeze_gui_requests();
+    app.state::<Arc<EntryRuntime>>().suspend();
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.show();
+        let _ = main.set_focus();
+    }
+    let host = app.clone();
+    tauri::async_runtime::spawn_blocking(move || match loppi_protocol::quit_gui_core() {
+        Ok(()) => {
+            host.state::<Arc<EntryRuntime>>().stop();
+            set(&host, Finished, String::new());
+            host.exit(0);
+        }
+        Err(reason) => {
+            set(&host, Unconfirmed, reason);
+        }
+    });
+}
+
+#[tauri::command]
+pub async fn lifecycle_action(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    action: String,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("请从主窗口操作".into());
+    }
+    if action == "quit" {
+        request_quit(&app);
+        return Ok(());
+    }
+    let next = match action.as_str() {
+        "check" => Checking,
+        "continue" => Continuing,
+        "retry" => Connecting,
+        _ => return Err("未知操作".into()),
+    };
+    if !set(&app, next, String::new()) {
+        return Err("当前操作尚未结束".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if next == Connecting {
+            match loppi_protocol::retry_gui_connection() {
+                Ok(()) => {
+                    app.state::<Arc<EntryRuntime>>().refresh(&app);
+                    if desktop_lifecycle(app.clone()).phase == Connecting {
+                        match app.state::<Arc<EntryRuntime>>().snapshot().error {
+                            Some(error) => {
+                                set(&app, Disconnected, error);
+                            }
+                            None => {
+                                set(&app, Running, String::new());
+                            }
+                        }
+                    }
+                }
+                Err(reason) => {
+                    set(&app, Disconnected, reason);
+                }
+            }
+            return;
+        }
+        let result = loppi_protocol::check_gui_owner().and_then(|alive| {
+            if next == Continuing {
+                loppi_protocol::resume_gui_core()?;
+            }
+            Ok(alive)
+        });
+        match result {
+            Ok(_) if next == Continuing => {
+                set(&app, Running, String::new());
+                app.state::<Arc<EntryRuntime>>().continue_observing();
+            }
+            Ok(alive) => {
+                set(
+                    &app,
+                    Unconfirmed,
+                    if alive {
+                        "后台仍在运行"
+                    } else {
+                        "后台已停止，可以再次退出或继续使用"
+                    }
+                    .into(),
+                );
+            }
+            Err(reason) => {
+                set(&app, Unconfirmed, reason);
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failure_late_reconnect_check_and_continue_are_serial() {
+        let mut state = View::default();
+        for _ in 0..20 {
+            for (next, expected) in [
+                (Stopping, true),
+                (Stopping, false),
+                (Running, false),
+                (Unconfirmed, true),
+                (Checking, true),
+                (Continuing, false),
+                (Unconfirmed, true),
+                (Continuing, true),
+                (Stopping, false),
+                (Running, true),
+            ] {
+                assert_eq!(state.transition(next, String::new()), expected);
+            }
+        }
+        assert!(state.transition(Updating, String::new()));
+        assert!(!state.transition(Stopping, String::new()));
+        for next in [Running, Stopping, Finished] {
+            assert!(state.transition(next, String::new()));
+        }
+        assert!(!state.transition(Running, String::new()));
+    }
+}

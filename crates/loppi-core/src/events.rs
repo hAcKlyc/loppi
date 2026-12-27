@@ -15,6 +15,7 @@ use uuid::Uuid;
 mod activity_tests;
 pub(crate) mod asr;
 pub mod completion;
+pub mod detail;
 #[cfg(test)]
 mod gui_read_tests;
 pub mod rebuild;
@@ -47,7 +48,7 @@ const FIT_CONTEXT_TEXT_CHARS: usize = 400;
 const CALENDAR_SHORT_INTERVAL_MS: i64 = 3_600_000;
 // Only work that can still produce local evidence delays automatic fitting.
 // Terminal failures remain visible but cannot hold the LLM queue forever.
-const FIT_LOCAL_PENDING_RANGES: &str = "
+pub(crate) const FIT_LOCAL_PENDING_RANGES: &str = "
     SELECT started_ms,ended_ms FROM coarse_jobs WHERE state IN ('pending','processing')
     UNION ALL
     SELECT started_ms,ended_ms FROM audio_blocks
@@ -239,6 +240,16 @@ pub fn init(db: &Connection) -> Result<(), String> {
          );",
     )
     .map_err(|error| error.to_string())?;
+    crate::storage::migrate(
+        db,
+        "detail_window_order_v1",
+        &format!(
+            "CREATE INDEX IF NOT EXISTS coarse_detail_order ON coarse_segments(started_ms,id);
+             CREATE INDEX IF NOT EXISTS precise_detail_order ON precise_segments(started_ms,id);
+             CREATE INDEX IF NOT EXISTS precise_detail_long ON precise_segments(ended_ms,started_ms)
+               WHERE ended_ms-started_ms>{CALENDAR_SHORT_INTERVAL_MS};"
+        ),
+    )?;
     // Bound the start-index probe without assuming a maximum duration for
     // recordings or coarse segments produced by older releases.
     db.execute_batch(&format!(
@@ -273,6 +284,13 @@ pub fn init(db: &Connection) -> Result<(), String> {
     )?;
     crate::storage::migrate(
         db,
+        "queue_admission_v1",
+        "ALTER TABLE cloud_queues ADD COLUMN intent_revision INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE cloud_tasks ADD COLUMN possible_charges INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE cloud_tasks ADD COLUMN active_request TEXT;",
+    )?;
+    crate::storage::migrate(
+        db,
         "event_summary_v1",
         "ALTER TABLE named_events ADD COLUMN summary TEXT;",
     )?;
@@ -296,7 +314,7 @@ pub fn init(db: &Connection) -> Result<(), String> {
     crate::knowledge::init(db)
 }
 
-fn provider_name(provider: CloudProvider) -> &'static str {
+pub(crate) fn provider_name(provider: CloudProvider) -> &'static str {
     match provider {
         CloudProvider::Llm => "llm",
         CloudProvider::Asr => "asr",
@@ -364,7 +382,8 @@ fn recover_account_tasks(
     let ids =
         {
             let mut statement = db.prepare(
-            "SELECT id FROM cloud_tasks WHERE provider=?1 AND state='failed' AND error_code=?2",
+            "SELECT id FROM cloud_tasks WHERE provider=?1 AND state='failed' AND error_code=?2
+               AND (provider!='llm' OR possible_charges<3)",
         ).map_err(|e| e.to_string())?;
             statement
                 .query_map(params![name, code], |r| r.get::<_, String>(0))
@@ -448,7 +467,7 @@ pub fn set_paused(db: &Connection, provider: CloudProvider, paused: bool) -> Res
     db.execute(
         "UPDATE cloud_queues SET
          recovery_cutover_ms=CASE WHEN ?2=0 AND paused=1 AND blocked_reason IS NULL THEN ?3 ELSE recovery_cutover_ms END,
-         paused=?2,blocked_reason=CASE WHEN ?2=0 THEN NULL ELSE blocked_reason END WHERE provider=?1",
+         paused=?2,intent_revision=intent_revision+1,blocked_reason=CASE WHEN ?2=0 THEN NULL ELSE blocked_reason END WHERE provider=?1",
         params![provider_name(provider), paused, now],
     )
     .map_err(|error| error.to_string())?;
@@ -502,6 +521,7 @@ pub fn queue_states(db: &Connection) -> Result<Vec<CloudQueueState>, String> {
             pending: count("pending")?,
             processing: count("processing")? + count("submitted")?,
             failed: count("failed")?,
+            progress: None,
         });
     }
     Ok(result)
@@ -2146,7 +2166,7 @@ pub fn timeline_gaps(
         .prepare(
             "SELECT source,max(started_ms,?1),min(coalesce(ended_ms,?3),?2),reason
          FROM media_gaps WHERE started_ms<?2 AND coalesce(ended_ms,?3)>?1
-         ORDER BY started_ms,source",
+         ORDER BY source,started_ms",
         )
         .map_err(|error| error.to_string())?;
     let rows = statement
@@ -2162,7 +2182,7 @@ pub fn timeline_gaps(
     let mut gaps: Vec<TimeGap> = Vec::new();
     for row in rows {
         let (source, a, b, reason) = row.map_err(|error| error.to_string())?;
-        if b - a < 1_000 {
+        if b <= a {
             continue;
         }
         let source = match source.as_str() {
@@ -2171,7 +2191,11 @@ pub fn timeline_gaps(
             _ => return Err("invalid gap source".into()),
         };
         if let Some(last) = gaps.last_mut() {
-            if last.source == source && last.reason == reason && a <= last.ended_ms + 1_000 {
+            // A failed attempt can produce a new start gap and tail gap.
+            // Only join adjacent evidence for this source. Never bridge an
+            // intervening real sample, sleep, cleanup or user action.
+            let continuation = last.reason == "source_failure" && reason == "source_start_gap";
+            if last.source == source && (last.reason == reason || continuation) && a <= last.ended_ms {
                 last.ended_ms = last.ended_ms.max(b);
                 continue;
             }
@@ -2183,6 +2207,8 @@ pub fn timeline_gaps(
             reason,
         });
     }
+    gaps.retain(|g| g.ended_ms - g.started_ms >= 1_000);
+    gaps.sort_by_key(|g| (g.started_ms, g.source == AudioSource::System));
     Ok(gaps)
 }
 
@@ -2344,6 +2370,24 @@ pub fn event_detail(
     limit: u16,
 ) -> Result<TimelineItem, String> {
     let (limit, offset) = page(limit, offset)?;
+    let mut item = event_metadata(db, id)?;
+    let (start, end, mask) = (item.started_ms, item.ended_ms, source_mask(item.sources));
+    item.coarse_segments = coarse_for(db, start, end, mask, limit, offset)?;
+    item.precise_segments = precise_for(
+        db,
+        "event",
+        &id.to_string(),
+        &asr_version(mask, start, end),
+        start,
+        end,
+        limit,
+        offset,
+    )?;
+    fill_precise_revisions(db, &mut item.precise_segments)?;
+    Ok(item)
+}
+
+fn event_metadata(db: &Connection, id: Uuid) -> Result<TimelineItem, String> {
     let row: Option<(i64, i64, String, i64, i64, Option<String>)> = db
         .query_row(
             "SELECT started_ms,ended_ms,title,revision,source_mask,summary FROM named_events
@@ -2366,7 +2410,7 @@ pub fn event_detail(
         return Err("event not found".to_owned());
     };
     let version = asr_version(mask, start, end);
-    let mut item = TimelineItem {
+    Ok(TimelineItem {
         workflow: workflow::status(db, &id.to_string(), crate::now_ms()?)?,
         completed_ms: completion::completed_at(db, &id.to_string())?,
         completion_state: completion::task_state(db, &id.to_string())?,
@@ -2389,20 +2433,9 @@ pub fn event_detail(
         manual_asr_source: None,
         recording_sources: Vec::new(),
         preview: None,
-        coarse_segments: coarse_for(db, start, end, mask, limit, offset)?,
-        precise_segments: precise_for(
-            db,
-            "event",
-            &id.to_string(),
-            &version,
-            start,
-            end,
-            limit,
-            offset,
-        )?,
-    };
-    fill_precise_revisions(db, &mut item.precise_segments)?;
-    Ok(item)
+        coarse_segments: Vec::new(),
+        precise_segments: Vec::new(),
+    })
 }
 
 pub fn range_detail(
@@ -2413,14 +2446,46 @@ pub fn range_detail(
     offset: u32,
     limit: u16,
 ) -> Result<TimelineItem, String> {
-    validate_range(start, end)?;
     let (limit, offset) = page(limit, offset)?;
+    let mut item = range_metadata(db, start, end, sources)?;
+    let mask = source_mask(sources);
+    let manual_id = item.manual_range_id.map(|id| id.to_string());
+    item.coarse_segments = coarse_for(db, start, end, mask, limit, offset)?;
+    item.precise_segments =
+        range_precise_for(db, start, end, mask, limit, offset, manual_id.as_deref())?;
+    fill_precise_revisions(db, &mut item.precise_segments)?;
+    Ok(item)
+}
+
+fn range_metadata(
+    db: &Connection,
+    start: i64,
+    end: i64,
+    sources: EventSources,
+) -> Result<TimelineItem, String> {
+    range_metadata_for(db, start, end, sources, None)
+}
+
+fn range_metadata_for(
+    db: &Connection,
+    start: i64,
+    end: i64,
+    sources: EventSources,
+    owner: Option<Uuid>,
+) -> Result<TimelineItem, String> {
+    validate_range(start, end)?;
     let mask = source_mask(sources);
     let mut item = unorganized(db, start, end, mask)?;
+    let owner = owner.map(|id| id.to_string());
     let manual_range = visible_manual_ranges(db, start, end)?
         .into_iter()
         .rev()
-        .find(|(_, from, to, sources, _)| *from <= start && *to >= end && sources & mask == mask);
+        .find(|(id, from, to, sources, _)| {
+            owner.as_ref().is_none_or(|wanted| wanted == id)
+                && *from <= start
+                && *to >= end
+                && sources & mask == mask
+        });
     if let Some((id, from, to, sources, revision)) = &manual_range {
         item.manual_range_id = Some(Uuid::parse_str(id).map_err(|e| e.to_string())?);
         item.processing_state = manual_range_state(db, id, *revision)?;
@@ -2434,17 +2499,6 @@ pub fn range_detail(
         item.manual_asr_ended_ms = None;
         item.manual_asr_source = None;
     }
-    item.coarse_segments = coarse_for(db, start, end, mask, limit, offset)?;
-    item.precise_segments = range_precise_for(
-        db,
-        start,
-        end,
-        mask,
-        limit,
-        offset,
-        manual_range.as_ref().map(|range| range.0.as_str()),
-    )?;
-    fill_precise_revisions(db, &mut item.precise_segments)?;
     Ok(item)
 }
 
@@ -2727,6 +2781,39 @@ fn manual_range_state(db: &Connection, id: &str, revision: i64) -> Result<String
     Ok("pending_asr".to_owned())
 }
 
+const PRECISE_FIELDS: &str = "p.id,p.source,p.started_ms,p.ended_ms,p.text,
+             identity.speaker,p.speaker_label,
+             (SELECT c.text FROM text_corrections c WHERE c.current_segment_id=p.id
+              AND c.state='active' ORDER BY c.updated_ms DESC LIMIT 1),
+             identity.person_id,identity.person_name,identity.person_origin";
+
+fn read_precise(row: &rusqlite::Row<'_>) -> rusqlite::Result<PreciseSegment> {
+    let source: String = row.get(1)?;
+    let original: String = row.get(4)?;
+    let correction: Option<String> = row.get(7)?;
+    Ok(PreciseSegment {
+        id: Uuid::parse_str(&row.get::<_, String>(0)?).unwrap(),
+        source: if source == "microphone" {
+            AudioSource::Microphone
+        } else {
+            AudioSource::System
+        },
+        started_ms: row.get(2)?,
+        ended_ms: row.get(3)?,
+        text: correction.clone().unwrap_or_else(|| original.clone()),
+        speaker: row.get(5)?,
+        original_text: correction.as_ref().map(|_| original),
+        corrected: correction.is_some(),
+        person_id: row
+            .get::<_, Option<String>>(8)?
+            .map(|id| Uuid::parse_str(&id).unwrap()),
+        person_name: row.get(9)?,
+        person_origin: row.get(10)?,
+        revision: 0,
+        speaker_revision: 0,
+    })
+}
+
 fn precise_for(
     db: &Connection,
     kind: &str,
@@ -2738,47 +2825,18 @@ fn precise_for(
     offset: i64,
 ) -> Result<Vec<PreciseSegment>, String> {
     let mut stmt = db
-        .prepare(
-            "SELECT p.id,p.source,p.started_ms,p.ended_ms,p.text,
-             identity.speaker,p.speaker_label,
-             (SELECT c.text FROM text_corrections c WHERE c.current_segment_id=p.id
-              AND c.state='active' ORDER BY c.updated_ms DESC LIMIT 1),
-             identity.person_id,identity.person_name,identity.person_origin
+        .prepare(&format!(
+            "SELECT {PRECISE_FIELDS}
         FROM precise_segments p JOIN transcript_tasks t ON t.id=p.task_id AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
         JOIN precise_identity_projection identity ON identity.segment_id=p.id
         WHERE t.target_kind=?1 AND t.target_id=?2 AND t.target_version=?3 AND t.state='complete'
           AND p.started_ms < ?5 AND p.ended_ms > ?4
-          ORDER BY p.started_ms,p.id LIMIT ?6 OFFSET ?7",
+          ORDER BY p.started_ms,p.id LIMIT ?6 OFFSET ?7"),
         )
         .map_err(|e| e.to_string())?;
     stmt.query_map(
         params![kind, id, version, start, end, limit, offset],
-        |row| {
-            let source: String = row.get(1)?;
-            let original: String = row.get(4)?;
-            let correction: Option<String> = row.get(7)?;
-            Ok(PreciseSegment {
-                id: Uuid::parse_str(&row.get::<_, String>(0)?).unwrap(),
-                source: if source == "microphone" {
-                    AudioSource::Microphone
-                } else {
-                    AudioSource::System
-                },
-                started_ms: row.get(2)?,
-                ended_ms: row.get(3)?,
-                text: correction.clone().unwrap_or_else(|| original.clone()),
-                speaker: row.get(5)?,
-                original_text: correction.as_ref().map(|_| original),
-                corrected: correction.is_some(),
-                person_id: row
-                    .get::<_, Option<String>>(8)?
-                    .map(|id| Uuid::parse_str(&id).unwrap()),
-                person_name: row.get(9)?,
-                person_origin: row.get(10)?,
-                revision: 0,
-                speaker_revision: 0,
-            })
-        },
+        read_precise,
     )
     .map_err(|e| e.to_string())?
     .collect::<Result<Vec<_>, _>>()
@@ -2794,11 +2852,7 @@ fn range_precise_for(
     offset: i64,
     manual_id: Option<&str>,
 ) -> Result<Vec<PreciseSegment>, String> {
-    let mut stmt=db.prepare("SELECT p.id,p.source,p.started_ms,p.ended_ms,p.text,
-             identity.speaker,p.speaker_label,
-             (SELECT c.text FROM text_corrections c WHERE c.current_segment_id=p.id
-              AND c.state='active' ORDER BY c.updated_ms DESC LIMIT 1),
-             identity.person_id,identity.person_name,identity.person_origin
+    let mut stmt = db.prepare(&format!("SELECT {PRECISE_FIELDS}
         FROM precise_segments p JOIN transcript_tasks t ON t.id=p.task_id AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
         JOIN precise_identity_projection identity ON identity.segment_id=p.id
         JOIN manual_ranges m ON m.id=t.target_id
@@ -2806,34 +2860,12 @@ fn range_precise_for(
           AND (?6 IS NULL OR m.id=?6)
           AND p.started_ms < ?2 AND p.ended_ms > ?1
           AND ((p.source='microphone' AND ?3&1!=0) OR (p.source='system' AND ?3&2!=0))
-          ORDER BY p.started_ms,p.id LIMIT ?4 OFFSET ?5")
+          ORDER BY p.started_ms,p.id LIMIT ?4 OFFSET ?5"))
         .map_err(|e|e.to_string())?;
-    stmt.query_map(params![start, end, mask, limit, offset, manual_id], |row| {
-        let source: String = row.get(1)?;
-        let original: String = row.get(4)?;
-        let correction: Option<String> = row.get(7)?;
-        Ok(PreciseSegment {
-            id: Uuid::parse_str(&row.get::<_, String>(0)?).unwrap(),
-            source: if source == "microphone" {
-                AudioSource::Microphone
-            } else {
-                AudioSource::System
-            },
-            started_ms: row.get(2)?,
-            ended_ms: row.get(3)?,
-            text: correction.clone().unwrap_or_else(|| original.clone()),
-            speaker: row.get(5)?,
-            original_text: correction.as_ref().map(|_| original),
-            corrected: correction.is_some(),
-            person_id: row
-                .get::<_, Option<String>>(8)?
-                .map(|id| Uuid::parse_str(&id).unwrap()),
-            person_name: row.get(9)?,
-            person_origin: row.get(10)?,
-            revision: 0,
-            speaker_revision: 0,
-        })
-    })
+    stmt.query_map(
+        params![start, end, mask, limit, offset, manual_id],
+        read_precise,
+    )
     .map_err(|e| e.to_string())?
     .collect::<Result<Vec<_>, _>>()
     .map_err(|e| e.to_string())
@@ -2862,8 +2894,47 @@ pub fn recover_tasks(db: &mut Connection, now: i64) -> Result<(), String> {
     // Recheck only credential-blocked work; retain provider/network backoff and pause.
     wake_credential_tasks(&tx, None)?;
     invalidate_cleared_candidates(&tx, 0..i64::MAX, now, false)?;
-    tx.execute("UPDATE cloud_tasks SET state='pending',next_attempt_ms=?1 WHERE provider='llm' AND state='processing'",
-        params![now]).map_err(|e|e.to_string())?;
+    // An unacknowledged attempt may already have cost money. Never drop its
+    // reservation or requeue an exhausted task on restart.
+    tx.execute(
+        "UPDATE event_workflow SET tag_state='failed'
+         WHERE tag_state='pending' AND manual=0 AND event_id IN (
+            SELECT t.target_id FROM cloud_tasks t JOIN named_events e ON e.id=t.target_id
+            WHERE t.provider='llm' AND t.target_kind='event' AND t.possible_charges>=3
+              AND (t.state IN ('pending','processing') OR (t.state='failed'
+                   AND t.error_code IN ('provider_http_401','provider_http_402')))
+              AND e.deleted_ms IS NULL AND t.target_version=printf('%d:%d:%d',e.source_mask,e.started_ms,e.ended_ms)
+              AND NOT EXISTS(SELECT 1 FROM cloud_tasks newer WHERE newer.target_id=t.target_id
+                    AND newer.target_kind='event' AND newer.target_version=t.target_version
+                    AND newer.state IN ('pending','processing') AND newer.possible_charges<3)
+         )",
+        [],
+    )
+    .map_err(|e|e.to_string())?;
+    tx.execute(
+        "UPDATE cloud_tasks SET state='failed',error_code='paid_retry_exhausted'
+         WHERE provider='llm' AND possible_charges>=3 AND (state IN ('pending','processing')
+          OR (state='failed' AND error_code IN ('provider_http_401','provider_http_402')))",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE candidate_windows SET state='failed',error_code='paid_retry_exhausted'
+         WHERE state IN ('pending','processing') AND EXISTS(SELECT 1 FROM cloud_tasks t
+         WHERE t.target_kind='candidate' AND t.target_id=candidate_windows.id
+           AND t.target_version=candidate_windows.input_hash AND t.state='failed'
+           AND t.error_code='paid_retry_exhausted')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE cloud_tasks SET state='pending',
+         next_attempt_ms=CASE WHEN possible_charges>0 THEN max(next_attempt_ms,?1) ELSE ?1 END,
+         error_code=CASE WHEN possible_charges>0 THEN 'recovering_result' ELSE error_code END
+         WHERE provider='llm' AND state='processing'",
+        params![now],
+    )
+    .map_err(|e| e.to_string())?;
     tx.execute(
         "UPDATE candidate_windows SET state='pending' WHERE state='processing'
         AND EXISTS(SELECT 1 FROM cloud_tasks t WHERE t.provider='llm' AND t.target_kind='candidate'
@@ -2885,6 +2956,45 @@ pub fn take_task(
     now: i64,
 ) -> Result<Option<CloudTask>, String> {
     take_task_fair(db, provider, now, 0)
+}
+
+const READY_INPUT:&str = "(provider!='llm' OR target_kind!='candidate' OR (
+             (manual=1 OR NOT EXISTS(SELECT 1 FROM local_work
+               WHERE started_ms<max(task.ended_ms,min(?2,task.started_ms+?4)) AND ended_ms>task.started_ms))
+             AND NOT EXISTS(SELECT 1 FROM candidate_windows older
+               WHERE older.state IN ('pending','processing')
+                 AND older.started_ms<task.started_ms AND older.ended_ms>=task.started_ms-?3)))";
+
+pub fn backlog(
+    db: &Connection,
+    provider: CloudProvider,
+    now: i64,
+) -> Result<(u64, Option<i64>, u64, u64), String> {
+    db.query_row(
+        &format!(
+            "WITH local_work AS ({FIT_LOCAL_PENDING_RANGES})
+          SELECT count(*) FILTER(WHERE next_attempt_ms<=?2 AND {READY_INPUT}),
+                 max(0,?2-min(created_ms)),
+                 count(*) FILTER(WHERE next_attempt_ms<=?2 AND NOT {READY_INPUT}),
+                 count(*) FILTER(WHERE next_attempt_ms>?2)
+          FROM cloud_tasks AS task WHERE provider=?1 AND state IN ('pending','submitted')"
+        ),
+        params![
+            provider_name(provider),
+            now,
+            FIT_CONTINUATION_GAP_MS,
+            CANDIDATE_POLICY.max_window_ms
+        ],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                r.get(1)?,
+                r.get::<_, i64>(2)? as u64,
+                r.get::<_, i64>(3)? as u64,
+            ))
+        },
+    )
+    .map_err(|e| e.to_string())
 }
 
 pub fn take_task_fair(
@@ -2933,12 +3043,7 @@ pub fn take_task_fair(
          SELECT id,target_kind,target_id,target_version,model_id,started_ms,ended_ms,source,state,attempts,
             submit_attempts,updated_ms,remote_id
          FROM cloud_tasks AS task WHERE provider=?1 AND state IN ('pending','submitted') AND next_attempt_ms<=?2
-           AND (provider!='llm' OR target_kind!='candidate' OR (
-             (manual=1 OR NOT EXISTS(SELECT 1 FROM local_work
-               WHERE started_ms<max(task.ended_ms,min(?2,task.started_ms+?4)) AND ended_ms>task.started_ms))
-             AND NOT EXISTS(SELECT 1 FROM candidate_windows older
-               WHERE older.state IN ('pending','processing')
-                 AND older.started_ms<task.started_ms AND older.ended_ms>=task.started_ms-?3)))
+           AND {READY_INPUT}
          ORDER BY (?5 IS NOT NULL AND (manual=1 OR task.ended_ms>=?5 OR
              (target_kind='candidate' AND EXISTS(SELECT 1 FROM newest_chain WHERE id=task.target_id)))) DESC,
              {order} LIMIT 1"),params![provider_name(provider),now,FIT_CONTINUATION_GAP_MS,CANDIDATE_POLICY.max_window_ms,cutover],
@@ -3147,6 +3252,7 @@ pub fn retry_task_in(tx: &Transaction<'_>, id: Uuid, now: i64) -> Result<(), Str
     };
     let count=tx.execute("UPDATE cloud_tasks SET state=CASE WHEN provider='asr' THEN 'submitted' ELSE 'pending' END,
         next_attempt_ms=?2,error_code=NULL,updated_ms=?2,attempts=0,retry_failures=0,
+        possible_charges=0,active_request=NULL,
         remote_id=coalesce(?3,remote_id),
         submit_attempts=CASE WHEN ?3 IS NOT NULL THEN 0 ELSE submit_attempts END
         WHERE id=?1 AND (state='failed' OR (state='complete' AND provider='asr' AND
@@ -3171,7 +3277,7 @@ pub fn retry_task_in(tx: &Transaction<'_>, id: Uuid, now: i64) -> Result<(), Str
     Ok(())
 }
 
-fn cloud_task_by_id(db: &Connection, id: Uuid) -> Result<CloudTask, String> {
+pub(crate) fn cloud_task_by_id(db: &Connection, id: Uuid) -> Result<CloudTask, String> {
     db.query_row("SELECT provider,target_kind,target_id,target_version,model_id,started_ms,ended_ms,source,remote_id,attempts,submit_attempts,updated_ms FROM cloud_tasks WHERE id=?1", [id.to_string()], |r| {
         Ok(CloudTask {
             id, provider: if r.get::<_,String>(0)? == "llm" { CloudProvider::Llm } else { CloudProvider::Asr },
@@ -3227,6 +3333,10 @@ pub fn task_failed_with_retry(
 ) -> Result<(), String> {
     let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
     let db = &tx;
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM cloud_tasks WHERE id=?1 AND target_version=?2
+        AND state IN ('processing','submitted') AND attempts=?3 AND (provider='llm' OR coalesce(remote_id,id)=?4))",
+        params![task.id.to_string(),task.target_version,task.attempts,task.remote_id.to_string()],
+        |r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? {return Ok(());}
     if task.target_kind == "workflow" && !task_current(db, task)? {
         supersede_task(db, task, now)?;
         return tx.commit().map_err(|error| error.to_string());
@@ -3263,10 +3373,24 @@ pub fn task_failed_with_retry(
             || error.starts_with("provider_invalid_json_content_")
             || error == "invalid_fit_schema"
             || error.starts_with("invalid_fit_boundary_"));
-    let retry = if invalid_fit_output {
-        retry_failures < 3
+    let exhausted = task.provider == CloudProvider::Llm
+        && db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM cloud_tasks WHERE id=?1 AND possible_charges>=3)",
+                [task.id.to_string()],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| e.to_string())?;
+    let retry = !exhausted
+        && if invalid_fit_output {
+            retry_failures < 3
+        } else {
+            transient && (credential_wait || retry_failures < 8)
+        };
+    let error = if exhausted && (transient || invalid_fit_output) {
+        "paid_retry_exhausted"
     } else {
-        transient && (credential_wait || retry_failures < 8)
+        error
     };
     let scale = attempts.min(10);
     let base_delay = (30_000_i64 * scale * scale).min(10 * 60 * 1000);
@@ -4551,6 +4675,206 @@ mod tests {
     }
 
     #[test]
+    fn invalid_model_title_releases_the_owner_for_an_independent_task() {
+        let mut db = db();
+        let provider = CloudProvider::Llm;
+        set_configured(&db, provider, "deepseek-flash").unwrap();
+        coarse(&db, "input", 1000, 9000, "合成文字");
+        let tx = db.transaction().unwrap();
+        for start in [1000, 5000] {
+            reorganization::enqueue(
+                &tx, Uuid::new_v4(), start, start + 2500, "整理",
+                EventSources::Microphone, 10_000,
+            ).unwrap();
+        }
+        tx.commit().unwrap();
+        let task = take_task(&mut db, provider, 10_000).unwrap().unwrap();
+        let input = llm_input(&db, &task).unwrap();
+        let mut proposal = summary_result(&task, serde_json::json!("摘要"));
+        proposal["events"][0]["title"] = serde_json::json!("   ");
+        let runtime = crate::task_runtime::Runtime::new(Default::default());
+        let mut saves = 0;
+        let error = runtime.persist(crate::task_runtime::Lane::Llm, || {
+            saves += 1;
+            assert_eq!(saves, 1, "a malformed title must not retry a disk write");
+            publish_fit_with_input(&mut db, &task, &input, proposal.clone(), 10_001)
+        }).unwrap_err();
+        assert_eq!(error, "invalid_fit_schema");
+        task_failed(&db, &task, &error, 10_002).unwrap();
+        let independent = take_task(&mut db, provider, 10_003).unwrap().unwrap();
+        assert_ne!(independent.id, task.id);
+        assert_eq!(independent.start, 5000);
+    }
+
+    #[test]
+    fn old_account_failure_preserves_prior_charges_on_reconfiguration() {
+        for prior in [2_i64, 3] {
+            let (mut db, task) = summary_fixture();
+            let provider = CloudProvider::Llm;
+            let id = task.id.to_string();
+            task_failed(&db, &task, "provider_http_401", 100_001).unwrap();
+            for attempt in 0..=prior {
+                db.execute("INSERT INTO usage_requests(id,capability,model_id,connection_id,task_id,purpose,
+                    started_ms,observed_ms,price_id,state) SELECT ?1,'llm',m.id,'old',?2,'processing',
+                    100000,100000,p.id,?3 FROM usage_prices p,usage_models m WHERE m.capability='llm' LIMIT 1",
+                    params![Uuid::new_v4().to_string(),id,if attempt == prior {"rejected"} else {"unknown"}]).unwrap();
+            }
+            db.execute("DELETE FROM core_migrations WHERE name='account_charge_backfill_v1'", []).unwrap();
+            crate::task_runtime::init(&db).unwrap();
+            recover_tasks(&mut db, 100_002).unwrap();
+            set_configured_with_credential(&db, provider, "deepseek-flash", "replacement").unwrap();
+            let now = crate::now_ms().unwrap()+10_000;
+            let retry = take_task(&mut db, provider, now).unwrap();
+            if prior == 2 {
+                let retry = retry.unwrap();
+                assert_eq!(retry.submit_attempts, 2);
+                crate::usage::authorize(&mut db, &retry, "deepseek-flash", "replacement", None, None, now).unwrap();
+                task_failed(&db, &retry, "provider_transport", now+1).unwrap();
+            } else {
+                assert!(retry.is_none());
+            }
+            assert!(take_task(&mut db, provider, now+1_000_000).unwrap().is_none());
+            let row = db.query_row("SELECT possible_charges,error_code FROM cloud_tasks WHERE id=?1",
+                [id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).unwrap();
+            assert_eq!(row, (3, "paid_retry_exhausted".into()));
+        }
+    }
+
+    #[test]
+    fn exhausted_event_attempt_marks_only_current_automatic_tag_failure() {
+        let mut db = db();
+        let provider = CloudProvider::Llm;
+        set_configured(&db, provider, "deepseek-flash").unwrap();
+        coarse(&db, "input", 1000, 9000, "合成文字");
+        for (manual, shifted) in [(false, false),(true, false),(false,true)] {
+            let id = Uuid::new_v4();
+            let tx = db.transaction().unwrap();
+            tx.execute("INSERT INTO named_events(id,started_ms,ended_ms,title,source_mask,revision,origin,
+                boundary_locked,title_locked,asr_required,created_ms) VALUES(?1,0,10000,'fixture',1,1,'manual',1,1,0,0)",
+                [id.to_string()]).unwrap();
+            tx.execute("INSERT INTO event_workflow(event_id,tag_state,manual) VALUES(?1,'pending',?2)",
+                params![id.to_string(),manual]).unwrap();
+            rebuild::enqueue(&tx,id,10001).unwrap();
+            tx.execute("UPDATE cloud_tasks SET state='processing',possible_charges=3 WHERE target_id=?1",
+                [id.to_string()]).unwrap();
+            if shifted {
+                tx.execute("UPDATE named_events SET ended_ms=12000 WHERE id=?1",[id.to_string()]).unwrap();
+            }
+            tx.commit().unwrap();
+            recover_tasks(&mut db,10002).unwrap();
+            let tag = db.query_row("SELECT tag_state FROM event_workflow WHERE event_id=?1",
+                [id.to_string()], |r|r.get::<_,String>(0)).unwrap();
+            assert_eq!(tag, if manual || shifted { "pending" } else { "failed" });
+        }
+    }
+
+    #[test]
+    fn lost_paid_results_survive_restart_stop_at_three_and_publish_once() {
+        let (mut db, mut task) = summary_fixture();
+        let p = CloudProvider::Llm;
+        let mut now = 100_000;
+        for attempt in 1..=3 {
+            let id = crate::usage::authorize(
+                &mut db,
+                &task,
+                "deepseek-flash",
+                "test:credential",
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+            assert!(!id.is_empty());
+            assert!(crate::task_runtime::current_attempt(&db, &task).unwrap());
+            assert!(
+                crate::usage::authorize(
+                    &mut db,
+                    &task,
+                    "deepseek-flash",
+                    "test:credential",
+                    None,
+                    None,
+                    now
+                )
+                .is_err()
+            );
+            if attempt == 2 {
+                task_failed(&db, &task, "provider_transport", now).unwrap();
+            }
+            recover_tasks(&mut db, now + 1).unwrap();
+            now += 1_000_000;
+            assert!(!crate::task_runtime::current_attempt(&db, &task).unwrap());
+            let next = take_task(&mut db, p, now).unwrap();
+            if attempt < 3 {
+                task = next.unwrap();
+            } else {
+                assert!(next.is_none());
+            }
+        }
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM usage_requests WHERE state='unknown' AND cost_nano IS NULL",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            task_views(&db, p, 5).unwrap()[0].error_code.as_deref(),
+            Some("paid_retry_exhausted")
+        );
+    }
+
+    #[test]
+    fn rejected_call_refunds_one_reservation_and_result_waits_for_disk() {
+        let (mut db, task) = summary_fixture();
+        let model = "deepseek-flash";
+        let p = CloudProvider::Llm;
+        let admit = |db: &mut Connection, t: &CloudTask, now| {
+            crate::usage::authorize(db, t, model, "test:credential", None, None, now)
+        };
+        set_paused(&db, p, true).unwrap();
+        assert_eq!(
+            admit(&mut db, &task, 100_000).unwrap_err(),
+            "queue_deferred"
+        );
+        set_paused(&db, p, false).unwrap();
+        let id = admit(&mut db, &task, 100_000).unwrap();
+        crate::usage::reject_request(&db, &id).unwrap();
+        crate::usage::reject_request(&db, &id).unwrap();
+        task_failed(&db, &task, "provider_http_429", 101_000).unwrap();
+        let retry = take_task(&mut db, p, 2_000_000).unwrap().unwrap();
+        admit(&mut db, &retry, 2_000_000).unwrap();
+        assert!(!crate::task_runtime::current_attempt(&db, &task).unwrap());
+        assert_eq!(
+            db.query_row(
+                "SELECT possible_charges FROM cloud_tasks WHERE id=?1",
+                [task.id.to_string()],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        let input = llm_input(&db, &retry).unwrap();
+        let output = summary_result(&retry, serde_json::json!("合成摘要"));
+        let count = crate::task_runtime::reject_two_writes(
+            &mut db,
+            crate::task_runtime::Lane::Llm,
+            "INSERT ON named_events",
+            |db| publish_fit_with_input(db, &retry, &input, output.clone(), 2_000_001),
+        );
+        assert_eq!(count, 1);
+        assert!(!crate::task_runtime::current_attempt(&db, &retry).unwrap());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM usage_requests", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
     fn automatic_candidates_close_on_wall_clock_deadline_and_remain_idempotent() {
         let mut db = db();
         let start = 1_000;
@@ -4728,6 +5052,22 @@ mod tests {
                 next.id
             );
         }
+    }
+
+    #[test]
+    fn retry_gaps_merge_per_source_without_hiding_short_captured_intervals() {
+        let db = db();
+        db.execute_batch("INSERT INTO media_gaps(id,source,started_ms,ended_ms,reason) VALUES
+            ('a','system',1000,3000,'source_failure'),
+            ('b','microphone',1500,5000,'source_failure'),
+            ('c','system',3000,3150,'source_start_gap'),
+            ('d','system',3150,6000,'source_failure'),
+            ('e','system',6400,8200,'source_failure');").unwrap();
+        let gaps = timeline_gaps(&db,0,9000,9000).unwrap();
+        assert_eq!(gaps.len(),3);
+        assert_eq!((gaps[0].started_ms, gaps[0].ended_ms),(1000,6000));
+        assert_eq!(gaps[1].source, AudioSource::Microphone);
+        assert_eq!(gaps[2].started_ms, 6400);
     }
 
     #[test]
@@ -6880,6 +7220,7 @@ mod tests {
             [task.id.to_string()],
         )
         .unwrap();
+        task.attempts = 10; // A real claim reads the latest attempt generation.
         task_failed(&db, &task, "provider_read_timeout", 200_000).unwrap();
         assert_eq!(
             db.query_row::<String, _, _>(

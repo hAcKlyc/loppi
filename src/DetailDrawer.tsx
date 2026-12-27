@@ -34,15 +34,20 @@ import {
 	TabPanel,
 	Tabs,
 } from "./Controls";
-import { entryTime, nearestSegmentIndex, pageCoversTime } from "./detail-entry";
+import { entryTime, nearestSegmentIndex } from "./detail-entry";
+import { bestSegments, type TranscriptMore } from "./detail-transcript";
 import {
-	bestSegments,
-	type TranscriptMore,
-	transcriptPageEnd,
-} from "./detail-transcript";
+	type Direction,
+	ordered,
+	type Reading,
+	readWindow,
+	rowTarget,
+	visibleRow,
+} from "./detail-window";
 import { MomentList } from "./MomentList";
 import { type Chunk, ContinuousPlayback } from "./playback";
 import { type SpeakerAction, SpeakerPicker } from "./SpeakerPicker";
+import type { DetailHit } from "./TimelineSearch";
 
 import {
 	useWorkflowTabs,
@@ -57,8 +62,12 @@ import { useWorkflowRequestId, workflow } from "./workflow-api";
 const PAGE_SIZE = 30;
 
 type Props = {
+	cleanupGeneration?: number;
+	cleanupKey?: string;
 	item: TimelineItem;
 	initialAt?: number;
+	hit?: DetailHit;
+	onPeopleActive?: (active: boolean) => void;
 	people: Person[];
 	peopleReady?: boolean;
 	peopleError?: string;
@@ -153,9 +162,86 @@ function LoadError({ message, retry }: { message: string; retry: () => void }) {
 	);
 }
 
-export function DetailDrawer({
+// Keep the actual drawer mounted while validating a cleanup. Rebuilding on
+// every raw-audio recycle loses edits and playback. The guard hides the entire
+// scope, including notes and late replies, until its validity is established.
+export function DetailDrawer(props: Props) {
+	const { item, cleanupGeneration = 0, cleanupKey = "" } = props;
+	const { started_ms, ended_ms } = item;
+	const callbacks = useRef(props);
+	callbacks.current = props;
+	const [verified, setVerified] = useState({
+		key: cleanupKey,
+		generation: cleanupGeneration,
+	});
+	const [failure, setFailure] = useState("");
+	const [retry, setRetry] = useState(0);
+	const checking = verified.key !== cleanupKey;
+	useLayoutEffect(() => {
+		if (!checking) return;
+		void retry;
+		let active = true;
+		setFailure("");
+		void core<CoreResponse & { valid: boolean }>({
+			type: "detail_valid",
+			from_ms: started_ms,
+			to_ms: ended_ms,
+			generation: verified.generation,
+		}).then(
+			(result) => {
+				if (!active) return;
+				if (result.valid)
+					setVerified({ key: cleanupKey, generation: cleanupGeneration });
+				else {
+					callbacks.current.onClose();
+					callbacks.current.onMessage("此范围的记录已清理，请重新打开详情。");
+				}
+			},
+			(cause) => {
+				if (active) setFailure(userError(cause));
+			},
+		);
+		return () => {
+			active = false;
+		};
+	}, [
+		checking,
+		cleanupKey,
+		cleanupGeneration,
+		started_ms,
+		ended_ms,
+		verified.generation,
+		retry,
+	]);
+	return (
+		<>
+			<div
+				style={{
+					display: "contents",
+					visibility: checking ? "hidden" : undefined,
+				}}
+				aria-hidden={checking || undefined}
+			>
+				<ActiveDetail {...props} />
+			</div>
+			{checking && failure && (
+				<Modal
+					title="无法确认详情是否已清理"
+					busy={false}
+					onClose={props.onClose}
+				>
+					<LoadError message={failure} retry={() => setRetry((n) => n + 1)} />
+				</Modal>
+			)}
+		</>
+	);
+}
+
+function ActiveDetail({
 	item,
 	initialAt,
+	hit,
+	onPeopleActive,
 	people,
 	peopleReady = true,
 	peopleError,
@@ -247,7 +333,13 @@ export function DetailDrawer({
 		coarse: false,
 		precise: false,
 	});
-	const hasMore = more.coarse || more.precise;
+	const [reading, setReading] = useState<Reading | null>(null);
+	const readingRef = useRef<Reading | null>(null);
+	const [beforeError, setBeforeError] = useState<string | null>(null);
+	const restore = useRef<ReturnType<typeof visibleRow>>(null);
+	const queuedRefresh = useRef(false);
+	const projecting = useRef(false);
+	const hasMore = reading ? !!reading.after : more.coarse || more.precise;
 	const [loadingPage, setLoadingPage] = useState(false);
 	const loading = useRef(false);
 	const [pageError, setPageError] = useState<string | null>(null);
@@ -256,6 +348,11 @@ export function DetailDrawer({
 	const [draft, setDraft] = useState("");
 	const [assigning, setAssigning] = useState<string | null>(null);
 	const speakerAnchor = useRef<HTMLButtonElement | null>(null);
+	useEffect(() => {
+		if (!assigning) return;
+		onPeopleActive?.(true);
+		return () => onPeopleActive?.(false);
+	}, [assigning, onPeopleActive]);
 	const [busy, setBusy] = useState(false);
 	const [infoError, setInfoError] = useState<string | null>(null);
 	const menu = useRef<HTMLDetailsElement>(null);
@@ -318,11 +415,26 @@ export function DetailDrawer({
 	});
 
 	const load = useCallback(
-		async (page: number, paging = false, refresh = false) => {
+		async function read(
+			page: number,
+			paging = false,
+			refresh = false,
+			direction: Direction = "after",
+		): Promise<void> {
+			if (
+				refresh &&
+				loading.current &&
+				(initialAt !== undefined || readingRef.current)
+			) {
+				queuedRefresh.current = true;
+				return;
+			}
 			if (paging && loading.current) return;
 			loading.current = true;
+			projecting.current = true;
 			setLoadingPage(true);
-			if (paging) setPageError(null);
+			if (direction === "before") setBeforeError(null);
+			else if (paging) setPageError(null);
 			const token = ++detailRequest.current;
 			let rebuildingAfterCleanup = false;
 			setDetailError(null);
@@ -339,125 +451,169 @@ export function DetailDrawer({
 				let loadedPage = 0;
 				let loadedVersion: string | undefined;
 				let loadedGeneration: number | undefined;
-				for (let attempt = 0; attempt < 2; attempt++) {
-					allCoarse.length = 0;
-					allPrecise.length = 0;
-					const appendPage = paging && attempt === 0;
-					loadedVersion = appendPage ? snapshotVersion.current : undefined;
-					loadedGeneration = appendPage ? cleanupGeneration.current : undefined;
-					let cleanupChanged = false;
-					if (appendPage) {
-						allCoarse.push(...detailRef.current.coarse_segments);
-						allPrecise.push(...detailRef.current.precise_segments);
-					}
-					for (let offset = appendPage ? page : 0; ; offset += PAGE_SIZE) {
-						const request = item.id
-							? {
-									type: "event_detail",
-									event_id: item.id,
-									offset,
-									limit: PAGE_SIZE,
-								}
-							: {
-									type: "range_detail",
-									started_ms: item.started_ms,
-									ended_ms: item.ended_ms,
-									sources: item.sources,
-									offset,
-									limit: PAGE_SIZE,
-								};
-						response = await core<{
-							type: "event";
-							id: string;
-							event: TimelineItem;
-							snapshot_version?: string;
-							cleanup_generation?: number;
-						}>(request);
-						if (token !== detailRequest.current) return;
+				const prior = readingRef.current;
+				const visible = visibleRow(transcriptRef.current);
+				const current = detailRef.current;
+				// A long scrolled ordinary detail switches to a seek when its visible
+				// window is refreshed. Never replay the entire prefix to find it.
+				const visibleTarget =
+					!paging &&
+					visible &&
+					(prior || page > 0) &&
+					(!prior || !visible.targetInView)
+						? rowTarget(current, visible.id)
+						: undefined;
+				const at =
+					initialAt !== undefined
+						? { at_ms: entryTime(current, initialAt), hit }
+						: undefined;
+				const target = visibleTarget ?? prior?.target ?? at;
+				if (target) {
+					const readPage = () =>
+						readWindow(
+							current,
+							target,
+							PAGE_SIZE,
+							prior,
+							paging ? direction : undefined,
+						);
+					const next = await readPage().catch(async (error) => {
 						if (
-							!rebuildingAfterCleanup &&
-							cleanupGeneration.current !== undefined &&
-							response.cleanup_generation !== undefined &&
-							response.cleanup_generation !== cleanupGeneration.current
-						) {
-							rebuildingAfterCleanup = true;
-							setTranscriptStale(true);
-						}
-						if (
-							refresh &&
-							offset === 0 &&
-							initialScroll.current === undefined &&
-							response.snapshot_version &&
-							response.snapshot_version === snapshotVersion.current &&
-							response.cleanup_generation === cleanupGeneration.current &&
-							response.event.id === detailRef.current.id &&
-							response.event.started_ms === detailRef.current.started_ms &&
-							response.event.ended_ms === detailRef.current.ended_ms &&
-							response.event.sources === detailRef.current.sources
-						) {
-							return;
-						}
-						if (
-							loadedGeneration !== undefined &&
-							response.cleanup_generation !== undefined &&
-							response.cleanup_generation !== loadedGeneration
-						) {
-							cleanupChanged = true;
-							break;
-						}
-						loadedGeneration ??= response.cleanup_generation;
-						loadedVersion =
-							!appendPage && offset === 0
-								? response.snapshot_version
-								: loadedVersion === response.snapshot_version
-									? loadedVersion
-									: undefined;
-						allCoarse.push(...response.event.coarse_segments);
-						allPrecise.push(...response.event.precise_segments);
-						loadedPage = offset;
-						const target = initialScroll.current;
-						const covered =
-							target === undefined ||
-							(pageCoversTime(
-								response.event.coarse_segments,
-								entryTime(response.event, target),
-								PAGE_SIZE,
-							) &&
-								pageCoversTime(
-									response.event.precise_segments,
-									entryTime(response.event, target),
-									PAGE_SIZE,
-								) &&
-								entryTime(response.event, target) <
-									transcriptPageEnd(
-										{
-											...response.event,
-											coarse_segments: allCoarse,
-											precise_segments: allPrecise,
-										},
-										{
-											coarse:
-												response.event.coarse_segments.length >= PAGE_SIZE,
-											precise:
-												response.event.precise_segments.length >= PAGE_SIZE,
-										},
-									));
-						if (offset >= page && covered) break;
-					}
-					if (cleanupChanged) {
-						// OFFSET addresses a different set after a deletion.
-						// Replace the window as a unit, preserving its scroll container.
+							token !== detailRequest.current ||
+							!paging ||
+							!(error instanceof Error) ||
+							!error.message.startsWith("detail_window_changed:")
+						)
+							throw error;
 						rebuildingAfterCleanup = true;
-						if (attempt === 0) continue;
-						throw new Error("转录在读取时又有清理，请重试");
-					}
+						setTranscriptStale(true);
+						readingRef.current = null;
+						return readWindow(current, target, PAGE_SIZE, null);
+					});
+					if (token !== detailRequest.current) return;
+					const { reading, result, event } = next;
 					if (
-						uniqueSegments(allCoarse).length === allCoarse.length &&
-						uniqueSegments(allPrecise).length === allPrecise.length
+						refresh &&
+						result.snapshot_version &&
+						result.snapshot_version === snapshotVersion.current &&
+						result.cleanup_generation === cleanupGeneration.current &&
+						prior?.pages.every(
+							(p) => p.snapshot_version === result.snapshot_version,
+						)
 					)
-						break;
-				}
+						return;
+					restore.current = visibleRow(transcriptRef.current);
+					if (
+						!prior &&
+						hit?.kind === "coarse" &&
+						reading.hidden.has(hit.item_id)
+					)
+						setTranscriptSource("coarse");
+					readingRef.current = reading;
+					setReading(reading);
+					setBeforeError(null);
+					setPageError(null);
+					response = result;
+					loadedGeneration = result.cleanup_generation;
+					loadedVersion = result.snapshot_version;
+					allCoarse.push(...event.coarse_segments);
+					allPrecise.push(...event.precise_segments);
+				} else
+					for (let attempt = 0; attempt < 2; attempt++) {
+						allCoarse.length = 0;
+						allPrecise.length = 0;
+						const appendPage = paging && attempt === 0;
+						loadedVersion = appendPage ? snapshotVersion.current : undefined;
+						loadedGeneration = appendPage
+							? cleanupGeneration.current
+							: undefined;
+						let cleanupChanged = false;
+						if (appendPage) {
+							allCoarse.push(...detailRef.current.coarse_segments);
+							allPrecise.push(...detailRef.current.precise_segments);
+						}
+						for (let offset = appendPage ? page : 0; ; offset += PAGE_SIZE) {
+							const request = item.id
+								? {
+										type: "event_detail",
+										event_id: item.id,
+										offset,
+										limit: PAGE_SIZE,
+									}
+								: {
+										type: "range_detail",
+										started_ms: item.started_ms,
+										ended_ms: item.ended_ms,
+										sources: item.sources,
+										offset,
+										limit: PAGE_SIZE,
+									};
+							response = await core<{
+								type: "event";
+								id: string;
+								event: TimelineItem;
+								snapshot_version?: string;
+								cleanup_generation?: number;
+							}>(request);
+							if (token !== detailRequest.current) return;
+							if (
+								!rebuildingAfterCleanup &&
+								cleanupGeneration.current !== undefined &&
+								response.cleanup_generation !== undefined &&
+								response.cleanup_generation !== cleanupGeneration.current
+							) {
+								rebuildingAfterCleanup = true;
+								setTranscriptStale(true);
+							}
+							if (
+								refresh &&
+								offset === 0 &&
+								initialScroll.current === undefined &&
+								response.snapshot_version &&
+								response.snapshot_version === snapshotVersion.current &&
+								response.cleanup_generation === cleanupGeneration.current &&
+								response.event.id === detailRef.current.id &&
+								response.event.started_ms === detailRef.current.started_ms &&
+								response.event.ended_ms === detailRef.current.ended_ms &&
+								response.event.sources === detailRef.current.sources
+							) {
+								return;
+							}
+							if (
+								loadedGeneration !== undefined &&
+								response.cleanup_generation !== undefined &&
+								response.cleanup_generation !== loadedGeneration
+							) {
+								cleanupChanged = true;
+								break;
+							}
+							loadedGeneration ??= response.cleanup_generation;
+							loadedVersion =
+								!appendPage && offset === 0
+									? response.snapshot_version
+									: loadedVersion === response.snapshot_version
+										? loadedVersion
+										: undefined;
+							allCoarse.push(...response.event.coarse_segments);
+							allPrecise.push(...response.event.precise_segments);
+							loadedPage = offset;
+							if (offset >= page) break;
+						}
+						if (cleanupChanged) {
+							// OFFSET addresses a different set after a deletion.
+							// Replace the window as a unit, preserving its scroll container.
+							rebuildingAfterCleanup = true;
+							if (attempt === 0) continue;
+							throw new Error("转录在读取时又有清理，请重试");
+						}
+						if (
+							uniqueSegments(allCoarse).length === allCoarse.length &&
+							uniqueSegments(allPrecise).length === allPrecise.length
+						)
+							break;
+					}
 				if (!response) return;
+				projecting.current = false;
 				setPlayhead((current) =>
 					Math.max(
 						response.event.started_ms,
@@ -514,7 +670,12 @@ export function DetailDrawer({
 				snapshotVersion.current = loadedVersion;
 			} catch (error) {
 				if (token === detailRequest.current) {
-					if (rebuildingAfterCleanup) {
+					if (
+						rebuildingAfterCleanup ||
+						String(error).includes("event_not_found:")
+					) {
+						setReading(null);
+						readingRef.current = null;
 						setDetail((current) => ({
 							...current,
 							coarse_segments: [],
@@ -525,22 +686,36 @@ export function DetailDrawer({
 						cleanupGeneration.current = undefined;
 						setTranscriptStale(false);
 						setDetailError(userError(error));
-					} else if (paging) setPageError(userError(error));
+					} else if (paging && direction === "before")
+						setBeforeError(userError(error));
+					else if (paging) setPageError(userError(error));
 					else setDetailError(userError(error));
 				}
 			} finally {
 				if (token === detailRequest.current) {
 					loading.current = false;
+					projecting.current = false;
 					setLoadingPage(false);
+					if (queuedRefresh.current) {
+						queuedRefresh.current = false;
+						void read(offset.current, false, true);
+					}
 				}
 			}
 		},
-		[item.id, item.started_ms, item.ended_ms, item.sources],
+		[item.id, item.started_ms, item.ended_ms, item.sources, initialAt, hit],
 	);
 
 	useEffect(() => {
 		if (refreshToken >= 0 && editing === null && assigning === null)
 			void load(offset.current, false, true);
+		else if ((editing || assigning) && projecting.current) {
+			// An older snapshot must not silently change an edit's expected revision.
+			detailRequest.current++;
+			queuedRefresh.current = false;
+			loading.current = false;
+			setLoadingPage(false);
+		}
 	}, [load, refreshToken, editing, assigning]);
 	useEffect(() => {
 		if (editing !== null || assigning !== null) return;
@@ -551,7 +726,7 @@ export function DetailDrawer({
 			item.completion_state !== current.completion_state ||
 			item.completed_ms !== current.completed_ms
 		)
-			void load(offset.current);
+			void load(offset.current, false, true);
 	}, [
 		load,
 		editing,
@@ -582,6 +757,8 @@ export function DetailDrawer({
 	useEffect(
 		() => () => {
 			detailRequest.current += 1;
+			queuedRefresh.current = false;
+			loading.current = false;
 		},
 		[],
 	);
@@ -1000,8 +1177,15 @@ export function DetailDrawer({
 		() =>
 			transcriptSource === "coarse"
 				? detail.coarse_segments
-				: bestSegments(detail, more),
-		[transcriptSource, detail, more],
+				: reading
+					? ordered<CoarseSegment | PreciseSegment>([
+							...detail.precise_segments,
+							...detail.coarse_segments.filter(
+								(s) => !reading.hidden.has(s.id),
+							),
+						])
+					: bestSegments(detail, more),
+		[transcriptSource, detail, more, reading],
 	);
 	useEffect(() => {
 		const sentinel = moreRef.current;
@@ -1040,25 +1224,69 @@ export function DetailDrawer({
 		load,
 	]);
 
+	const focused =
+		reading &&
+		!playing &&
+		initialAt !== undefined &&
+		playhead === entryTime(detail, initialAt) &&
+		(playSource === "both" || !hit?.source || playSource === hit.source);
+	const explicit = focused
+		? hit?.kind === "coarse" || hit?.kind === "precise"
+		: false;
+	const focusId = explicit
+		? hit?.item_id
+		: reading?.target.at_ms === playhead
+			? reading?.matched
+			: null;
+	const matchIndex =
+		focused && focusId
+			? segments.findIndex(
+					(s) =>
+						s.id === focusId &&
+						(playSource === "both" || s.source === playSource),
+				)
+			: -1;
 	const positionedIndex =
 		!playing && playhead < detail.ended_ms
-			? nearestSegmentIndex(segments, playhead, playSource)
+			? matchIndex >= 0
+				? matchIndex
+				: explicit || (focused && reading?.status === "matched" && !!focusId)
+					? -1
+					: nearestSegmentIndex(segments, playhead, playSource)
 			: -1;
+	const notice =
+		reading &&
+		focused &&
+		reading.target.at_ms === playhead &&
+		reading.status !== "matched"
+			? {
+					gap: "此刻没有对应文字，邻近发言已按实际时间列出。",
+					replaced: "原记录已更新或移除，请重新搜索。",
+					cleared: "此处记录已清理。",
+					pending: "此刻尚无对应文字，正在等待转写。",
+				}[reading.status]
+			: null;
 	useLayoutEffect(() => {
 		const at = initialScroll.current;
 		const list = transcriptRef.current;
-		if (at === undefined || !detailReady || !list) return;
-		const index = nearestSegmentIndex(
-			segments,
-			entryTime(detail, at),
-			playSource,
-		);
+		if (!detailReady || !list || tab !== "transcript") return;
+		const saved = restore.current;
+		restore.current = null;
+		if (at === undefined && !saved) return;
+		const index =
+			at === undefined
+				? segments.findIndex((s) => s.id === saved?.id)
+				: positionedIndex >= 0
+					? positionedIndex
+					: nearestSegmentIndex(segments, entryTime(detail, at), playSource);
 		const row = list.querySelectorAll<HTMLElement>(".transcript-row")[index];
 		if (row)
 			list.scrollTop +=
-				row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+				row.getBoundingClientRect().top -
+				list.getBoundingClientRect().top -
+				(saved?.top ?? 0);
 		initialScroll.current = undefined;
-	}, [detailReady, detail, segments, playSource]);
+	}, [detailReady, detail, segments, playSource, positionedIndex, tab]);
 	const labels = useMemo(
 		() => new Map(localSpeakers.map((s) => [s.group_id, s.name])),
 		[localSpeakers],
@@ -1719,6 +1947,11 @@ export function DetailDrawer({
 								retry={() => void load(offset.current)}
 							/>
 						)}
+						{tab === "transcript" && notice && (
+							<div role="status" className="transcript-location">
+								{notice}
+							</div>
+						)}
 						<TabPanel
 							tabsId={tabsId}
 							value="transcript"
@@ -1736,6 +1969,25 @@ export function DetailDrawer({
 							}}
 						>
 							{!detailReady && !detailError && <DetailSkeleton />}
+							{reading?.before && (
+								<div className="transcript-pagination">
+									{beforeError ? (
+										<LoadError
+											message={`之前文字加载失败：${beforeError}`}
+											retry={() => void load(0, true, false, "before")}
+										/>
+									) : (
+										<Button
+											type="button"
+											tone="quiet"
+											disabled={loadingPage || !!editing || !!assigning}
+											onClick={() => void load(0, true, false, "before")}
+										>
+											加载更早的文字
+										</Button>
+									)}
+								</div>
+							)}
 							{detailReady && segments.length === 0 && !hasMore && (
 								<div className="detail-empty">
 									<strong>还没有转录文字</strong>
@@ -1765,17 +2017,19 @@ export function DetailDrawer({
 							)}
 							{(detailReady ? segments : []).map((segment, index) => {
 								const current =
+									(!focused || (matchIndex === index && !notice)) &&
 									playhead >= segment.started_ms &&
 									playhead < segment.ended_ms &&
 									playhead < detail.ended_ms &&
 									(playSource === "both" || playSource === segment.source);
 								return (
 									<div
-										className={`transcript-row${current || index === positionedIndex ? " is-current" : ""}`}
+										data-segment={segment.id}
+										className={`transcript-row${current || index === positionedIndex ? (notice ? " is-nearby" : " is-current") : ""}`}
 										aria-current={
 											current
 												? "time"
-												: index === positionedIndex
+												: index === positionedIndex && !notice
 													? true
 													: undefined
 										}

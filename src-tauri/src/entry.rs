@@ -27,7 +27,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 #[cfg(windows)]
-static LAST_ATTENTION: Mutex<Option<Uuid>> = Mutex::new(None);
+static LAST_ATTENTION: Mutex<[Option<Uuid>; 8]> = Mutex::new([None; 8]);
 
 unsafe extern "C" {
     fn loppi_entry_active() -> i32;
@@ -192,6 +192,8 @@ pub struct EntryRuntime {
     query: Mutex<()>,
     wake: (Mutex<bool>, Condvar),
     stopped: AtomicBool,
+    suspended: AtomicBool,
+    observe_only: AtomicBool,
     path: PathBuf,
 }
 
@@ -230,9 +232,9 @@ fn presentation(s: Option<&ServiceState>) -> (Appearance, Option<String>, Option
                 Appearance::Partial,
                 Some(
                     if s.microphone_enabled && !s.microphone_recording {
-                        "麦克风暂不可用，可在设置中检查"
+                        "仅电脑声音录制中，麦克风暂不可用"
                     } else {
-                        "电脑声音暂不可用，可在设置中检查"
+                        "仅麦克风录制中，电脑声音暂不可用"
                     }
                     .into(),
                 ),
@@ -307,6 +309,58 @@ fn presentation(s: Option<&ServiceState>) -> (Appearance, Option<String>, Option
         },
     )
 }
+// Only sample non-interactive privacy/device readiness while a source is in
+// backoff. Never run a probe, open a device or grant recording intent here.
+#[derive(Default)]
+struct RecoveryEdges([Option<bool>; 2]);
+impl RecoveryEdges {
+    fn observe(
+        &mut self,
+        state: &ServiceState,
+        readiness: [bool; 2],
+    ) -> Vec<loppi_protocol::AudioSource> {
+        use loppi_protocol::AudioSource::{Microphone, System};
+        let mut resumed = Vec::new();
+        for (index, (phase, source)) in [
+            (state.microphone_phase, Microphone),
+            (state.system_phase, System),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if phase != Phase::Unavailable {
+                self.0[index] = None;
+            } else if self.0[index].replace(readiness[index]) == Some(false) && readiness[index] {
+                resumed.push(source);
+            }
+        }
+        resumed
+    }
+    fn poll(&mut self, state: &ServiceState) {
+        if state.microphone_phase != Phase::Unavailable && state.system_phase != Phase::Unavailable
+        {
+            self.0 = [None; 2];
+            return;
+        }
+        let permissions = crate::privacy_snapshot();
+        #[cfg(target_os = "macos")]
+        let system = if permissions.tap_required {
+            permissions.tap_ready
+        } else {
+            permissions.screen_and_system_audio == 1
+        };
+        #[cfg(windows)]
+        let system = permissions.system_audio == 1;
+        let mic = permissions.microphone == 3 && permissions.microphone_available;
+        for source in self.observe(state, [mic, system]) {
+            let _ = loppi_protocol::send_existing(
+                ClientKind::Gui,
+                Request::RetryAudioSource { source },
+            );
+        }
+    }
+}
+
 impl EntryRuntime {
     pub fn new(path: PathBuf) -> Arc<Self> {
         let prefs = std::fs::read(&path)
@@ -337,6 +391,8 @@ impl EntryRuntime {
             query: Mutex::new(()),
             wake: (Mutex::new(false), Condvar::new()),
             stopped: AtomicBool::new(false),
+            suspended: AtomicBool::new(false),
+            observe_only: AtomicBool::new(false),
             path,
         })
     }
@@ -347,20 +403,40 @@ impl EntryRuntime {
         *self.wake.0.lock().unwrap() = true;
         self.wake.1.notify_one();
     }
+    pub fn suspend(&self) {
+        self.suspended.store(true, Ordering::Release);
+    }
+    pub fn continue_observing(&self) {
+        // A late quit may have persisted a pause. Do not implicitly reactivate
+        // capture when the user only asked to return to the main window.
+        self.observe_only.store(true, Ordering::Release);
+        self.suspended.store(false, Ordering::Release);
+        self.request_refresh();
+    }
+    pub fn activated(&self) {
+        self.observe_only.store(false, Ordering::Release);
+    }
     pub fn refresh(&self, app: &tauri::AppHandle) {
-        if self.stopped.load(Ordering::Acquire) {
+        if self.stopped.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire) {
             return;
         }
         let _query = self.query.lock().unwrap();
-        if self.stopped.load(Ordering::Acquire) {
+        if self.stopped.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire) {
             return;
         }
-        let result =
-            loppi_protocol::send_from(ClientKind::Gui, Request::AppOpened).and_then(|r| match r {
-                Response::Status { state, .. } => Ok(state),
-                Response::Error { code, message, .. } => Err(format!("{code}: {message}")),
-                _ => Err("unexpected status response".into()),
-            });
+        let result = loppi_protocol::send_from(
+            ClientKind::Gui,
+            if self.observe_only.load(Ordering::Acquire) {
+                Request::Status
+            } else {
+                Request::AppOpened
+            },
+        )
+        .and_then(|r| match r {
+            Response::Status { state, .. } => Ok(state),
+            Response::Error { code, message, .. } => Err(format!("{code}: {message}")),
+            _ => Err("unexpected status response".into()),
+        });
         let (snapshot, changed) = {
             let mut inner = self.inner.lock().unwrap();
             let previous = inner.snapshot.clone();
@@ -377,7 +453,7 @@ impl EntryRuntime {
         // Window queries can synchronously dispatch to that same main thread,
         // so publishing must never keep the IPC drain lock held.
         drop(_query);
-        if self.stopped.load(Ordering::Acquire) {
+        if self.stopped.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire) {
             return;
         }
         #[cfg(windows)]
@@ -388,7 +464,8 @@ impl EntryRuntime {
         {
             let host = app.clone();
             let _ = app.run_on_main_thread(move || {
-                let mut last = LAST_ATTENTION.lock().unwrap();
+                let mut last_by_kind = LAST_ATTENTION.lock().unwrap();
+                let last = &mut last_by_kind[notice.kind.code() as usize - 1];
                 let accepted = if *last == Some(notice.id) {
                     true
                 } else {
@@ -431,8 +508,14 @@ impl EntryRuntime {
     pub fn start(self: &Arc<Self>, app: tauri::AppHandle) {
         let runtime = Arc::clone(self);
         std::thread::spawn(move || {
+            let mut devices = RecoveryEdges::default();
             while !runtime.stopped.load(Ordering::Acquire) {
                 runtime.refresh(&app);
+                if !runtime.suspended.load(Ordering::Acquire)
+                    && let Some(state) = runtime.snapshot().state
+                {
+                    devices.poll(&state);
+                }
                 let pending = runtime.wake.0.lock().unwrap();
                 let (mut pending, _) = runtime
                     .wake
@@ -514,6 +597,11 @@ async fn native<T: Send + 'static>(
 }
 extern "C" fn native_event(kind: i32, value: i32, generation: u64) {
     let Some(app) = HOST.get() else { return };
+    #[cfg(target_os = "macos")]
+    if kind == 15 {
+        crate::lifecycle::request_quit(app);
+        return;
+    }
     if kind == 13 {
         crate::updater::reconsider_schedule(app);
         return;
@@ -938,7 +1026,11 @@ pub async fn entry_action(app: tauri::AppHandle, action: Action) -> Result<Actio
     // All handling, including resetting the slot, belongs to this blocking job.
     // A disconnected WebView cannot leave an action permanently in flight.
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let activate = matches!(request, Request::Start { .. } | Request::Resume { .. });
         let response = loppi_protocol::send_from_with_id(ClientKind::Gui, request, id);
+        if activate && matches!(&response,Ok(reply) if !matches!(reply,Response::Error{..})) {
+            runtime.activated();
+        }
         {
             let mut inner = runtime.inner.lock().unwrap();
             if let Some(p) = inner.pending.get_mut(&key) {
@@ -1015,6 +1107,22 @@ mod tests {
         );
         std::fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn device_backoff_is_woken_only_on_the_matching_ready_edge() {
+        use loppi_protocol::AudioSource::*;
+        let mut s = state();
+        s.microphone_phase = Phase::Unavailable;
+        s.system_phase = Phase::Unavailable;
+        let mut devices = RecoveryEdges::default();
+        assert!(devices.observe(&s, [false, false]).is_empty());
+        assert_eq!(devices.observe(&s, [true, false]), vec![Microphone]);
+        assert!(devices.observe(&s, [true, false]).is_empty());
+        assert_eq!(devices.observe(&s, [true, true]), vec![System]);
+        s.system_phase = Phase::Disabled;
+        assert!(devices.observe(&s, [true, false]).is_empty());
+        assert!(devices.observe(&s, [true, true]).is_empty());
+    }
+
     fn state() -> ServiceState {
         serde_json::from_value(serde_json::json!({"revision":1,"enabled_intent":true,"paused_intent":false,"storage_paused":false,"microphone_enabled":true,"system_enabled":true,"capture_state":"recording","reason":null,"microphone_recording":true,"system_recording":true,"microphone_reason":null,"system_reason":null,"microphone_phase":"recording","system_phase":"recording","capture_blocker":"none"})).unwrap()
     }

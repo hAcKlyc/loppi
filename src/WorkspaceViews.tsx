@@ -33,6 +33,7 @@ import {
 	TabPanel,
 	Tabs,
 } from "./Controls";
+import { queueNote } from "./cloud-queue";
 import { taskNeedsRecognition, taskStatus } from "./cloud-task-status";
 import {
 	type EntryMode,
@@ -271,10 +272,31 @@ export function QueueView({
 				selected={taskProvider ? "details" : section}
 				inert={taskProvider !== null || section !== "queue"}
 			>
+				{queues.some((q) => q.progress?.local_saving) && (
+					<p className="queue-blocked" role="status">
+						本地分析结果等待保存，写入恢复后自动继续。
+					</p>
+				)}
 				<div className="queue-grid">
 					{(["llm", "asr"] as const).map((provider) => {
 						const queue = queues.find((item) => item.provider === provider);
 						const queueReady = queuesReady && queue !== undefined;
+						// A provider block does not change the user's pause intent.
+						const setPaused = (paused: boolean) => {
+							if (!queue?.configured || busy || queue.checking || !queueReady)
+								return;
+							void onMutate(
+								{
+									type: "set_cloud_paused",
+									...(queue.progress
+										? { expected_revision: queue.progress.revision }
+										: {}),
+									provider: queue.provider,
+									paused,
+								},
+								paused ? "队列已暂停" : "队列已继续",
+							);
+						};
 						const queueError =
 							queuesError ||
 							(queuesReady && !queue ? "未返回该服务的队列状态" : undefined);
@@ -284,6 +306,9 @@ export function QueueView({
 									<div>
 										<h2>{recognitionServices[provider].title}</h2>
 										<p>{recognitionServices[provider].description}</p>
+										{queue && queueNote(queue) && (
+											<p role="status">{queueNote(queue)}</p>
+										)}
 										{queueReady &&
 											queue &&
 											(!queue.configured || queue.blocked_reason) && (
@@ -293,6 +318,17 @@ export function QueueView({
 														: queue.blocked_reason === "provider_http_402"
 															? "余额不足。充值后继续，符合条件的任务会自动补跑"
 															: "处理受阻，请检查服务配置后继续"}
+													{queue.configured &&
+														queue.blocked_reason &&
+														!queue.paused && (
+															<Button
+																tone="quiet"
+																disabled={busy || queue.checking}
+																onClick={() => setPaused(false)}
+															>
+																恢复处理
+															</Button>
+														)}
 												</p>
 											)}
 									</div>
@@ -307,25 +343,11 @@ export function QueueView({
 												{queue && (
 													<Switch
 														label={recognitionServices[provider].title}
-														checked={
-															!queue.paused &&
-															!queue.blocked_reason &&
-															queue.configured
+														checked={queue.configured && !queue.paused}
+														disabled={
+															busy || !queue.configured || queue.checking
 														}
-														disabled={busy || !queue.configured}
-														onChange={() =>
-															void onMutate(
-																{
-																	type: "set_cloud_paused",
-																	provider: queue.provider,
-																	paused:
-																		!queue.paused && !queue.blocked_reason,
-																},
-																queue.paused || queue.blocked_reason
-																	? "队列已继续"
-																	: "队列已暂停",
-															)
-														}
+														onChange={() => setPaused(!queue.paused)}
 													/>
 												)}
 											</LoadBoundary>

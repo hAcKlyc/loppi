@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useRef, useState } from "react";
 import { core, type ServiceState, userError } from "./api";
 import { Button, Switch } from "./Controls";
+import { sourceStatus } from "./capture-status";
 import { LoadBoundary } from "./LoadingState";
 import { audioPermissionHelp, desktopPlatform } from "./platform";
 import {
@@ -82,7 +83,7 @@ export function ModelPreparation({
 										: "重新检查"}
 						</Button>
 					)}
-					{models?.error && (
+					{models?.error && models.phase !== "waiting_resources" && (
 						<p className="error" role="alert">
 							{modelErrors[models.error] ?? "组件准备失败，请重试"}
 						</p>
@@ -150,7 +151,7 @@ export function ModelPreparation({
 						</span>
 					</div>
 					<p>组件已包含在应用中，启动时自动检查，无需额外下载。</p>
-					{models?.error && (
+					{models?.error && models.phase !== "waiting_resources" && (
 						<p className="error">
 							{modelErrors[models.error] ?? "组件准备失败，请重试"}
 						</p>
@@ -258,6 +259,9 @@ export function SourcePreparation({
 						const enabled = mic
 							? state?.microphone_enabled
 							: state?.system_enabled;
+						const progress = mic
+							? state?.microphone_progress
+							: state?.system_progress;
 						const ready = mic
 							? privacy?.microphone === 3
 							: systemAudioPrepared(privacy);
@@ -348,6 +352,9 @@ export function SourcePreparation({
 											? "；实际可用性以开始录制为准"
 											: ""}
 									</p>
+									{enabled && sourceStatus(progress) && (
+										<p>{sourceStatus(progress)}</p>
+									)}
 									{enabled && (!ready || unavailable) && (
 										<Button
 											type="button"

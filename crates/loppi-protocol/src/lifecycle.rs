@@ -4,55 +4,136 @@ use crate::platform::OpenOptions;
 use serde_json::{Value, json};
 use std::fs::File;
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::{RwLock, RwLockReadGuard};
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Default)]
 pub(crate) struct Session {
     ready: bool,
-    stopped: bool,
+    generation: u64,
+    failure: Option<(Instant, String)>,
+    failures: u32,
 }
+
+impl Session {
+    fn record_failure(&mut self, message: String) -> String {
+        self.ready = false;
+        let seconds = (1u64 << self.failures.min(5)).min(30);
+        self.failures = self.failures.saturating_add(1);
+        self.failure = Some((
+            Instant::now() + Duration::from_secs(seconds),
+            message.clone(),
+        ));
+        message
+    }
+}
+
 static SESSION: RwLock<Session> = RwLock::new(Session {
     ready: false,
-    stopped: false,
+    generation: 0,
+    failure: None,
+    failures: 0,
 });
+// Set before draining even when a long export owns a shared lease.
+static STOPPING: AtomicBool = AtomicBool::new(false);
 const WAIT: Duration = Duration::from_secs(30);
-
-pub(crate) fn gui_request() -> Result<RwLockReadGuard<'static, Session>, String> {
-    let read = SESSION.read().map_err(|e| e.to_string())?;
-    if read.stopped {
+pub fn freeze_gui_requests() {
+    STOPPING.store(true, Ordering::Release);
+}
+fn active() -> Result<(), String> {
+    if STOPPING.load(Ordering::Acquire) {
         return Err("loppi 正在退出".into());
     }
-    if read.ready {
-        return Ok(read);
+    Ok(())
+}
+
+type RecoveryListener = Box<dyn Fn(Option<Result<(), String>>) + Send + Sync>;
+static LISTENER: std::sync::OnceLock<RecoveryListener> = std::sync::OnceLock::new();
+
+pub fn set_gui_recovery_listener(
+    listener: impl Fn(Option<Result<(), String>>) + Send + Sync + 'static,
+) {
+    let _ = LISTENER.set(Box::new(listener));
+}
+
+pub(crate) fn existing_lease() -> Result<RwLockReadGuard<'static, Session>, String> {
+    active()?;
+    let lease = SESSION.read().map_err(|e| e.to_string())?;
+    active()?;
+    Ok(lease)
+}
+
+// Do not promote a read lease, and never resend bytes after entering send_with_policy.
+pub(crate) fn gui_connection(
+    socket: &Path,
+) -> Result<(RwLockReadGuard<'static, Session>, UnixStream), String> {
+    active()?;
+    let read = SESSION.read().map_err(|e| e.to_string())?;
+    active()?;
+    if read.ready
+        && let Ok(stream) = UnixStream::connect(socket)
+    {
+        return Ok((read, stream));
     }
+    let generation = read.generation;
     drop(read);
     let mut session = SESSION.write().map_err(|e| e.to_string())?;
-    if session.stopped {
-        return Err("loppi 正在退出".into());
+    active()?;
+    if let Some((until, message)) = &session.failure
+        && (generation != session.generation || Instant::now() < *until)
+    {
+        return Err(message.clone());
     }
-    if !session.ready {
-        ensure_current()?;
+    if !session.ready || generation == session.generation {
+        session.generation = session.generation.wrapping_add(1);
+        if let Some(listener) = LISTENER.get() {
+            listener(None);
+        }
+        let result = ensure_current();
+        if let Some(listener) = LISTENER.get() {
+            listener(Some(result.clone()));
+        }
+        if let Err(reason) = result {
+            return Err(session.record_failure(reason));
+        }
         session.ready = true;
+        session.failures = 0;
+        session.failure = None;
     }
     drop(session);
     let read = SESSION.read().map_err(|e| e.to_string())?;
-    if read.stopped {
-        return Err("loppi 正在退出".into());
+    active()?;
+    if !read.ready {
+        return Err("后台连接已失效，请重试".into());
     }
-    Ok(read)
+    UnixStream::connect(socket)
+        .map(|stream| (read, stream))
+        .map_err(|e| format!("后台重新连接失败：{e}"))
+}
+
+pub fn retry_gui_connection() -> Result<(), String> {
+    active()?;
+    let mut session = SESSION.write().map_err(|e| e.to_string())?;
+    active()?;
+    session.failure = None;
+    Ok(())
 }
 
 /// Drain GUI requests first; unlike send_from(Quit), never starts a Core to stop it.
 pub fn quit_gui_core() -> Result<(), String> {
-    let mut session = SESSION.write().map_err(|e| e.to_string())?;
-    session.stopped = true;
+    freeze_gui_requests();
+    let _session = SESSION.write().map_err(|e| e.to_string())?;
     let directory = data_dir()?;
     if !directory.exists() {
         return Ok(());
     }
     let _gate = lock(&directory.join("lifecycle.lock"))?;
-    if inspect()?.is_some() {
+    if let Some(build) = inspect()? {
+        if build != build_info("core") {
+            return Err("后台版本已改变，未向其他版本发出退出指令".into());
+        }
         stop(false)?;
     }
     wait_stopped(&directory)
@@ -62,9 +143,29 @@ pub fn quit_gui_core() -> Result<(), String> {
 /// inspect the owner again: shutdown may have succeeded before installation failed.
 pub fn resume_gui_core() -> Result<(), String> {
     let mut session = SESSION.write().map_err(|e| e.to_string())?;
-    session.ready = false;
-    session.stopped = false;
+    *session = Session {
+        generation: session.generation.wrapping_add(1),
+        ..Session::default()
+    };
+    STOPPING.store(false, Ordering::Release);
     Ok(())
+}
+
+/// No launch or handoff. A missing socket alone does not prove the owner stopped.
+pub fn check_gui_owner() -> Result<bool, String> {
+    let directory = data_dir()?;
+    if !directory.exists() {
+        return Ok(false);
+    }
+    let _gate = lock(&directory.join("lifecycle.lock"))?;
+    match inspect()? {
+        Some(build) if build == build_info("core") => Ok(true),
+        Some(_) => Err("后台版本已改变，请使用对应版本的应用".into()),
+        None => {
+            wait_stopped(&directory)?;
+            Ok(false)
+        }
+    }
 }
 
 // Raw JSON intentionally decouples this stable handshake from ServiceState.
@@ -108,20 +209,40 @@ fn ensure_current() -> Result<(), String> {
     }
     // Validate the replacement before asking the running owner to leave.
     let binary = core_binary_path()?;
-    let output = crate::platform::command(&binary)
+    let mut probe = crate::platform::command(&binary)
         .arg("--build-info")
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match probe.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline && active().is_ok() => {
+                thread::sleep(Duration::from_millis(10))
+            }
+            _ => {
+                let _ = probe.kill();
+                let _ = probe.wait();
+                return Err("检查后台版本超时或已取消".into());
+            }
+        }
+    }
+    let output = probe.wait_with_output().map_err(|e| e.to_string())?;
     let bundled: BuildInfo = serde_json::from_slice(&output.stdout)
         .map_err(|_| "安装包后台版本无效，请重新安装完整的 loppi")?;
     if !output.status.success() || bundled != expected {
         return Err("安装包组件版本不一致，请重新安装完整的 loppi".into());
     }
+    active()?;
     let mode = match owner {
         Some(_) => Some(stop(true)?),
         None => None,
     };
     wait_stopped(&directory)?;
+    active()?;
     let mut command = crate::platform::command(binary);
     command.arg("serve");
     if let Some(mode) = mode {
@@ -135,22 +256,50 @@ fn ensure_current() -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("无法启动新版 loppi 后台：{e}"))?;
-    // Reap if this GUI remains alive after its Core exits.
+    // Keep the local child handle until ownership is verified. Never
+    // signal a PID obtained via the socket, a lock file or a previous run.
+    wait_for_start(&mut child, WAIT, || match inspect()? {
+        Some(build) if build == expected => Ok(true),
+        Some(_) => Err("另一个版本的 loppi 正在使用后台，请退出旧版应用后重试".into()),
+        None => {
+            active()?;
+            Ok(false)
+        }
+    })?;
     thread::spawn(move || {
         let _ = child.wait();
     });
-    let deadline = Instant::now() + WAIT;
-    loop {
-        match inspect()? {
-            Some(build) if build == expected => return Ok(()),
-            Some(_) => return Err("另一个版本的 loppi 正在使用后台，请退出旧版应用后重试".into()),
-            None => {}
+    Ok(())
+}
+
+fn wait_for_start(
+    child: &mut std::process::Child,
+    timeout: Duration,
+    mut ready: impl FnMut() -> Result<bool, String>,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let result = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Err("loppi 后台启动后提前结束".into()),
+            Err(e) => break Err(e.to_string()),
+            Ok(None) => {}
         }
-        if Instant::now() >= deadline {
-            return Err("loppi 后台启动超时，请重试".into());
+        match ready() {
+            Ok(true) => return Ok(()),
+            Err(reason) => break Err(reason),
+            Ok(false) => {}
         }
-        thread::sleep(Duration::from_millis(50));
-    }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break Err("loppi 后台启动超时，请重试".into());
+        }
+        thread::sleep(left.min(Duration::from_millis(50)));
+    };
+    let _ = child.kill();
+    child
+        .wait()
+        .map_err(|e| format!("未能确认启动进程已结束：{e}"))?;
+    result
 }
 
 fn newer(running: &BuildInfo, bundled: &BuildInfo) -> Result<bool, String> {
@@ -249,6 +398,26 @@ fn wait_stopped(directory: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn unconfirmed_children_are_reaped_on_timeout_cancel_and_bad_handshake() {
+        for failure in [None, Some("cancelled"), Some("invalid handshake")] {
+            for _ in 0..20 {
+                let mut child = std::process::Command::new("/bin/sleep")
+                    .arg("30")
+                    .spawn()
+                    .unwrap();
+                let result =
+                    wait_for_start(&mut child, Duration::from_millis(5), || match failure {
+                        Some(reason) => Err(reason.into()),
+                        None => Ok(false),
+                    });
+                assert!(result.is_err());
+                assert!(child.try_wait().unwrap().is_some());
+            }
+        }
+    }
+
     #[test]
     fn never_replace_a_newer_release_or_same_version_newer_build() {
         let base = build_info("core");

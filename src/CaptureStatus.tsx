@@ -173,7 +173,8 @@ export function CaptureStatus({
 					role="status"
 					aria-live="polite"
 				>
-					{view.label}，{view.subtitle}
+					{view.label}
+					{!view.subtitle.startsWith("已保存到") && `，${view.subtitle}`}
 				</span>
 			</section>
 			{feedback && (

@@ -133,12 +133,14 @@ pub fn init(db: &Connection) -> Result<(), String> {
     migrate_samples(db)
 }
 
+// Casting the bound text in these per-segment lookups preserves the column
+// indexes and keeps SQLite from recompiling the cached plan on each bind.
 fn bucket(db: &Connection, segment: Uuid) -> Result<String, String> {
     let parts: (String, String, String) = db
         .prepare_cached(
             "SELECT t.target_kind,t.target_id,t.target_version
              FROM precise_segments p JOIN transcript_tasks t ON t.id=p.task_id
-             AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms WHERE p.id=?1",
+             AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms WHERE p.id=CAST(?1 AS TEXT)",
         )
         .map_err(|e| e.to_string())?
         .query_row([segment.to_string()], |r| {
@@ -185,12 +187,14 @@ fn evidence(
 }
 
 fn current_group(db: &Connection, segment: Uuid) -> Result<Option<String>, String> {
-    db.prepare_cached("SELECT group_id FROM precise_group_membership WHERE segment_id=?1")
-        .map_err(|e| e.to_string())?
-        .query_row([segment.to_string()], |r| r.get::<_, Option<String>>(0))
-        .optional()
-        .map(Option::flatten)
-        .map_err(|e| e.to_string())
+    db.prepare_cached(
+        "SELECT group_id FROM precise_group_membership WHERE segment_id=CAST(?1 AS TEXT)",
+    )
+    .map_err(|e| e.to_string())?
+    .query_row([segment.to_string()], |r| r.get::<_, Option<String>>(0))
+    .optional()
+    .map(Option::flatten)
+    .map_err(|e| e.to_string())
 }
 
 fn evidence_current(db: &Connection, work: &EnrollmentWork) -> Result<bool, String> {
@@ -248,7 +252,7 @@ fn single_candidate(
         .prepare_cached(
             "SELECT o.source,o.vector,q.voiced_ms,q.score
       FROM voice_observations o JOIN voice_observation_quality q ON q.segment_id=o.segment_id
-      WHERE o.segment_id=?1 AND o.state='ready' AND o.model_version=?2",
+      WHERE o.segment_id=CAST(?1 AS TEXT) AND o.state='ready' AND o.model_version=CAST(?2 AS TEXT)",
         )
         .map_err(|e| e.to_string())?
         .query_row(params![segment.to_string(), VOICE_MODEL_VERSION], |r| {
@@ -750,7 +754,7 @@ fn scene_has_other_segment(
     let mut scenes = db
         .prepare_cached(
             "SELECT target_kind,target_id,target_version FROM transcript_tasks
-             WHERE id=?1 AND started_ms<=?2 AND ended_ms>=?3",
+             WHERE id=CAST(?1 AS TEXT) AND started_ms<=?2 AND ended_ms>=?3",
         )
         .map_err(|e| e.to_string())?;
     let mut rows = scenes
@@ -762,8 +766,9 @@ fn scene_has_other_segment(
            CROSS JOIN precise_segments p INDEXED BY precise_segments_task_time ON p.task_id=t.id
              AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
            WHERE t.provider='asr' AND t.state='complete'
-             AND t.target_kind=?1 AND t.target_id=?2 AND t.target_version=?3
-             AND p.source=?4 AND p.id!=?5 AND (?6 IS NULL OR p.id!=?6)
+             AND t.target_kind=CAST(?1 AS TEXT) AND t.target_id=CAST(?2 AS TEXT)
+             AND t.target_version=CAST(?3 AS TEXT)
+             AND p.source=CAST(?4 AS TEXT) AND p.id!=?5 AND (?6 IS NULL OR p.id!=?6)
              AND p.started_ms<?8 AND p.ended_ms>?7)",
         )
         .map_err(|e| e.to_string())?;

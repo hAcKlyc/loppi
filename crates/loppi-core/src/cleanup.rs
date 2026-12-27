@@ -84,25 +84,46 @@ fn count(db: &Connection, sql: &str, start: i64, end: i64, mask: i64) -> Result<
 }
 
 fn selection_signature(db: &Connection, start: i64, end: i64, mask: i64) -> Result<String, String> {
+    // Preserve the exact signed rows (including already cleared blocks).
+    // A short block overlapping the range must start near it. The disjoint
+    // long-interval branch also covers arbitrarily long legacy recordings.
     let mut hasher = Sha256::new();
     for (tag, sql) in [
         (
             "audio",
             "SELECT id||'|'||coalesce(media_path,'')||'|'||bytes||'|'||
           retention_decision||'|'||analysis_state FROM audio_blocks
-          WHERE started_ms<?2 AND ended_ms>?1 AND
+          WHERE rowid IN (
+              SELECT rowid FROM audio_blocks INDEXED BY audio_blocks_started
+                WHERE started_ms>=?1-60000 AND started_ms<?2 AND ended_ms>?1
+              UNION ALL
+              SELECT rowid FROM audio_blocks INDEXED BY recycle_long_audio
+                WHERE ended_ms-started_ms>60000 AND ended_ms>?1 AND started_ms<?1-60000
+          ) AND
           ((source='microphone' AND ?3&1!=0) OR (source='system' AND ?3&2!=0)) ORDER BY id",
         ),
         (
             "coarse",
             "SELECT id||'|'||text FROM coarse_segments
-          WHERE started_ms<?2 AND ended_ms>?1 AND
+          WHERE rowid IN (
+              SELECT rowid FROM coarse_segments INDEXED BY coarse_segments_time
+                WHERE started_ms>=?1-3600000 AND started_ms<?2 AND ended_ms>?1
+              UNION ALL
+              SELECT rowid FROM coarse_segments INDEXED BY coarse_segments_calendar_long
+                WHERE ended_ms-started_ms>3600000 AND ended_ms>?1 AND started_ms<?1-3600000
+          ) AND
           ((source='microphone' AND ?3&1!=0) OR (source='system' AND ?3&2!=0)) ORDER BY id",
         ),
         (
             "precise",
             "SELECT id||'|'||text FROM precise_segments
-          WHERE started_ms<?2 AND ended_ms>?1 AND
+          WHERE rowid IN (
+              SELECT rowid FROM precise_segments INDEXED BY precise_segments_time
+                WHERE started_ms>=?1-3600000 AND started_ms<?2 AND ended_ms>?1
+              UNION ALL
+              SELECT rowid FROM precise_segments INDEXED BY precise_detail_long
+                WHERE ended_ms-started_ms>3600000 AND ended_ms>?1 AND started_ms<?1-3600000
+          ) AND
           ((source='microphone' AND ?3&1!=0) OR (source='system' AND ?3&2!=0)) ORDER BY id",
         ),
         (
@@ -139,7 +160,13 @@ fn selection_signature(db: &Connection, start: i64, end: i64, mask: i64) -> Resu
             "local_speaker",
             "SELECT a.segment_id||'|'||a.group_id||'|'||a.updated_ms
              FROM local_speaker_assignments a JOIN precise_segments p ON p.id=a.segment_id
-             WHERE p.started_ms<?2 AND p.ended_ms>?1 AND
+             WHERE p.rowid IN (
+              SELECT rowid FROM precise_segments INDEXED BY precise_segments_time
+                WHERE started_ms>=?1-3600000 AND started_ms<?2 AND ended_ms>?1
+              UNION ALL
+              SELECT rowid FROM precise_segments INDEXED BY precise_detail_long
+                WHERE ended_ms-started_ms>3600000 AND ended_ms>?1 AND started_ms<?1-3600000
+          ) AND
              ((p.source='microphone' AND ?3&1!=0) OR (p.source='system' AND ?3&2!=0)) ORDER BY a.segment_id",
         ),
         (
@@ -374,21 +401,26 @@ pub struct PreviewScope {
 /// A range is eligible only when the *whole* retained block is safe to
 /// evict. Keep prospective ASR input until the candidate and the workflow
 /// have made their decisions, even when there is no cloud task row yet.
-pub fn recyclable_block(
+pub(crate) type Recyclable = (String, PreviewScope, i64);
+
+pub(crate) fn recyclable_by_id(
     db: &Connection,
     now: i64,
-    id: Option<&str>,
-) -> Result<Option<(String, PreviewScope, i64)>, String> {
-    let row: Option<(String,i64,i64,i64,i64)> = db.query_row(
-        "SELECT b.id,b.started_ms,b.ended_ms,CASE b.source WHEN 'microphone' THEN 1 ELSE 2 END,b.bytes
+    id: &str,
+) -> Result<Option<Recyclable>, String> {
+    let mut stmt = db.prepare_cached("SELECT b.id,b.started_ms,b.ended_ms,CASE b.source WHEN 'microphone' THEN 1 ELSE 2 END,b.bytes
          FROM audio_blocks b
          WHERE b.media_path IS NOT NULL AND b.analysis_state='complete'
            AND b.retention_decision!='pending_vad_v2' AND b.ended_ms<?1
-           AND (?2 IS NULL OR b.id=?2)
-           AND NOT EXISTS(SELECT 1 FROM audio_blocks other
+           AND b.id=?2
+           AND NOT EXISTS(SELECT 1 FROM audio_blocks other INDEXED BY audio_blocks_source_time
              WHERE other.source=b.source AND other.media_path IS NOT NULL AND other.id!=b.id
-             AND other.started_ms<b.ended_ms AND other.ended_ms>b.started_ms)
-           AND NOT EXISTS(SELECT 1 FROM coarse_jobs j WHERE j.source=b.source
+             AND other.started_ms>=b.started_ms-60000 AND other.started_ms<b.ended_ms AND other.ended_ms>b.started_ms)
+           AND NOT EXISTS(SELECT 1 FROM audio_blocks other INDEXED BY recycle_long_audio
+             WHERE other.media_path IS NOT NULL AND other.ended_ms-other.started_ms>60000
+             AND other.source=b.source AND other.id!=b.id AND other.started_ms<b.ended_ms
+             AND other.ended_ms>b.started_ms)
+           AND NOT EXISTS(SELECT 1 FROM coarse_jobs j INDEXED BY recycle_coarse WHERE j.source=b.source
              AND j.started_ms<b.ended_ms AND j.ended_ms>b.started_ms AND j.state IN ('pending','processing','failed'))
            AND NOT EXISTS(SELECT 1 FROM voice_observations v WHERE v.source=b.source
              AND v.started_ms<b.ended_ms AND v.ended_ms>b.started_ms AND v.state IN ('pending','processing'))
@@ -398,7 +430,7 @@ pub fn recyclable_block(
            AND NOT EXISTS(SELECT 1 FROM cloud_tasks j WHERE j.provider='asr'
              AND (j.source=b.source OR j.source IS NULL) AND j.started_ms<b.ended_ms
              AND j.ended_ms>b.started_ms AND j.state IN ('pending','submitted','processing','failed'))
-           AND NOT EXISTS(SELECT 1 FROM candidate_windows w WHERE w.started_ms<b.ended_ms
+           AND NOT EXISTS(SELECT 1 FROM candidate_windows w INDEXED BY recycle_unfinished_candidates WHERE w.started_ms<b.ended_ms
              AND w.ended_ms>b.started_ms AND w.state!='complete')
            AND NOT EXISTS(SELECT 1 FROM named_events e
              LEFT JOIN event_asr_state a ON a.event_id=e.id
@@ -413,10 +445,13 @@ pub fn recyclable_block(
              OR EXISTS(SELECT 1 FROM named_events e WHERE e.deleted_ms IS NULL
               AND e.started_ms<=b.started_ms AND e.ended_ms>=b.ended_ms
               AND e.source_mask & (CASE b.source WHEN 'microphone' THEN 1 ELSE 2 END)!=0))
-         ORDER BY b.started_ms,b.id LIMIT 1",
-        params![now.saturating_sub(60_000),id],
-        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
-    ).optional().map_err(|e| e.to_string())?;
+         ").map_err(|e|e.to_string())?;
+    let row: Option<(String, i64, i64, i64, i64)> = stmt
+        .query_row(params![now.saturating_sub(60_000), id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .optional()
+        .map_err(|e| e.to_string())?;
     row.map(|(id, start, end, mask, bytes)| {
         Ok((
             id,
@@ -432,6 +467,24 @@ pub fn recyclable_block(
         ))
     })
     .transpose()
+}
+
+#[cfg(test)]
+pub fn recyclable_block(
+    db: &Connection,
+    now: i64,
+    id: Option<&str>,
+) -> Result<Option<Recyclable>, String> {
+    if let Some(id) = id {
+        return recyclable_by_id(db, now, id);
+    }
+    let mut scan = crate::recycling::Scan::default();
+    while !scan.exhausted() {
+        if let Some(candidate) = scan.next(db, now)? {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
 }
 
 pub fn record_recycling(
@@ -689,7 +742,13 @@ pub fn originals(db: &Connection, scope: &PreviewScope) -> Result<Vec<OriginalAu
         .prepare(
             "SELECT id,session_id,source,started_ms,ended_ms,sample_start,
       frames,bytes,media_path,speech_active FROM audio_blocks WHERE media_path IS NOT NULL
-      AND started_ms<?2 AND ended_ms>?1 ORDER BY started_ms,id",
+      AND rowid IN (
+              SELECT rowid FROM audio_blocks INDEXED BY audio_blocks_started
+                WHERE started_ms>=?1-60000 AND started_ms<?2 AND ended_ms>?1
+              UNION ALL
+              SELECT rowid FROM audio_blocks INDEXED BY recycle_long_audio
+                WHERE ended_ms-started_ms>60000 AND ended_ms>?1 AND started_ms<?1-60000
+          ) ORDER BY started_ms,id",
         )
         .map_err(|error| error.to_string())?;
     let rows = stmt
@@ -1354,19 +1413,39 @@ pub fn delete_file(directory: &Path, job: &str) -> Result<bool, String> {
     match fs::remove_file(directory.join(relative)) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            Err("deletion_denied".into())
+        }
         Err(_) => Ok(false),
     }
 }
 
+#[cfg(test)]
 pub fn finish_deletion(db: &Connection, job: &str, deleted: bool, now: i64) -> Result<(), String> {
+    acknowledge_deletion(db, job, &Ok(deleted), now)
+}
+
+pub fn acknowledge_deletion(
+    db: &Connection,
+    job: &str,
+    result: &Result<bool, String>,
+    now: i64,
+) -> Result<(), String> {
+    let deleted = matches!(result, Ok(true));
+    let error = match result {
+        Ok(true) => None,
+        Err(code) if code == "deletion_denied" => Some("deletion_denied"),
+        _ => Some("unlink_failed"),
+    };
     db.execute(
         "UPDATE media_deletion_jobs SET completed_ms=?2,error_code=?3
       WHERE media_path=?1 AND completed_ms IS NULL",
-        params![
-            job,
-            if deleted { Some(now) } else { None },
-            if deleted { None } else { Some("unlink_failed") }
-        ],
+        params![job, if deleted { Some(now) } else { None }, error],
     )
     .map_err(|e| e.to_string())?;
     if deleted {
@@ -1398,6 +1477,38 @@ pub fn drain_deletions(db: &Connection, directory: &Path, now: i64) -> Result<u6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signature_covers_legacy_long_and_cleared_media_across_the_short_boundary() {
+        let store = crate::Store::new(Connection::open_in_memory().unwrap()).unwrap();
+        let db = &store.db;
+        db.execute_batch("INSERT INTO audio_blocks(id,session_id,source,started_ms,ended_ms,sample_start,frames,bytes,media_path,retention_decision,analysis_state,speech_active)
+            VALUES ('long','a','microphone',0,90000,0,4320000,100,NULL,'retain_speech_v2','complete',1),
+                   ('short','b','microphone',20000,80001,0,2880048,100,NULL,'retain_speech_v2','complete',1),
+                   ('outside','c','microphone',0,80000,0,3840000,100,NULL,'retain_speech_v2','complete',1);
+            INSERT INTO coarse_segments VALUES('segment','long','a','microphone',0,3610000,'first','fixture');").unwrap();
+        let signature = || selection_signature(db, 80000, 85000, 1).unwrap();
+        let a = signature();
+        db.execute(
+            "UPDATE audio_blocks SET bytes=bytes+1 WHERE id='outside'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(a, signature());
+        for id in ["long", "short"] {
+            let before = signature();
+            db.execute("UPDATE audio_blocks SET bytes=bytes+1 WHERE id=?1", [id])
+                .unwrap();
+            assert_ne!(before, signature());
+        }
+        let before = selection_signature(db, 3600001, 3600005, 1).unwrap();
+        db.execute("UPDATE coarse_segments SET text='changed'", [])
+            .unwrap();
+        assert_ne!(
+            before,
+            selection_signature(db, 3600001, 3600005, 1).unwrap()
+        );
+    }
 
     #[test]
     fn recycling_preserves_candidate_input_before_asr_exists_and_selects_oldest_ready_block() {
@@ -1792,8 +1903,22 @@ mod tests {
         }
         let batch = deletion_batch(&db, "").unwrap();
         assert_eq!(batch.len(), 2);
-        assert!(!delete_file(directory.path(), bad).unwrap());
-        finish_deletion(&db, bad, false, 2).unwrap();
+        let failed = delete_file(directory.path(), bad);
+        // macOS can report EPERM for a directory and other platforms EISDIR.
+        assert!(
+            matches!(&failed, Ok(false))
+                || failed.as_ref().err().map(String::as_str) == Some("deletion_denied")
+        );
+        acknowledge_deletion(&db, bad, &failed, 2).unwrap();
+        let code:String=db.query_row("SELECT error_code FROM media_deletion_jobs WHERE media_path=?1 AND completed_ms IS NULL",[bad],|r|r.get(0)).unwrap();
+        assert_eq!(
+            code,
+            if failed.is_err() {
+                "deletion_denied"
+            } else {
+                "unlink_failed"
+            }
+        );
         assert!(delete_file(directory.path(), good).unwrap());
         // Crash between unlink and DB acknowledgement: replay still completes.
         assert!(delete_file(directory.path(), good).unwrap());

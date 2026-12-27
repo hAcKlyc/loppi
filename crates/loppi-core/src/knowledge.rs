@@ -195,6 +195,13 @@ pub fn init(db: &Connection) -> Result<(), String> {
          END;",
     )
     .map_err(|error| error.to_string())?;
+    // Keep the exact revision input order, including bindings pending review.
+    crate::storage::migrate(
+        db,
+        "speaker_bindings_person_current_v1",
+        "CREATE INDEX IF NOT EXISTS speaker_bindings_person_current
+          ON speaker_bindings(person_id,id) WHERE state IN ('active','pending_review');",
+    )?;
     // Historical repairs run once; live publication maintains these projections.
     crate::storage::migrate(
         db,
@@ -305,10 +312,12 @@ fn visible_segment(
     db: &Connection,
     segment_id: Uuid,
 ) -> Result<Option<(String, i64, i64)>, String> {
+    // Keep the UUID parameter typed on the right so SQLite can reuse the
+    // cached plan across a whole group without recompiling the task view.
     db.prepare_cached(
         "SELECT p.source,p.started_ms,p.ended_ms FROM precise_segments p
          JOIN transcript_tasks t ON t.id=p.task_id AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
-         WHERE p.id=?1 AND t.state='complete' AND
+         WHERE p.id=CAST(?1 AS TEXT) AND t.state='complete' AND
            ((t.target_kind='event' AND EXISTS (
               SELECT 1 FROM named_events e WHERE e.id=t.target_id
               AND e.deleted_ms IS NULL
@@ -1061,7 +1070,25 @@ pub fn search(
             let id: String = r.get(1)?;
             let source: Option<String> = r.get(2)?;
             let person: Option<String> = r.get(6)?;
+            let owner = if let Some(id) = r.get::<_, Option<String>>(8)? {
+                let event = r.get::<_, String>(9)? == "event";
+                let id = Uuid::parse_str(&id).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                Some(loppi_protocol::detail::Owner {
+                    id: event.then_some(id),
+                    manual_range_id: (!event).then_some(id),
+                    started_ms: r.get(10)?,
+                    ended_ms: r.get(11)?,
+                    sources: match r.get::<_, i64>(12)? {
+                        1 => loppi_protocol::EventSources::Microphone,
+                        2 => loppi_protocol::EventSources::System,
+                        _ => loppi_protocol::EventSources::Both,
+                    },
+                })
+            } else {
+                None
+            };
             Ok(SearchHit {
+                owner,
                 kind: r.get(0)?,
                 item_id: Uuid::parse_str(&id).map_err(|_| rusqlite::Error::InvalidQuery)?,
                 source: source.map(|s| {
@@ -1106,7 +1133,11 @@ fn search_sql(db: &Connection, query: Option<&str>) -> Result<(String, String), 
     let match_clause = if query.is_none() {
         "1"
     } else if common_phrase {
-        "EXISTS(SELECT 1 FROM search_fts WHERE rowid=sr.rowid AND search_fts MATCH ?4)"
+        // Both rowids are integers. Unary + keeps the timeline as the outer
+        // scan instead of sorting every hit by time. The uncorrelated IN
+        // builds a membership set once per use, even after a long stretch
+        // of newer non-matches. A correlated MATCH can exceed the deadline.
+        "+sr.rowid IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?4)"
     } else if use_fts {
         "sr.rowid IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?4)"
     } else {
@@ -1119,13 +1150,14 @@ fn search_sql(db: &Connection, query: Option<&str>) -> Result<(String, String), 
     } else {
         "1"
     };
+    // Resolve owners only after visibility, deduplication and pagination.
     let sql = format!(
         "WITH visible AS (SELECT sr.rowid AS result_rowid,sr.kind,sr.item_id,sr.source,
       sr.started_ms,sr.ended_ms,sr.text,
       (SELECT identity.person_id FROM precise_identity_projection identity
         WHERE identity.segment_id=p.id) AS person_id,
       (SELECT identity.person_name FROM precise_identity_projection identity
-        WHERE identity.segment_id=p.id) AS person_name,t.target_kind
+        WHERE identity.segment_id=p.id) AS person_name,t.target_kind,t.target_id
       FROM search_records sr
       LEFT JOIN precise_segments p ON sr.kind='precise' AND p.id=sr.item_id
       LEFT JOIN transcript_tasks t ON t.id=p.task_id AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
@@ -1134,15 +1166,23 @@ fn search_sql(db: &Connection, query: Option<&str>) -> Result<(String, String), 
           WHERE identity.segment_id=p.id AND identity.person_id=?3))
         AND {match_clause}
         AND (sr.kind!='precise' OR ({PRECISE_VISIBLE})))
-      SELECT hit.kind,hit.item_id,hit.source,hit.started_ms,hit.ended_ms,hit.text,
-        hit.person_id,hit.person_name FROM visible hit WHERE ({coarse_duplicate})
+      , page AS MATERIALIZED (
+      SELECT hit.* FROM visible hit
+      WHERE ({coarse_duplicate})
         AND (hit.kind!='precise' OR NOT EXISTS (SELECT 1 FROM visible twin
           WHERE twin.kind='precise' AND twin.source=hit.source
             AND twin.started_ms=hit.started_ms AND twin.ended_ms=hit.ended_ms
             AND twin.text=hit.text AND twin.result_rowid!=hit.result_rowid
             AND (twin.target_kind='event' AND hit.target_kind!='event'
               OR twin.target_kind=hit.target_kind AND twin.result_rowid<hit.result_rowid)))
-      ORDER BY hit.started_ms DESC,hit.result_rowid DESC LIMIT ?5 OFFSET ?6"
+      ORDER BY hit.started_ms DESC,hit.result_rowid DESC LIMIT ?5 OFFSET ?6)
+      SELECT hit.kind,hit.item_id,hit.source,hit.started_ms,hit.ended_ms,hit.text,
+        hit.person_id,hit.person_name,coalesce(e.id,m.id),hit.target_kind,
+        coalesce(e.started_ms,m.started_ms),coalesce(e.ended_ms,m.ended_ms),coalesce(e.source_mask,m.source_mask)
+      FROM page hit
+      LEFT JOIN named_events e ON hit.target_kind='event' AND e.id=hit.target_id
+      LEFT JOIN manual_ranges m ON hit.target_kind='range' AND m.id=hit.target_id
+      ORDER BY hit.started_ms DESC,hit.result_rowid DESC"
     );
     Ok((sql, search_text))
 }
@@ -2778,6 +2818,61 @@ mod tests {
     use crate::events;
     use loppi_protocol::{CloudProvider, EventSources};
 
+    #[test]
+    fn person_directory_index_preserves_review_inputs_and_revisions() {
+        let mut db = crate::Store::new(Connection::open_in_memory().unwrap())
+            .unwrap()
+            .db;
+        let tx = db.transaction().unwrap();
+        let b = create_person(&tx, "beta", 1).unwrap();
+        let a = create_person(&tx, "Alpha", 2).unwrap();
+        for (i, state) in ["active", "pending_review", "revoked"]
+            .into_iter()
+            .enumerate()
+        {
+            let id = Uuid::from_u128(99 - i as u128).to_string();
+            tx.execute(
+                "INSERT INTO speaker_bindings VALUES(?1,?1,?1,?2,'system',1,100,
+                'manual','segment',?3,1,1)",
+                params![id, a.to_string(), state],
+            )
+            .unwrap();
+        }
+        tx.execute(
+            "INSERT INTO voice_enrollment_requests VALUES('request',?1,'[]',0)",
+            [b.to_string()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let indexed = people(&db).unwrap();
+        assert_eq!(indexed[0].id, a);
+        assert!(indexed[1].enrollment_pending);
+        db.execute_batch(
+            "DROP INDEX speaker_bindings_person_current;
+            DELETE FROM core_migrations WHERE name='speaker_bindings_person_current_v1'",
+        )
+        .unwrap();
+        let old = people(&db).unwrap();
+        assert_eq!(
+            serde_json::to_value(indexed).unwrap(),
+            serde_json::to_value(&old).unwrap()
+        );
+        init(&db).unwrap();
+        init(&db).unwrap();
+        let plan:String = db.query_row("EXPLAIN QUERY PLAN SELECT id,original_segment_id,current_segment_id,state
+             FROM speaker_bindings WHERE person_id=?1 AND state IN ('active','pending_review') ORDER BY id",
+             [a.to_string()], |r|r.get(3)).unwrap();
+        assert!(plan.contains("speaker_bindings_person_current"), "{plan}");
+        db.execute(
+            "UPDATE speaker_bindings SET state='revoked' WHERE state='pending_review'",
+            [],
+        )
+        .unwrap();
+        let after = people(&db).unwrap();
+        assert_ne!(after[0].revision, old[0].revision);
+        assert_eq!(after[1].revision, old[1].revision);
+    }
+
     fn publish_voice(
         db: &mut Connection,
         work: &VoiceWork,
@@ -3815,6 +3910,40 @@ mod tests {
         assert_ne!(grouped[0].speaker, grouped[2].speaker);
         assert_eq!(grouped[0].person_id, Some(alice));
         assert_eq!(grouped[2].person_id, Some(bob));
+    }
+
+    #[test]
+    fn frequent_phrase_pages_past_newer_misses_in_time_then_rowid_order() {
+        let db = crate::Store::new(Connection::open_in_memory().unwrap())
+            .unwrap()
+            .db;
+        db.execute_batch(
+            "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<8500)
+             INSERT INTO search_records(kind,item_id,source,started_ms,ended_ms,text)
+             SELECT 'note',printf('00000000-0000-0000-0000-%012x',i),NULL,i/2,i/2+50,
+               CASE WHEN i<=4200 THEN '计划 Planning' ELSE '无关段落' END FROM ids;",
+        )
+        .unwrap();
+        for stats in ["", "ANALYZE"] {
+            db.execute_batch(stats).unwrap();
+            for (query, start) in [("PLANNING", 0), ("Planning", 2101)] {
+                let mut ids = Vec::new();
+                for offset in [0, 25] {
+                    ids.extend(
+                        search(&db, Some(query), start, 4300, None, offset, 25)
+                            .unwrap()
+                            .into_iter()
+                            .map(|hit| hit.item_id.as_u128()),
+                    );
+                }
+                assert_eq!(ids, (4151..=4200).rev().collect::<Vec<_>>());
+                let plan = search_query_plan(&db, Some(query), start, 4300);
+                assert!(
+                    plan.iter().any(|step| step.contains("LIST SUBQUERY")),
+                    "{plan:?}"
+                );
+            }
+        }
     }
 
     #[test]

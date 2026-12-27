@@ -118,3 +118,33 @@ test('recovered capacity keeps recording paused and offers the host resume contr
  const view=captureStatusView(snapshot('sleeping', {storage_paused:true,storage_recoverable:true,microphone_recording:false,system_recording:false}, {control:'resume'}));
  assert.equal(view.label,'已暂停'); assert.equal(view.subtitle,'空间已恢复，可继续记录'); assert.equal(view.action,'resume');
 });
+
+test('a failed or incomplete scan does not promise space or claim completed deletion', () => {
+ const render = (phase, extras={}) => captureStatusView(snapshot('interrupted', {storage_paused:true,
+  storage:{audio_quota_reached:true, recycle_audio:true,recycling_phase:phase,can_recycle:null,...extras}
+ })).subtitle;
+ assert.match(render('scanning'),/查找/);
+ assert.match(render('failed'),/失败/);
+ assert.match(render('stale'),/无法确认/);
+ assert.match(render('busy'),/媒体/);
+ assert.match(render('unavailable'),/暂无可清理/);
+ assert.match(render('protected'),/保护/);
+ assert.match(render('deleting'),/尚未释放/);
+ assert.match(render('busy',{recycling_stalled:true}),/一分钟/);
+ assert.match(render('failed',{recycle_delete_failed:true}),/删除失败/);
+});
+
+test('source proof distinguishes a live device, a saved block, and timeline lag', () => {
+ const waiting = snapshot('waiting', {microphone_recording:false,system_recording:false,microphone_phase:'starting',system_phase:'starting',
+  microphone_progress:{stage:'buffering'},system_progress:{stage:'connecting'}});
+ assert.equal(captureStatusView(waiting).label,'正在保存');
+ assert.match(captureStatusView(waiting).detail,/等待保存/);
+ const delayed = snapshot('listening',{microphone_progress:{stage:'saved',saved_until_ms:15000},system_progress:{stage:'indexing'}});
+ assert.match(captureStatusView(delayed).detail,/麦克风 · 已保存到/);
+ assert.match(captureStatusView(delayed).detail,/电脑声音 · 音频已保存，时间线更新中/);
+ for(const failed of ['microphone','system']) {
+  const view = captureStatusView(snapshot('partial',{[`${failed}_recording`]:false,[`${failed}_phase`]:'unavailable',[`${failed}_progress`]:{stage:'permission_denied'}}));
+  assert.equal(view.label,failed === 'microphone' ? '仅电脑声音录制中' : '仅麦克风录制中');
+  assert.match(view.detail,/录制权限已关闭/);
+ }
+});

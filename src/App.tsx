@@ -1,6 +1,12 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useRef,
+	useState,
+} from "react";
 import { AgentAccess } from "./AgentAccess";
 import {
 	type CloudProvider,
@@ -11,7 +17,6 @@ import {
 	dayBounds,
 	isEventStale,
 	type Moment,
-	type Person,
 	type ReviewItem,
 	type ServiceState,
 	type Sources,
@@ -24,12 +29,16 @@ import wordmark from "./assets/brand/wordmark.svg";
 import appIcon from "./assets/rabbit/app-icon-square.png";
 import { CaptureStatus, useCaptureControl } from "./CaptureStatus";
 import { Button, Field, Modal } from "./Controls";
+import { sourceStatus } from "./capture-status";
+import { QueueIntents } from "./cloud-queue";
 import { DetailDrawer } from "./DetailDrawer";
 import { type EntrySnapshot, getEntrySnapshot } from "./entry-api";
 import { PeopleView } from "./PeopleView";
 import { desktopPlatform } from "./platform";
+import type { DetailHit } from "./TimelineSearch";
 import { TimelineView } from "./TimelineView";
 import { adjacentRecordedDay, monthBoundaries } from "./timeline-view";
+import { usePeople } from "./usePeople";
 import { QueueView, SettingsView } from "./WorkspaceViews";
 import "./App.css";
 import "./analysis.css";
@@ -132,16 +141,34 @@ function App() {
 	const [privacy, setPrivacy] = useState<PrivacyStatus | null>(null);
 	const [loginStatus, setLoginStatus] = useState<number | null>(null);
 	const [queues, setQueues] = useState<CloudQueue[]>([]);
+	const queueIntents = useRef(new QueueIntents());
+	const latestQueues = useRef<CloudQueue[]>([]);
+	// Polls and mutation receipts can arrive out of order. Keep the toast
+	// and rendered controls on the same revision, even before React commits.
+	const mergeQueues = useCallback((incoming?: CloudQueue[]) => {
+		const previous = latestQueues.current;
+		const merged = queueIntents.current.merge(previous, incoming ?? previous);
+		latestQueues.current = merged;
+		setQueues(merged);
+		return merged;
+	}, []);
 	const [tasks, setTasks] = useState<CloudTask[]>([]);
 	const [reviews, setReviews] = useState<ReviewItem[]>([]);
-	const [people, setPeople] = useState<Person[]>([]);
+	const [libraryActive, setLibraryActive] = useState(false);
+	const [pickerActive, setPickerActive] = useState(false);
+	const [localCleanup, setLocalCleanup] = useState(0);
+	// An unavailable status carries no new evidence of a cleanup.
+	const lastGeneration = useRef(0);
+	const cleanupGeneration = state?.cleanup_generation ?? lastGeneration.current;
+	useEffect(() => {
+		lastGeneration.current = cleanupGeneration;
+	}, [cleanupGeneration]);
+	const cleanupKey = `${cleanupGeneration}-${localCleanup}`;
 	const [contextReady, setContextReady] = useState({
 		queues: false,
-		people: false,
 	});
 	const [contextErrors, setContextErrors] = useState({
 		queues: "",
-		people: "",
 		models: "",
 		privacy: "",
 		login: "",
@@ -155,8 +182,14 @@ function App() {
 	const [selection, setSelection] = useState<{
 		item: TimelineItem;
 		initialAt?: number;
+		hit?: DetailHit;
 	} | null>(null);
 	const selected = selection?.item ?? null;
+	const directory = usePeople(
+		(page === "people" && libraryActive) || (!!selected && pickerActive),
+		cleanupKey,
+		models?.speaker_phase,
+	);
 	const [form, setForm] = useState<EventForm | null>(null);
 	const eventSubmission = useRef<{ id: string; key: string } | null>(null);
 	const [tool, setTool] = useState<EventTool | null>(null);
@@ -286,7 +319,7 @@ function App() {
 				setSelection((currentSelection) => {
 					const current = currentSelection?.item;
 					const preserveEntry = (item: TimelineItem | null) =>
-						item ? { item, initialAt: currentSelection?.initialAt } : null;
+						item ? { ...currentSelection, item } : null;
 					if (manualSelection.current) {
 						const preferred = response.items.find(
 							(next) => next.manual_range_id === manualSelection.current,
@@ -301,6 +334,10 @@ function App() {
 						);
 					}
 					if (current.manual_range_id) {
+						// A precise hit can belong to an older manual run hidden
+						// by a named event or another range on the day overview.
+						if (currentSelection?.hit?.kind === "precise")
+							return currentSelection;
 						return preserveEntry(
 							response.items.find(
 								(next) =>
@@ -424,6 +461,25 @@ function App() {
 		dirty: boolean;
 		promise: Promise<void>;
 	} | null>(null);
+	// Revoke the whole day before the next paint, including notes, previews
+	// and click targets. A stalled old read must not block the new generation.
+	// The open drawer checks its own time range and retains unrelated edits.
+	const timelineGeneration = useRef(cleanupKey);
+	useLayoutEffect(() => {
+		if (timelineGeneration.current === cleanupKey) return;
+		timelineGeneration.current = cleanupKey;
+		++timelineRequest.current;
+		timelineInFlight.current = null;
+		setItems([]);
+		setGaps([]);
+		setDayMoments([]);
+		setDayMomentsError("");
+		setTimelineReady(false);
+		setTimelineError("");
+		setAdjacentDays(null);
+		setRecordedDays(null);
+		setLoading(true);
+	}, [cleanupKey]);
 	const refreshTimeline = useCallback(
 		(showLoading = false, invalidate = false): Promise<void> => {
 			const day = dayBounds(date)[0];
@@ -443,7 +499,11 @@ function App() {
 					do {
 						flight.dirty = false;
 						await readTimeline(showLoading);
-					} while (flight.dirty && selectedDay.current === day);
+					} while (
+						flight.dirty &&
+						selectedDay.current === day &&
+						timelineInFlight.current === flight
+					);
 				} finally {
 					if (timelineInFlight.current === flight)
 						timelineInFlight.current = null;
@@ -468,24 +528,14 @@ function App() {
 					[key]: errorText(cause),
 				}));
 			await Promise.all([
-				core<{ type: "cloud_status"; id: string; queues: CloudQueue[] }>({
-					type: "cloud_status",
-				})
+				queueIntents.current
+					.read(core)
 					.then((result) => {
-						setQueues(result.queues);
+						mergeQueues(result);
 						succeeded("queues");
 						setContextReady((current) => ({ ...current, queues: true }));
 					})
 					.catch((cause) => failed("queues", cause)),
-				core<{ type: "people"; id: string; people: Person[] }>({
-					type: "people",
-				})
-					.then((result) => {
-						setPeople(result.people);
-						succeeded("people");
-						setContextReady((current) => ({ ...current, people: true }));
-					})
-					.catch((cause) => failed("people", cause)),
 				core<{
 					type: "models";
 					id: string;
@@ -515,7 +565,7 @@ function App() {
 			if (contextInFlight.current === request) contextInFlight.current = null;
 		});
 		return request;
-	}, []);
+	}, [mergeQueues]);
 
 	const refreshTasks = useCallback(async () => {
 		const token = ++tasksRequest.current;
@@ -622,6 +672,7 @@ function App() {
 				}
 			}
 			if (notice || accepted.size) message(notice || "已受理，将在后台清理");
+			if (changed) setLocalCleanup((current) => current + 1);
 			if (changed)
 				void Promise.all([
 					refreshStatus(),
@@ -701,6 +752,7 @@ function App() {
 	// request sequence; the status snapshot alone cannot re-light an old card.
 	const recordingObservation = JSON.stringify([
 		snapshot?.error,
+		cleanupKey,
 		state?.revision,
 		state?.capture_state,
 		state?.microphone_phase,
@@ -819,7 +871,32 @@ function App() {
 		setDialogError("");
 		setBusy(true);
 		try {
-			await core(request, requestId);
+			if (request.type === "set_cloud_paused") {
+				const result = await queueIntents.current.set(core, request);
+				const merged = mergeQueues(result);
+				if (!result) {
+					message("正在核对暂停状态");
+					return false;
+				}
+				const actual = merged.find((q) => q.provider === request.provider);
+				if (!actual || actual.paused !== request.paused) {
+					message("队列状态已更新，请查看当前状态");
+					return false;
+				}
+				if (!actual.configured) {
+					message("服务尚未配置，请检查服务设置");
+					return false;
+				}
+				// A revision conflict can return the latest unpaused intent
+				// while the provider is still blocking new work.
+				if (!actual.paused && actual.blocked_reason) {
+					message("队列仍受阻，请查看服务提示");
+					return false;
+				}
+			} else {
+				await core(request, requestId);
+				await directory.refresh(true);
+			}
 			message(success);
 			await Promise.all([
 				refreshStatus(),
@@ -1200,33 +1277,59 @@ function App() {
 							</Button>
 						</div>
 					))}
-				{state?.system_enabled &&
-					state.system_phase === "unavailable" &&
-					state.microphone_recording && (
-						<div className="connection-banner" role="status">
-							仅麦克风录制中 · 电脑声音暂不可用
-							<Button
-								type="button"
-								tone="quiet"
-								disabled={busy}
-								onClick={() =>
-									void mutate(
-										{ type: "retry_system_audio" },
-										"正在重试电脑声音",
-									)
+				{state &&
+					!snapshot?.error &&
+					(["microphone", "system"] as const).map((source) => {
+						const mic = source === "microphone";
+						const label = mic ? "麦克风" : "电脑声音";
+						const phase = state[`${source}_phase`];
+						const progress = state[`${source}_progress`];
+						const failed = phase === "unavailable";
+						if (
+							!failed &&
+							!(phase === "recording" && progress?.stage === "indexing")
+						)
+							return null;
+						return (
+							<div
+								key={source}
+								className={
+									failed
+										? "connection-banner source-banner"
+										: "connection-banner source-banner updating"
 								}
+								role="status"
 							>
-								重试电脑声音
-							</Button>
-							<Button
-								type="button"
-								tone="quiet"
-								onClick={() => setPage("settings")}
-							>
-								检查权限
-							</Button>
-						</div>
-					)}
+								{label} · {sourceStatus(progress) || "暂不可用"}
+								{failed && (
+									<>
+										<Button
+											type="button"
+											tone="quiet"
+											disabled={busy}
+											onClick={() =>
+												void mutate(
+													{ type: "retry_audio_source", source },
+													`正在重试${label}`,
+												)
+											}
+										>
+											重试{label}
+										</Button>
+										<Button
+											type="button"
+											tone="quiet"
+											onClick={() => setPage("settings")}
+										>
+											{progress?.stage === "permission_denied"
+												? "检查权限"
+												: "检查设置"}
+										</Button>
+									</>
+								)}
+							</div>
+						);
+					})}
 				{page === "timeline" && dayMomentsError && (
 					<div className="detail-load-error" role="alert">
 						<span>现场记录读取失败：{dayMomentsError}</span>
@@ -1241,6 +1344,7 @@ function App() {
 				)}
 				{page === "timeline" && (
 					<TimelineView
+						cleanupKey={cleanupKey}
 						captureStatus={
 							<CaptureStatus
 								snapshot={snapshot}
@@ -1262,7 +1366,10 @@ function App() {
 						onRetry={() => void refreshTimeline(false, true)}
 						hideCoarse
 						onDate={selectDate}
-						onSelect={(item, initialAt) => setSelection({ item, initialAt })}
+						onSelect={(item, initialAt, hit) => {
+							if (timelineGeneration.current === cleanupKey)
+								setSelection({ item, initialAt, hit });
+						}}
 						onCreate={() => openForm({ mode: "create" })}
 					/>
 				)}
@@ -1293,10 +1400,11 @@ function App() {
 				)}
 				{page === "people" && (
 					<PeopleView
-						people={people}
-						ready={contextReady.people}
-						loadError={contextErrors.people}
-						onRetry={() => void refreshContext()}
+						onPeopleActive={setLibraryActive}
+						people={directory.people}
+						ready={directory.ready}
+						loadError={directory.error}
+						onRetry={() => void directory.refresh()}
 						busy={busy}
 						onMutate={mutate}
 					/>
@@ -1330,13 +1438,17 @@ function App() {
 
 			{selected && (
 				<DetailDrawer
-					key={`${selected.id ?? selected.manual_range_id ?? "range"}-${selected.started_ms}-${selected.sources}`}
+					key={`${selected.id ?? selected.manual_range_id ?? "range"}-${selected.started_ms}-${selected.sources}-${selection?.initialAt}-${selection?.hit?.item_id}`}
+					cleanupGeneration={cleanupGeneration}
+					cleanupKey={cleanupKey}
 					item={selected}
 					initialAt={selection?.initialAt}
-					people={people}
-					peopleReady={contextReady.people}
-					peopleError={contextErrors.people}
-					onPeopleRetry={() => void refreshContext()}
+					hit={selection?.hit}
+					onPeopleActive={setPickerActive}
+					people={directory.people}
+					peopleReady={directory.ready}
+					peopleError={directory.error}
+					onPeopleRetry={() => void directory.refresh()}
 					onClose={() => setSelection(null)}
 					onEdit={(item) => openForm({ mode: "edit", item })}
 					onTools={openTools}
@@ -1364,6 +1476,7 @@ function App() {
 						setSelection({ item: response.event });
 					}}
 					onChanged={(rangeId) => {
+						void directory.refresh(true);
 						if (rangeId) manualSelection.current = rangeId;
 						void refreshTimeline(false, true);
 						void refreshContext();

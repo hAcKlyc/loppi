@@ -19,6 +19,7 @@ pub fn error_code(error: &str) -> &'static str {
     match error {
         "invalid time range" => "invalid_time_range",
         "invalid calendar boundaries" => "invalid_calendar_range",
+        "detail window changed" => "detail_window_changed",
         "invalid transcript page" => "invalid_transcript_page",
         "event not found" => "event_not_found",
         "segment is no longer current" => "speaker_invalid",
@@ -85,7 +86,7 @@ impl Pool {
     pub fn snapshot(&self) -> Result<Snapshot<'_>, String> {
         self.snapshot_for(Duration::from_secs(3))
     }
-    fn snapshot_for(&self, timeout: Duration) -> Result<Snapshot<'_>, String> {
+    pub(crate) fn snapshot_for(&self, timeout: Duration) -> Result<Snapshot<'_>, String> {
         let deadline = Instant::now() + timeout;
         loop {
             for (slot, entry) in self.readers.iter().enumerate() {

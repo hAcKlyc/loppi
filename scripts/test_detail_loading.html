@@ -12,7 +12,7 @@ function deferred(){let resolve;const promise=new Promise(r=>resolve=r);return {
 if(!window.isTauri)window.isTauri=true;
 window.__TAURI_INTERNALS__={invoke:async(command,{request})=>{
  requests.push(request.type);
- if(request.type==='event_detail'){if(detailHold)await detailHold.promise;if(detailFail)throw Error('模拟转录读取失败');return {type:'event',event:{...base,coarse_segments:empty?[]:rows}};}
+ if(request.type==='detail_window'){if(detailHold)await detailHold.promise;if(detailFail)throw Error('模拟转录读取失败');return {type:'event',event:{...base,coarse_segments:empty?[]:rows},cleanup_generation:0,window:{target:empty?'gap':'matched',matched_id:empty?null:rows[10].id,hidden_coarse:[],before:null,after:null}};}
  if(request.type==='moments'){if(momentsHold)await momentsHold.promise;if(momentsFail)throw Error('模拟现场记录读取失败');return {type:'moments',moments:withNote?[{id:'note',kind:'comment',anchor_ms:from,text:'模拟现场笔记'}]:[]};}
  throw Error('意外请求 '+request.type);
 }};

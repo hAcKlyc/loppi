@@ -7,6 +7,7 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime};
 
 const PACKET_FRAMES: usize = 1024;
+const MAX_DESCRIPTOR_BYTES: usize = 256 * 1024;
 const MAX_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
 /// Fixed counters only: callbacks never allocate or acquire a lock for metrics.
@@ -18,6 +19,12 @@ pub struct Metrics {
     consumed_ns: AtomicU64,
     durable_ns: AtomicU64,
     callback_frames: AtomicU64,
+    first_loss: AtomicU64,
+    accepted: AtomicU64,
+    accepted_ns: AtomicU64,
+    pcm_bytes: usize,
+    descriptor_bytes: usize,
+    capacity_ms: usize,
     dropped_frames: AtomicU64,
     seal_ms: [AtomicU64; 8],
     callback_us: [AtomicU64; 8],
@@ -31,6 +38,18 @@ pub struct Metrics {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
 pub struct MetricsView {
     pub callback_frames: u64,
+    #[serde(default)]
+    pub first_lost_frame: Option<u64>,
+    #[serde(default)]
+    pub accepted_frames: u64,
+    #[serde(default)]
+    pub accepted_age_ms: Option<u64>,
+    #[serde(default)]
+    pub pcm_bytes: usize,
+    #[serde(default)]
+    pub descriptor_bytes: usize,
+    #[serde(default)]
+    pub capacity_ms: usize,
     pub dropped_frames: u64,
     pub queued_ms: u64,
     pub ring_high_water_ms: u64,
@@ -51,7 +70,7 @@ pub struct MetricsView {
     pub exclusion_generation: u64,
 }
 impl Metrics {
-    fn new() -> Self {
+    fn new(pcm_bytes: usize, descriptor_bytes: usize, capacity_ms: usize) -> Self {
         Self {
             origin: Instant::now(),
             queued_ns: AtomicU64::new(0),
@@ -60,6 +79,12 @@ impl Metrics {
             consumed_ns: AtomicU64::new(0),
             durable_ns: AtomicU64::new(0),
             callback_frames: AtomicU64::new(0),
+            first_loss: AtomicU64::new(u64::MAX),
+            accepted: AtomicU64::new(0),
+            accepted_ns: AtomicU64::new(0),
+            pcm_bytes,
+            descriptor_bytes,
+            capacity_ms,
             dropped_frames: AtomicU64::new(0),
             seal_ms: std::array::from_fn(|_| AtomicU64::new(0)),
             callback_us: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -73,6 +98,12 @@ impl Metrics {
     }
     fn now(&self) -> u64 {
         self.origin.elapsed().as_nanos() as u64 + 1
+    }
+    pub fn accepted(&self, frames: usize) {
+        if frames != 0 {
+            self.accepted.fetch_add(frames as u64, Ordering::Relaxed);
+            self.accepted_ns.store(self.now(), Ordering::Relaxed);
+        }
     }
     pub fn sealed(&self, elapsed: Duration) {
         self.durable_ns.store(self.now(), Ordering::Relaxed);
@@ -105,6 +136,15 @@ impl Metrics {
         };
         MetricsView {
             callback_frames: self.callback_frames.load(Ordering::Relaxed),
+            first_lost_frame: match self.first_loss.load(Ordering::Acquire) {
+                u64::MAX => None,
+                n => Some(n),
+            },
+            accepted_frames: self.accepted.load(Ordering::Relaxed),
+            accepted_age_ms: age(&self.accepted_ns),
+            pcm_bytes: self.pcm_bytes,
+            descriptor_bytes: self.descriptor_bytes,
+            capacity_ms: self.capacity_ms,
             dropped_frames: self.dropped_frames.load(Ordering::Relaxed),
             queued_ms: self.queued_ns.load(Ordering::Relaxed) / 1_000_000,
             ring_high_water_ms: self.high_water_ns.load(Ordering::Relaxed) / 1_000_000,
@@ -137,19 +177,30 @@ pub struct AudioPacket {
     pub channels: usize,
 }
 
-/// Each endpoint has one owner. Native callback serialization is required;
-/// neither endpoint is Sync. Buffers return through a second SPSC ring.
+/// Only this descriptor publishes a callback. Its samples are already in the
+/// PCM ring when it becomes visible. There is one producer and one consumer.
+struct Callback {
+    at: Instant,
+    wall_at: SystemTime,
+    start_at: Option<Instant>,
+    captured_ns: Option<i64>,
+    frames: usize,
+    rate: u32,
+    channels: usize,
+}
+
 pub struct AudioSender {
-    ready: Producer<AudioPacket>,
-    free: Consumer<AudioPacket>,
-    spare: Option<AudioPacket>,
-    packet_samples: usize,
+    ready: Producer<Callback>,
+    pcm: Producer<f32>,
+    max_channels: usize,
     metrics: Arc<Metrics>,
 }
 
 pub struct AudioReceiver {
-    ready: Consumer<AudioPacket>,
-    free: Producer<AudioPacket>,
+    ready: Consumer<Callback>,
+    pcm: Consumer<f32>,
+    current: Option<(Callback, usize)>,
+    samples: Vec<f32>,
     metrics: Arc<Metrics>,
 }
 
@@ -157,42 +208,31 @@ pub fn channel(rate: u32, channels: usize) -> Result<(AudioSender, AudioReceiver
     if rate == 0 || channels == 0 || channels > 256 {
         return Err("invalid audio source format".into());
     }
-    let packet_samples = PACKET_FRAMES * channels;
-    // Two seconds at the configured format, capped in bytes even for unusual
-    // high-rate multichannel devices. Actual occupancy never allocates more.
-    let count = (rate as usize * 2 / PACKET_FRAMES)
-        .min(MAX_BUFFER_BYTES / (packet_samples * size_of::<f32>()))
-        .max(2);
-    let (ready, ready_rx) = RingBuffer::new(count);
-    let (mut free_tx, free) = RingBuffer::new(count);
-    for _ in 0..count {
-        let packet = AudioPacket {
-            at: Instant::now(),
-            wall_at: SystemTime::now(),
-            start_at: None,
-            sample_start_ns: None,
-            callback_end_ns: None,
-            samples: Vec::with_capacity(packet_samples),
-            rate,
-            channels,
-        };
-        // The rings are not shared until all buffers are preallocated.
-        if free_tx.push(packet).is_err() {
-            unreachable!();
-        }
-    }
-    let metrics = Arc::new(Metrics::new());
+    let frames = (rate as usize)
+        .saturating_mul(2)
+        .min(MAX_BUFFER_BYTES / (channels * size_of::<f32>()) - PACKET_FRAMES);
+    let descriptors = frames
+        .div_ceil(64)
+        .clamp(2, MAX_DESCRIPTOR_BYTES / size_of::<Callback>() - 1);
+    let (ready, ready_rx) = RingBuffer::new(descriptors);
+    let (pcm, pcm_rx) = RingBuffer::new(frames * channels);
+    let metrics = Arc::new(Metrics::new(
+        (frames + PACKET_FRAMES) * channels * size_of::<f32>(),
+        (descriptors + 1) * size_of::<Callback>(),
+        frames * 1000 / rate as usize,
+    ));
     Ok((
         AudioSender {
             ready,
-            free,
-            spare: None,
-            packet_samples,
+            pcm,
+            max_channels: channels,
             metrics: Arc::clone(&metrics),
         },
         AudioReceiver {
             ready: ready_rx,
-            free: free_tx,
+            pcm: pcm_rx,
+            current: None,
+            samples: Vec::with_capacity(PACKET_FRAMES * channels),
             metrics,
         },
     ))
@@ -224,11 +264,16 @@ impl AudioSender {
         } else {
             (data.len() / channels) as u64
         };
-        self.metrics
+        let offset = self
+            .metrics
             .callback_frames
             .fetch_add(frames, Ordering::Relaxed);
-        let success = self.enqueue_inner(data, rate, channels, captured_ns, convert);
+        // A rejected callback closes this stream. Even if the consumer catches
+        // up, new samples must not be joined to the prefix before the loss.
+        let success = self.metrics.first_loss.load(Ordering::Relaxed) == u64::MAX
+            && self.enqueue_inner(data, rate, channels, captured_ns, convert);
         if !success {
+            self.metrics.first_loss.fetch_min(offset, Ordering::Release);
             self.metrics
                 .dropped_frames
                 .fetch_add(frames, Ordering::Relaxed);
@@ -243,7 +288,7 @@ impl AudioSender {
             .position(|v| elapsed.as_micros() <= *v)
             .unwrap_or(7);
         self.metrics.callback_us[bucket].fetch_add(1, Ordering::Relaxed);
-        if rate > 0 && frames > 0 && ns > frames * 1_000_000_000 / rate as u64 {
+        if rate > 0 && frames > 0 && ns > frames.saturating_mul(1_000_000_000) / rate as u64 {
             self.metrics
                 .callback_deadline_misses
                 .fetch_add(1, Ordering::Relaxed);
@@ -262,19 +307,15 @@ impl AudioSender {
             || channels == 0
             || data.is_empty()
             || data.len() % channels != 0
-            || channels > self.packet_samples
+            || channels > self.max_channels
             || self.ready.is_abandoned()
+            || self.ready.slots() == 0
+            || data.len() > self.pcm.slots()
         {
             return false;
         }
-        let step = self.packet_samples / channels * channels;
-        let packets = data.len().div_ceil(step);
-        if self.ready.slots() < packets
-            || self.free.slots() + usize::from(self.spare.is_some()) < packets
-        {
-            return false;
-        }
-        let duration_ns = (data.len() / channels) as u64 * 1_000_000_000 / rate as u64;
+        let frames = data.len() / channels;
+        let duration_ns = frames as u64 * 1_000_000_000 / rate as u64;
         if self
             .metrics
             .queued_ns
@@ -285,48 +326,29 @@ impl AudioSender {
             return false;
         }
         let at = Instant::now();
-        let wall_at = SystemTime::now();
-        let duration = Duration::from_secs_f64((data.len() / channels) as f64 / rate as f64);
-        let start = at.checked_sub(duration);
-        for (index, chunk) in data.chunks(step).enumerate() {
-            let Some(mut packet) = self.spare.take().or_else(|| self.free.pop().ok()) else {
-                return false;
-            };
-            packet.samples.clear();
-            packet.samples.extend(chunk.iter().copied().map(&convert));
-            packet.at = at;
-            packet.wall_at = wall_at;
-            packet.start_at = start.and_then(|start| {
-                start.checked_add(Duration::from_secs_f64(
-                    (index * step / channels) as f64 / rate as f64,
-                ))
-            });
-            packet.sample_start_ns = captured_ns.and_then(|ns| {
-                ns.checked_add(
-                    ((index * step / channels) as u64 * 1_000_000_000 / rate as u64) as i64,
-                )
-            });
-            packet.callback_end_ns = captured_ns.and_then(|ns| ns.checked_add(duration_ns as i64));
-            packet.rate = rate;
-            packet.channels = channels;
-            let chunk_ns = (chunk.len() / channels) as u64 * 1_000_000_000 / rate as u64;
-            let queued = self
-                .metrics
-                .queued_ns
-                .fetch_add(chunk_ns, Ordering::Release)
-                + chunk_ns;
-            self.metrics
-                .high_water_ns
-                .fetch_max(queued, Ordering::Relaxed);
-            if let Err(rtrb::PushError::Full(packet)) = self.ready.push(packet) {
-                self.metrics
-                    .queued_ns
-                    .fetch_sub(chunk_ns, Ordering::Release);
-                self.spare = Some(packet);
-                return false;
-            }
-        }
-        true
+        let callback = Callback {
+            at,
+            wall_at: SystemTime::now(),
+            start_at: at.checked_sub(Duration::from_secs_f64(frames as f64 / rate as f64)),
+            captured_ns,
+            frames,
+            rate,
+            channels,
+        };
+        let Ok(chunk) = self.pcm.write_chunk_uninit(data.len()) else {
+            return false;
+        };
+        chunk.fill_from_iter(data.iter().copied().map(convert));
+        let queued = self
+            .metrics
+            .queued_ns
+            .fetch_add(duration_ns, Ordering::Release)
+            + duration_ns;
+        self.metrics
+            .high_water_ns
+            .fetch_max(queued, Ordering::Relaxed);
+        // slots() above reserved a descriptor for the sole producer.
+        self.ready.push(callback).is_ok()
     }
 }
 
@@ -334,20 +356,64 @@ impl AudioReceiver {
     pub fn metrics(&self) -> Arc<Metrics> {
         Arc::clone(&self.metrics)
     }
+    pub fn overflowed(&self) -> bool {
+        self.metrics.first_loss.load(Ordering::Acquire) != u64::MAX
+    }
+    fn next_packet(&mut self) -> Result<AudioPacket, RecvTimeoutError> {
+        let (callback, offset) = self.current.take().ok_or(RecvTimeoutError::Disconnected)?;
+        let Callback {
+            at,
+            wall_at,
+            start_at,
+            captured_ns,
+            frames,
+            rate,
+            channels,
+        } = callback;
+        let take = PACKET_FRAMES.min(frames - offset);
+        let ns = |n: usize| n as u64 * 1_000_000_000 / rate as u64;
+        let mut samples = std::mem::take(&mut self.samples);
+        samples.resize(take * channels, 0.);
+        self.pcm
+            .pop_entire_slice(&mut samples)
+            .map_err(|_| RecvTimeoutError::Disconnected)?;
+        // Difference of boundaries preserves fractional frame durations
+        // exactly even when a callback spans several returned packets.
+        self.metrics
+            .queued_ns
+            .fetch_sub(ns(offset + take) - ns(offset), Ordering::AcqRel);
+        self.metrics
+            .consumed_ns
+            .store(self.metrics.now(), Ordering::Relaxed);
+        if offset + take < frames {
+            self.current = Some((callback, offset + take));
+        }
+        Ok(AudioPacket {
+            at,
+            wall_at,
+            samples,
+            rate,
+            channels,
+            start_at: start_at
+                .and_then(|t| t.checked_add(Duration::from_secs_f64(offset as f64 / rate as f64))),
+            sample_start_ns: captured_ns.and_then(|t| t.checked_add(ns(offset) as i64)),
+            callback_end_ns: captured_ns.and_then(|t| t.checked_add(ns(frames) as i64)),
+        })
+    }
     /// Only the normalizer may wait. Short sleeps avoid callback-side wakeups.
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<AudioPacket, RecvTimeoutError> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Ok(packet) = self.ready.pop() {
-                let ns = (packet.samples.len() / packet.channels) as u64 * 1_000_000_000
-                    / packet.rate as u64;
-                self.metrics.queued_ns.fetch_sub(ns, Ordering::AcqRel);
-                self.metrics
-                    .consumed_ns
-                    .store(self.metrics.now(), Ordering::Relaxed);
-                return Ok(packet);
+            // Acquire the terminal flag before checking the queue. All
+            // descriptors preceding that discontinuity must be drained first.
+            let ended = self.overflowed() || self.ready.is_abandoned();
+            if self.current.is_none() {
+                self.current = self.ready.pop().ok().map(|c| (c, 0));
             }
-            if self.ready.is_abandoned() {
+            if self.current.is_some() {
+                return self.next_packet();
+            }
+            if ended {
                 return Err(RecvTimeoutError::Disconnected);
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -357,12 +423,8 @@ impl AudioReceiver {
             std::thread::sleep(left.min(Duration::from_millis(1)));
         }
     }
-
-    pub fn recycle(&mut self, mut packet: AudioPacket) {
-        packet.samples.clear();
-        // The callback cannot own more than the preallocated pool. A full
-        // return ring is only possible after caller misuse; drop off callback.
-        let _ = self.free.push(packet);
+    pub fn recycle(&mut self, packet: AudioPacket) {
+        self.samples = packet.samples;
     }
 }
 
@@ -375,11 +437,11 @@ mod tests {
         let (mut tx, mut rx) = channel(48000, 2).unwrap();
         let samples = vec![0.25; 2048];
         let mut pointers = std::collections::HashSet::new();
-        let count = tx.free.slots();
+        let count = 48000 * 2 / PACKET_FRAMES;
         for _ in 0..count {
             assert!(tx.enqueue(&samples, 48000, 2, None, |x| x));
         }
-        assert!(!tx.enqueue(&samples, 48000, 2, None, |x| x));
+
         for _ in 0..count {
             let packet = rx.recv_timeout(Duration::ZERO).unwrap();
             pointers.insert(packet.samples.as_ptr() as usize);
@@ -392,15 +454,15 @@ mod tests {
             assert!(pointers.contains(&(packet.samples.as_ptr() as usize)));
             rx.recycle(packet);
         }
-        assert_eq!(pointers.len(), count);
+        assert_eq!(pointers.len(), 1);
         let view = rx.metrics().view();
-        assert_eq!(view.dropped_frames, 1024);
-        assert_eq!(view.callback_frames, (count * 11 + 1) as u64 * 1024);
+        assert_eq!(view.dropped_frames, 0);
+        assert_eq!(view.callback_frames, (count * 11) as u64 * 1024);
         assert_eq!(view.queued_ms, 0);
         assert!(view.ring_high_water_ms <= 2000);
         assert_eq!(
             view.callback_histogram_us.iter().sum::<u64>(),
-            (count * 11 + 1) as u64
+            (count * 11) as u64
         );
     }
 
@@ -434,7 +496,10 @@ mod tests {
     fn unusual_formats_still_have_a_byte_budget() {
         for (rate, channels) in [(48000, 1), (192000, 8), (384000, 256)] {
             let (tx, _) = channel(rate, channels).unwrap();
-            assert!(tx.free.slots() * tx.packet_samples * size_of::<f32>() <= MAX_BUFFER_BYTES);
+            let view = tx.metrics.view();
+            assert!(view.pcm_bytes <= MAX_BUFFER_BYTES);
+            assert!(view.descriptor_bytes <= MAX_DESCRIPTOR_BYTES);
+            assert!(view.capacity_ms <= 2000);
         }
     }
     #[test]
@@ -447,6 +512,79 @@ mod tests {
         let first = rx.recv_timeout(Duration::ZERO).unwrap();
         assert_eq!(first.callback_end_ns, Some(2_000_000_000));
         rx.recycle(first);
-        assert!(tx.enqueue(&[0.1; 1024], 48000, 1, None, |v| v));
+        assert!(!tx.enqueue(&[0.1; 1024], 48000, 1, None, |v| v));
+        assert_eq!(tx.metrics.view().first_lost_frame, Some(96_000));
+    }
+
+    #[test]
+    fn paused_consumer_preserves_whole_callbacks_and_first_discontinuity() {
+        const RATES: [usize; 5] = [64, 128, 256, 480, 1024];
+        for channels in [1, 2] {
+            for pattern in 0..=RATES.len() {
+                for pause_ms in [100usize, 250, 500, 1_000, 2_001] {
+                    let (mut tx, mut rx) = channel(48_000, channels).unwrap();
+                    let mut frames = 0;
+                    let mut i = 0;
+                    while frames < pause_ms * 48 {
+                        let n = RATES
+                            .get(pattern)
+                            .copied()
+                            .unwrap_or(RATES[i % RATES.len()]);
+                        let data: Vec<u32> = (frames * channels..(frames + n) * channels)
+                            .map(|x| x as u32)
+                            .collect();
+                        let ok = tx.enqueue(
+                            &data,
+                            48_000,
+                            channels,
+                            Some(frames as i64 * 1_000_000 / 48),
+                            |x| x as f32,
+                        );
+                        if !ok {
+                            assert!(frames + n > 96_000);
+                            break;
+                        }
+                        frames += n;
+                        i += 1;
+                    }
+                    if pause_ms > 2000 {
+                        assert_eq!(tx.metrics.view().first_lost_frame, Some(frames as u64));
+                        assert!(frames >= 93 * 1024);
+                    } else {
+                        assert!(frames >= pause_ms * 48);
+                        assert!(!rx.overflowed());
+                    }
+                    let mut read = 0;
+                    while let Ok(packet) = rx.recv_timeout(Duration::ZERO) {
+                        assert_eq!(
+                            packet.sample_start_ns,
+                            Some((read / channels) as i64 * 1_000_000 / 48)
+                        );
+                        for &sample in &packet.samples {
+                            assert_eq!(sample, read as f32);
+                            read += 1;
+                        }
+                        rx.recycle(packet);
+                    }
+                    assert_eq!(read, frames * channels);
+                    assert_eq!(tx.metrics.view().queued_ms, 0);
+                    if pause_ms > 2000 {
+                        assert!(!tx.enqueue(&[0.; 64], 48_000, channels, None, |x| x));
+                        assert_eq!(tx.metrics.view().first_lost_frame, Some(frames as u64));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_large_callback_never_publishes_a_partial_prefix() {
+        let (mut tx, mut rx) = channel(48_000, 1).unwrap();
+        assert!(!tx.enqueue(&vec![1.; 96_001], 48_000, 1, None, |x| x));
+        assert!(matches!(
+            rx.recv_timeout(Duration::ZERO),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        assert_eq!(tx.metrics.view().first_lost_frame, Some(0));
     }
 }

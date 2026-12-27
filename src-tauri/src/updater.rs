@@ -339,6 +339,7 @@ pub async fn install_update(
     if ready.update.version != version {
         return Err("可用版本已变化，请重新检查并确认更新".into());
     }
+    crate::lifecycle::start_update(&app)?;
     let update = ready.update.clone();
     let file = Arc::clone(&ready.file);
     let host = app.clone();
@@ -381,6 +382,7 @@ pub async fn install_update(
     .map_err(|e| format!("更新任务未完成，请重新打开 loppi：{e}"))
     .and_then(|result| result);
     if let Err(message) = result {
+        crate::lifecycle::end_update(&app);
         updates.publish(&app, |status| {
             status.phase = Phase::Idle;
             status.error = message;

@@ -45,8 +45,26 @@ const row = (prefix, index, width) => ({ id: `${prefix}-${index}`, source: 'micr
 let coarse = Array.from({ length: 120 }, (_, i) => row('coarse', i, 20_000));
 let precise = Array.from({ length: 465 }, (_, i) => ({ ...row('precise', i, 5_000), revision: 0 }));
 const base = { id: 'fixture', title: '分页回归', started_ms: from, ended_ms: from + 2_400_000, sources: 'microphone', processing_state: 'partial_transcript', coarse_segments: [], precise_segments: [] };
+let hit, replaced = false;
 let version = 0, key = 0, initialAt, failOffset = null, holdOffset = null, hold, release, calls = [], cleanupGeneration;
 mockIPC(async (command, { request }) => {
+  if (request.type === 'detail_window') {
+    const {at_ms, hit, cursor, limit, scope} = request.query;
+    assert.equal(scope.event_id, base.id);
+    assert.equal(limit, pageSize);
+    assert.equal(at_ms, initialAt);
+    calls.push(cursor?.before ? 'before' : 'seek');
+    const match = hit ? precise.find(s=>s.id===hit.item_id) : precise.find(s=>s.started_ms<=at_ms&&s.ended_ms>at_ms);
+    const center = match ? precise.indexOf(match) : precise.length - 1;
+    const end = cursor?.before ? cursor.edge : Math.min(precise.length, center + 15);
+    const start = cursor?.before ? Math.max(0, end-limit) : Math.max(0,center-15);
+    const reply = {type:'event', cleanup_generation:cleanupGeneration??0, snapshot_version:'core:'+version,
+      event:{...base,coarse_segments:coarse,precise_segments:precise.slice(start,end)},
+      window:{target: replaced?'replaced':'matched',matched_id:replaced?null:match?.id,
+        before:start?{before:true,edge:start}:null,after:end===precise.length?null:{before:false,edge:end},hidden_coarse:[]}};
+    if (holdOffset === 'seek') await hold;
+    return reply;
+  }
   if (request.type === 'event_detail') {
     assert.equal(request.limit, pageSize, 'preserve bounded IPC pages');
     calls.push(request.offset);
@@ -60,7 +78,7 @@ mockIPC(async (command, { request }) => {
 });
 const root = createRoot(document.getElementById('root'));
 const settle = async (fn = () => {}) => act(async () => { await fn(); await new Promise(r => setTimeout(r, 0)); });
-const render = () => root.render(React.createElement(DetailDrawer, { key, item: base, initialAt, people: [], refreshToken: version,
+const render = () => root.render(React.createElement(DetailDrawer, { key, item: base, initialAt, hit, people: [], refreshToken: version,
   onClose: () => root.render(null), onEdit() {}, onTools() {}, onQueue() {}, onDataAction() {}, onChanged() {}, onMessage() {} }));
 const q = selector => document.querySelector(selector);
 const rows = () => [...document.querySelectorAll('.transcript-row')];
@@ -146,8 +164,38 @@ try {
   precise = Array.from({ length: 250 }, (_, i) => ({ ...row('precise', i, 5_000), revision: 0, ended_ms: from + i * 5_000 + 1_000 }));
   initialAt = from + 400_000; key++; calls = [];
   await settle(render);
-  assert(calls.includes(180), 'initial positioning resolves the straddling sentence before selecting text');
-  assert(q('.transcript-row.is-current'));
+  assert.deepEqual(calls,['seek'], 'seek directly with a crossing coarse sentence');
+  assert.equal(q('.transcript-row.is-current').dataset.segment, 'precise-80');
+
+  base.ended_ms = from + 10800000;
+  coarse = [];
+  precise = Array.from({length:1800},(_,i)=>({...row('precise',i,6000),revision:1}));
+  initialAt=base.ended_ms-5000;
+  precise[1798]={...precise[1798],started_ms:precise[1799].started_ms,ended_ms:base.ended_ms,source:'system'};
+  hit={kind:'precise',source:'microphone',item_id:precise[1799].id,started_ms:precise[1799].started_ms,ended_ms:base.ended_ms};
+  key++; calls=[];block('seek');await settle(render);
+  for(let i=0;i<3;i++){version++;await settle(render);}
+  assert.deepEqual(calls,['seek'], 'three foreground refreshes do not preempt the in-flight seek');
+  await unblock();
+  assert.deepEqual(calls,['seek','seek'],'at most one coalesced refresh');
+  assert.equal(document.querySelectorAll('.transcript-row.is-current').length,1);
+  assert.equal(q('.transcript-row.is-current').dataset.segment,'precise-1799');
+  assert(rows().length<=30 && !q('.transcript-pagination [role=status]'));
+  await settle(()=>button('加载更早的文字').click());
+  assert.equal(calls.at(-1),'before');
+  assert.equal(new Set(rows().map(r=>r.dataset.segment)).size,rows().length);
+  assert(rows().some(r=>r.dataset.segment==='precise-1770'));
+  precise.pop();replaced=true;version++;await settle(render);
+  assert(!q('.transcript-row.is-current'),'removed hit cannot highlight simultaneous other source');
+  assert.match(document.body.textContent,/原记录已更新或移除/);
+
+  key++;calls=[];replaced=false;hit=undefined;initialAt=from+12000;
+  block('seek');await settle(render);
+  key++;initialAt=from+18000;holdOffset=null;await settle(render);
+  await unblock();
+  assert.equal(q('.transcript-row.is-current').dataset.segment,'precise-3','old target cannot overwrite current text');
+  base.ended_ms=from+2400000;
+  precise = Array.from({ length: 250 }, (_, i) => ({ ...row('precise', i, 5_000), revision: 0 }));
 
   // Refresh supersedes pagination; the old result cannot overwrite newer pages.
   initialAt = undefined; coarse = []; key++; calls = [];

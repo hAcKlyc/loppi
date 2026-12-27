@@ -58,6 +58,65 @@ fn auto(db: &mut Connection, a: i64, b: i64) -> Uuid {
     id
 }
 #[test]
+fn admission_after_missing_respects_pause_and_recovered_output_survives_rejected_writes() {
+    let mut db = database();
+    block(&db, "voice", 1000, 6000, true);
+    event(&mut db, 1000, 6000);
+    let first = task(&mut db);
+    let p = CloudProvider::Asr;
+    let admit = |db: &mut Connection, t: &CloudTask, ms, now| {
+        crate::usage::authorize(
+            db,
+            t,
+            "volc.seedasr.auc",
+            "test:credential",
+            Some(t.remote_id),
+            ms,
+            now,
+        )
+    };
+    assert!(admit(&mut db, &first, None, 5_000_000).unwrap().is_empty());
+    set_paused(&db, p, true).unwrap();
+    assert_eq!(
+        admit(&mut db, &first, Some(5000), 5_000_001).unwrap_err(),
+        "queue_deferred"
+    );
+    set_paused(&db, p, false).unwrap();
+    let id = admit(&mut db, &first, Some(5000), 5_000_002).unwrap();
+    recover_tasks(&mut db, 5_000_003).unwrap();
+    let second = take_task(&mut db, p, 5_060_002).unwrap().unwrap();
+    assert_eq!(
+        admit(&mut db, &second, Some(5000), 5_060_001).unwrap_err(),
+        "queue_deferred"
+    );
+    assert_eq!(admit(&mut db, &second, Some(5000), 5_060_002).unwrap(), id);
+    let third = take_task(&mut db, p, 5_120_002).unwrap().unwrap();
+    assert_eq!(
+        admit(&mut db, &third, Some(5000), 5_120_002).unwrap_err(),
+        "provider_missing_submitted_task"
+    );
+    assert!(admit(&mut db, &third, None, 5_120_002).unwrap().is_empty());
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*),sum(submissions) FROM usage_requests",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        )
+        .unwrap(),
+        (1, 2)
+    );
+    let text = [utterance(0, 1000, "合成测试")];
+    let published = crate::task_runtime::reject_two_writes(
+        &mut db,
+        crate::task_runtime::Lane::Asr,
+        "INSERT ON precise_segments",
+        |db| publish_asr(db, &third, &text, 5_120_003),
+    );
+    assert_eq!(published, 1);
+    assert_eq!(publish_asr(&mut db, &third, &text, 5_120_005).unwrap(), 0);
+}
+
+#[test]
 fn cropped_unsent_input_replans_only_the_authorized_samples() {
     let mut db = database();
     block(&db, "first", 1000, 6000, true);
@@ -1592,7 +1651,7 @@ fn restart_during_final_vad_attempt_does_not_strand_preceding_retention() {
             .unwrap();
         store.db.execute("UPDATE audio_blocks SET analysis_state='processing',analysis_attempts=?1,sample_start=240000 WHERE id='tail'", [attempts]).unwrap();
         // Run the real startup recovery: a third claim interrupted by exit
-        // becomes pending with no further attempts available.
+        // becomes a terminal failure without losing its retained audio.
         store.recover(directory.path()).unwrap();
         assert_eq!(
             store
@@ -1603,7 +1662,10 @@ fn restart_during_final_vad_attempt_does_not_strand_preceding_retention() {
                     |r| Ok((r.get(0)?, r.get(1)?))
                 )
                 .unwrap(),
-            ("pending".into(), attempts)
+            (
+                if attempts == 3 { "failed" } else { "pending" }.into(),
+                attempts
+            )
         );
         refresh(&mut store.db, 1_000_000).unwrap();
         assert_eq!(count(&store.db), 0);

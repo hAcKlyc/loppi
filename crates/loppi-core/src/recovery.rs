@@ -18,11 +18,16 @@ fn entries(path: &std::path::Path) -> Option<ReadDir> {
 pub fn run(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
     let mut next = Instant::now();
     let mut files: [Option<ReadDir>; 3] = [None, None, None];
+    let mut next_claim_check = Instant::now();
     let mut after = String::new();
     let mut jobs_done = true;
     let mut quarantine_sessions = None;
     let mut quarantine_files: Option<ReadDir> = None;
     while !stop.load(Ordering::Acquire) {
+        if Instant::now() >= next_claim_check {
+            shared.jobs.recover_abandoned(&shared.store);
+            next_claim_check = Instant::now() + Duration::from_secs(10);
+        }
         if files.iter().all(Option::is_none)
             && jobs_done
             && quarantine_sessions.is_none()

@@ -164,3 +164,14 @@
 		transition: none;
 	}
 }
+
+.source-banner {
+	flex-wrap: wrap;
+}
+.source-banner.updating {
+	background: var(--color-sidebar);
+	color: var(--color-text-secondary);
+}
+.connection-banner.source-banner button + button {
+	margin-left: 0;
+}

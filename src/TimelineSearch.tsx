@@ -1,22 +1,32 @@
-import { useRef, useState } from "react";
-import { core, type Source, time } from "./api";
+import { useLayoutEffect, useRef, useState } from "react";
+import { core, type Source, type TimelineItem, time } from "./api";
 import { Button } from "./Controls";
 
-export type TranscriptHit = {
+export type DetailHit = {
+	kind: "coarse" | "precise" | "mark" | "note" | "ocr";
 	item_id: string;
 	source: Source | null;
 	started_ms: number;
 	ended_ms: number;
+};
+
+export type TranscriptHit = DetailHit & {
 	text: string;
+	owner?: Pick<
+		TimelineItem,
+		"id" | "manual_range_id" | "started_ms" | "ended_ms" | "sources"
+	>;
 };
 
 const PAGE_SIZE = 30;
 
 export function TimelineSearch({
+	cleanupKey,
 	from,
 	to,
 	select,
 }: {
+	cleanupKey?: string;
 	from: number;
 	to: number;
 	select: (hit: TranscriptHit) => void;
@@ -28,6 +38,16 @@ export function TimelineSearch({
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState("");
 	const version = useRef(0);
+	// Preserve what the user is typing, but never reuse hits or an in-flight
+	// continuation from the previous material generation.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: cleanupKey invalidates ongoing search.
+	useLayoutEffect(() => {
+		version.current++;
+		setResults(null);
+		setMore(false);
+		setBusy(false);
+		setError("");
+	}, [cleanupKey]);
 
 	async function search(query: string, offset: number) {
 		const request = ++version.current;

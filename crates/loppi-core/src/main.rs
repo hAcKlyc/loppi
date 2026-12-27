@@ -26,6 +26,7 @@ mod analysis;
 mod archive;
 mod capacity;
 mod capture;
+mod capture_health;
 mod cleanup;
 mod cloud;
 mod coarse;
@@ -41,6 +42,7 @@ mod inventory;
 mod knowledge;
 mod media;
 mod microphone;
+mod model_checks;
 mod model_pack;
 mod moments;
 mod notices;
@@ -52,12 +54,15 @@ mod playback;
 mod reads;
 mod record;
 mod recovery;
+mod recycling;
 mod resources;
 mod retention;
 mod schedule;
 mod source_process;
 mod storage;
 mod system_audio;
+mod task_runtime;
+use task_runtime::Lane;
 mod unilogs;
 mod usage;
 mod vocabulary;
@@ -227,7 +232,9 @@ fn run() -> Result<(), String> {
         speaker_error: None,
         speaker_phase: ModelPhase::Checking,
     }));
+    let stop = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(CoreState {
+        jobs: task_runtime::Runtime::new(stop.clone()),
         readers: reads::Pool::open(&directory.join("loppi.sqlite"))?,
         store: Mutex::new(store),
         llm_outbound: Mutex::new(()),
@@ -235,22 +242,28 @@ fn run() -> Result<(), String> {
         asr_outbound: Mutex::new(()),
         voice_outbound: Mutex::new(()),
         cleanup_gate: Mutex::new(()),
+        recycling: Mutex::default(),
         logs,
         launch_mode,
         run_id,
         directory: directory.clone(),
         model_assets,
+        model_checks: Mutex::default(),
+        model_stop: stop.clone(),
         models,
         microphone_busy: AtomicBool::new(false),
         system_busy: AtomicBool::new(false),
-        system_retry_requested: AtomicBool::new(false),
+        notice_waker: std::sync::OnceLock::new(),
         capture: Mutex::new(CaptureRuntime::default()),
         allow_capture: AtomicBool::new(capture_after_launch),
         normal_run: AtomicBool::new(handoff.map(|v| v.1).unwrap_or(capture_after_launch)),
         resources: resources::Governor::new(),
     });
-    check_models(&shared, true, true, uuid::Uuid::new_v4());
-    let stop = Arc::new(AtomicBool::new(false));
+    model_checks::request(
+        &shared,
+        model_checks::Trigger::Startup,
+        uuid::Uuid::new_v4(),
+    );
     {
         let shared = Arc::clone(&shared);
         let stop = Arc::clone(&stop);
@@ -260,6 +273,11 @@ fn run() -> Result<(), String> {
         let shared = Arc::clone(&shared);
         let stop = Arc::clone(&stop);
         thread::spawn(move || maintenance_loop(shared, stop));
+    }
+    {
+        let shared = Arc::clone(&shared);
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || notices::run(shared, stop));
     }
     {
         let shared = Arc::clone(&shared);
@@ -660,85 +678,12 @@ fn advance_cleanup(shared: &CoreState) -> Result<(), String> {
     Ok(())
 }
 
-fn advance_audio_recycling(shared: &CoreState) -> Result<u64, String> {
-    if !shared.normal_run.load(Ordering::Acquire) {
-        return Ok(0);
-    }
-    let needs_space = |state: &ServiceState| {
-        state.storage.recycle_audio
-            && state
-                .audio_used_bytes
-                .saturating_sub(state.storage.pending_recycle_bytes)
-                >= capacity::recycling_watermark(state.audio_limit_bytes)
-    };
-    {
-        let store = shared.store.lock().map_err(|e| e.to_string())?;
-        if !needs_space(&store.state()?) || cleanup::next_job(&store.db)?.is_some() {
-            return Ok(0);
-        }
-    }
-    let Some(_export) = shared.resources.try_reserve_recycling() else {
-        return Ok(0);
-    };
-    let Ok(_llm) = shared.llm_outbound.try_lock() else {
-        return Ok(0);
-    };
-    let Ok(_asr) = shared.asr_outbound.try_lock() else {
-        return Ok(0);
-    };
-    let Ok(_voice) = shared.voice_outbound.try_lock() else {
-        return Ok(0);
-    };
-    let Ok(_media) = shared.cleanup_gate.try_lock() else {
-        return Ok(0);
-    };
-    let mut bytes_recycled: u64 = 0;
-    for _ in 0..8 {
-        let now = now_ms()?;
-        let Some((block_id, scope, bytes)) =
-            cleanup::recyclable_block(&*shared.readers.snapshot()?, now, None)?
-        else {
-            break;
-        };
-        let result = run_cleanup(shared, &scope, |store, prepared| {
-            if !shared.normal_run.load(Ordering::Acquire) || !needs_space(&store.state()?) {
-                return Err("audio_recycle_no_longer_needed".to_owned());
-            }
-            let tx = store.db.transaction().map_err(|e| e.to_string())?;
-            if cleanup::recyclable_block(&tx, now, Some(&block_id))?.is_none() {
-                return Err("audio_recycle_block_changed".to_owned());
-            }
-            let [original] = prepared.originals.as_slice() else {
-                return Err("audio_recycle_block_changed".to_owned());
-            };
-            if original.id != block_id || !prepared.replacements.is_empty() {
-                return Err("audio_recycle_block_changed".to_owned());
-            }
-            let response = complete_cleanup(&tx, scope.token, &scope, prepared)?;
-            cleanup::record_recycling(&tx, scope.start, scope.end, bytes, &original.path, now)
-                .map_err(|e| e.to_string())?;
-            tx.commit().map_err(|e| e.to_string())?;
-            Ok(response)
-        });
-        match result {
-            Ok(_) => bytes_recycled = bytes_recycled.saturating_add(bytes.max(0) as u64),
-            Err(e)
-                if e == "audio_recycle_no_longer_needed" || e == "audio_recycle_block_changed" =>
-            {
-                break;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(bytes_recycled)
-}
-
 // The database owns deletion intent; filesystem latency never holds Store.
 // A cursor lets failed unlinks yield to later work, then retry next sweep.
 fn maintenance_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
     let mut after = String::new();
     let mut last_optimize = Instant::now();
-    let mut attention = notices::Monitor::default();
+    let mut recycler = recycling::Worker::default();
     let mut recycle_failed = false;
     let mut manual_cleanup_failed = false;
     let mut last_delete_error = None;
@@ -754,11 +699,9 @@ fn maintenance_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
             );
         }
         manual_cleanup_failed = failed;
-        let _ = attention.tick(&shared);
-        match advance_audio_recycling(&shared) {
-            Ok(bytes) => {
+        match recycler.step(&shared) {
+            Ok(()) => {
                 recycle_failed = false;
-                recycled_bytes = recycled_bytes.saturating_add(bytes);
             }
             Err(_) if !recycle_failed => {
                 recycle_failed = true;
@@ -820,12 +763,23 @@ fn maintenance_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
                             .db
                             .transaction()
                             .map_err(|_| "deletion_transaction_failed")?;
-                        cleanup::finish_deletion(&tx, &path, deleted, now_ms().unwrap_or(0))
+                        let bytes: i64 = tx
+                            .query_row(
+                                "SELECT recycle_bytes FROM media_deletion_jobs
+                            WHERE media_path=?1 AND completed_ms IS NULL",
+                                [&path],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(|_| "deletion_receipt_failed")?
+                            .unwrap_or(0);
+                        cleanup::acknowledge_deletion(&tx, &path, &deletion, now_ms().unwrap_or(0))
                             .map_err(|_| "deletion_receipt_failed")?;
                         tx.commit().map_err(|_| "deletion_commit_failed")?;
                         if !deleted {
                             return Err("media_unlink_failed");
                         }
+                        recycled_bytes = recycled_bytes.saturating_add(bytes.max(0) as u64);
                         Ok(())
                     })();
                     if let Err(code) = result {
@@ -847,7 +801,11 @@ fn maintenance_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
             }
             _ => {
                 after.clear();
-                thread::sleep(Duration::from_secs(1));
+                thread::sleep(if recycler.active() {
+                    Duration::from_millis(10)
+                } else {
+                    Duration::from_secs(1)
+                });
             }
         }
     }
@@ -859,6 +817,7 @@ fn resource_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
     let mut last_mode = shared.resources.mode();
     let mut last_power = resources::power();
     while !stop.load(Ordering::Acquire) {
+        model_checks::request(&shared, model_checks::Trigger::Timer, uuid::Uuid::nil());
         let mut backlog = resources::Backlog {
             disk_free: fs2::available_space(&shared.directory).unwrap_or(0),
             ..Default::default()
@@ -1044,11 +1003,20 @@ fn coarse_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
             .store
             .lock()
             .map_err(|e| e.to_string())
-            .and_then(|mut s| match coarse::take(&mut s.db, first, newest, now)? {
-                Some(job) => Ok(Some(job)),
-                None => coarse::take(&mut s.db, second, newest, now),
+            .and_then(|mut s| {
+                let selected = match coarse::take(&mut s.db, first, newest, now)? {
+                    Some(job) => Some(job),
+                    None => coarse::take(&mut s.db, second, newest, now)?,
+                };
+                Ok(selected.map(|job| {
+                    let owner =
+                        shared
+                            .jobs
+                            .own(Lane::Coarse, job.id.clone(), job.session_id.clone());
+                    (job, owner)
+                }))
             });
-        let job = match task {
+        let (job, owner) = match task {
             Ok(Some(job)) => job,
             _ => {
                 drop(_permit);
@@ -1104,22 +1072,27 @@ fn coarse_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
         })();
         let published = match result {
             Ok(text) => shared
-                .store
-                .lock()
-                .map_err(|_| "store_unavailable".to_owned())
-                .and_then(|mut store| {
+                .jobs
+                .persist(Lane::Coarse, || {
+                    let mut store = shared.store.lock().map_err(|_| "store_unavailable")?;
                     coarse::publish(&mut store.db, &job, &text)
-                        .map_err(|_| "publish_failed".to_owned())
-                }),
+                })
+                .map_err(|_| "publish_failed".to_owned()),
             Err(error) => {
                 worker = None;
                 Err(error)
             }
         };
-        if let Err(error) = &published {
-            if let Ok(store) = shared.store.lock() {
-                let _ = coarse::failed(&store.db, &job, error, now_ms().unwrap_or(now));
-            }
+        let saved = if let Err(error) = &published {
+            shared.jobs.persist(Lane::Coarse, || {
+                let store = shared.store.lock().map_err(|_| "store_unavailable")?;
+                coarse::failed(&store.db, &job, error, now_ms().unwrap_or(now))
+            })
+        } else {
+            Ok(())
+        };
+        if saved.is_ok() {
+            owner.finish();
         }
         shared.logs.emit(
             ClientKind::Core,
@@ -1163,60 +1136,41 @@ fn coarse_log_event(job: &coarse::Job, published: &Result<bool, String>, stage: 
 fn begin_model_check(state: &mut ModelState) -> (bool, bool) {
     let recheck_all = matches!(state.phase, ModelPhase::Ready)
         && matches!(state.speaker_phase, ModelPhase::Ready);
-    let check = |phase| recheck_all || matches!(phase, ModelPhase::Missing | ModelPhase::Failed);
+    let check = |phase| {
+        recheck_all
+            || matches!(
+                phase,
+                ModelPhase::Missing | ModelPhase::Failed | ModelPhase::WaitingResources
+            )
+    };
     let speech = check(state.phase);
     let speaker = check(state.speaker_phase);
-    if speech {
+    if speech && !recheck_all {
         state.phase = ModelPhase::Checking;
         state.progress_percent = 0;
         state.error = None;
     }
-    if speaker {
+    if speaker && !recheck_all {
         state.speaker_phase = ModelPhase::Checking;
         state.speaker_error = None;
     }
     (speech, speaker)
 }
 
-fn check_models(shared: &Arc<CoreState>, speech: bool, speaker: bool, correlation_id: uuid::Uuid) {
-    let shared = Arc::clone(shared);
-    thread::spawn(move || {
-        let mut success = true;
-        if speech {
-            let result = shared.model_assets.verify(false).and_then(|_| {
-                check_speech_load(&shared.models, &shared.resources, &shared.model_assets)
-            });
-            success &= result.is_ok();
-            finish_model(&shared.models, false, result);
-        }
-        if speaker {
-            let result = shared.model_assets.verify(true);
-            success &= result.is_ok();
-            finish_model(&shared.models, true, result);
-        }
-        let mut event = LogEvent::simple(
-            "models",
-            if success {
-                LogLevel::Info
-            } else {
-                LogLevel::Error
-            },
-            if success { "checked" } else { "check_failed" },
-        );
-        event.correlation_id = Some(correlation_id);
-        if !success {
-            event.error_code = Some("model_setup_failed".into());
-        }
-        shared.logs.emit(ClientKind::Core, correlation_id, event);
-    });
-}
-
 fn finish_model(models: &Mutex<ModelState>, speaker: bool, result: Result<(), String>) {
     if let Ok(mut state) = models.lock() {
-        let phase = if result.is_ok() {
-            ModelPhase::Ready
+        let previous = if speaker {
+            state.speaker_phase
         } else {
-            ModelPhase::Failed
+            state.phase
+        };
+        let phase = match result.as_ref().err().map(String::as_str) {
+            None => ModelPhase::Ready,
+            Some("model_bundle_missing") => ModelPhase::Missing,
+            Some("model_resources_busy") if matches!(previous, ModelPhase::Ready) => return,
+            Some("model_resources_busy") => ModelPhase::WaitingResources,
+            Some("model_assets_changed") => ModelPhase::Checking,
+            Some(_) => ModelPhase::Failed,
         };
         if speaker {
             state.speaker_phase = phase;
@@ -1239,24 +1193,29 @@ fn check_speech_load(
     models: &Mutex<ModelState>,
     resources: &Arc<resources::Governor>,
     assets: &model_pack::Assets,
+    stopping: &impl Fn() -> bool,
 ) -> Result<(), String> {
-    if let Ok(mut state) = models.lock() {
-        state.phase = ModelPhase::Loading;
-    }
-    let permit = resources.wait_admit(resources::Work::Coarse, Duration::from_secs(30));
-    let _permit = match permit {
-        Ok(p) => p,
-        Err(_) => {
-            resources.no_work(resources::Work::Coarse);
-            return Err("model_resources_busy".into());
-        }
+    let Some(_permit) = resources.try_speech_check() else {
+        return Err("model_resources_busy".into());
     };
+    // The package hash is expensive. A timer wake that still cannot enter
+    // the scheduler should not read the entire model from disk.
+    assets.verify(false)?;
+    if stopping() {
+        return Err("model_resources_busy".into());
+    }
     let worker = std::env::current_exe()
         .map_err(|_| "model_worker_missing")?
         .with_file_name(loppi_protocol::platform::executable("loppi-worker"));
     let directory = assets.speech_directory();
+    if let Ok(mut state) = models.lock() {
+        if !matches!(state.phase, ModelPhase::Ready) {
+            state.phase = ModelPhase::Loading;
+            state.error = None;
+        }
+    }
     let samples = vec![0.0f32; 16_000];
-    let cancelled = || resources.cancel(resources::Work::Coarse);
+    let cancelled = || stopping() || resources.cancel(resources::Work::Coarse);
     {
         let mut vad = analysis::AnalysisClient::start(&worker, "vad", &directory)
             .map_err(|_| "model_worker_missing")?;
@@ -1321,8 +1280,16 @@ fn analysis_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
             .store
             .lock()
             .map_err(|error| error.to_string())
-            .and_then(|mut store| store.take_pending_block());
-        let block = match pending {
+            .and_then(|mut store| {
+                Ok(store.take_pending_block()?.map(|block| {
+                    let owner =
+                        shared
+                            .jobs
+                            .own(Lane::Vad, block.id.clone(), block.session_id.clone());
+                    (block, owner)
+                }))
+            });
+        let (block, owner) = match pending {
             Ok(Some(block)) => block,
             Ok(None) => {
                 thread::sleep(Duration::from_millis(500));
@@ -1373,10 +1340,14 @@ fn analysis_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
                     // when the worker died. Keep that suffix through the same
                     // durable dedupe and cleanup boundary as current results.
                     stage = "local_analysis_replay_publish";
-                    let mut store = shared.store.lock().map_err(|e| e.to_string())?;
-                    let tx = store.db.transaction().map_err(|e| e.to_string())?;
-                    coarse::enqueue(&tx, &prior, replay.segments)?;
-                    tx.commit().map_err(|e| e.to_string())?;
+                    shared.jobs.persist(Lane::Vad, ||{
+                        let mut store = shared.store.lock().map_err(|_| "store_unavailable")?;
+                        let tx = store.db.transaction().map_err(|e| e.to_string())?;
+                        let valid=tx.query_row("SELECT EXISTS(SELECT 1 FROM audio_blocks WHERE id=?1 AND media_path=?2)",
+                            params![prior.id,prior.media_path],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())?;
+                        if valid { coarse::enqueue(&tx, &prior, replay.segments.clone())?; }
+                        tx.commit().map_err(|e| e.to_string())
+                    })?;
                 }
             }
             stage = "local_analysis_worker";
@@ -1390,17 +1361,30 @@ fn analysis_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
         })();
         let published = result.and_then(|result| {
             stage = "local_analysis_publish";
-            shared
-                .store
-                .lock()
-                .map_err(|error| error.to_string())?
-                .publish_analysis(&block, result)
+            shared.jobs.persist(Lane::Vad, || {
+                shared
+                    .store
+                    .lock()
+                    .map_err(|_| "store_unavailable")?
+                    .publish_analysis(&block, result.clone())
+            })
         });
-        let success = published.is_ok();
-        if !success {
+        if published.is_ok() {
+            owner.finish();
+        } else {
             worker = None;
-            if let Ok(mut store) = shared.store.lock() {
-                let _ = store.analysis_failed(&block.id);
+            if shared
+                .jobs
+                .persist(Lane::Vad, || {
+                    shared
+                        .store
+                        .lock()
+                        .map_err(|_| "store_unavailable")?
+                        .analysis_failed(&block.id)
+                })
+                .is_ok()
+            {
+                owner.finish();
             }
         }
         let event = vad_log_event(&block, &published, stage);
@@ -1489,12 +1473,21 @@ fn cloud_loop(
             .and_then(|mut store| {
                 // Let an accepted clear drain existing provider work. New
                 // requests must yield so the cleanup barriers can converge.
-                if cleanup::next_job(&store.db)?.is_some() {
+                if shared.maintenance_waiting() || cleanup::next_job(&store.db)?.is_some() {
                     return Ok(None);
                 }
-                events::take_task_fair(&mut store.db, provider, now, turn)
+                Ok(
+                    events::take_task_fair(&mut store.db, provider, now, turn)?.map(|task| {
+                        let owner = shared.jobs.own(
+                            provider.into(),
+                            task.id.to_string(),
+                            task.target_version.clone(),
+                        );
+                        (task, owner)
+                    }),
+                )
             });
-        let task = match task {
+        let (task, owner) = match task {
             Ok(Some(task)) => task,
             Ok(None) => {
                 drop(_permit);
@@ -1510,7 +1503,42 @@ fn cloud_loop(
         turn = turn.wrapping_add(1);
         let task_id = task.id;
         let started = Instant::now();
-        let outcome = process_cloud_task(&shared, &task, now);
+        let mut blocked_account = None;
+        let outcome = process_cloud_task(&shared, &task, now, &mut blocked_account);
+        // Outcome persistence never holds a provider or media lock across
+        // retries. A failed preflight is not a failed vendor call.
+        let saved = match &outcome {
+            Err(error) => shared.jobs.persist(provider.into(), || {
+                let mut store = shared.store.lock().map_err(|_| "store_unavailable")?;
+                let now = now_ms().unwrap_or(now);
+                // Never apply a delayed account rejection to a replacement
+                // credential. The same Store lock serializes configuration.
+                let replaced = events::account_blocker(&error.code)
+                    && events::credential_reference(&store.db, provider)? != blocked_account;
+                if error.code == "queue_deferred" || replaced {
+                    if events::task_current(&store.db, &task)? {
+                        events::defer_paused(&mut store.db, &task, now)
+                    } else {
+                        events::supersede_task(&store.db, &task, now)
+                    }
+                } else {
+                    events::task_failed_with_retry(
+                        &store.db,
+                        &task,
+                        &error.code,
+                        error.retry_after_ms,
+                        now,
+                    )
+                }
+            }),
+            _ => Ok(()),
+        };
+        if saved.is_ok() {
+            owner.finish();
+        }
+        if outcome.as_ref().is_err_and(|e| e.code == "queue_deferred") {
+            continue;
+        }
         if outcome.is_ok()
             && task.provider == loppi_protocol::CloudProvider::Asr
             && task.submit_attempts > 0
@@ -1569,23 +1597,6 @@ fn cloud_loop(
         }
         event.context = Some(context);
         shared.logs.emit(ClientKind::Worker, task_id, event);
-        if let Err(error) = outcome {
-            // Account failures were committed while their credential gate was
-            // held. Reapplying one here could race an explicit ASR retry, whose
-            // new state is already submitted, or a replacement configuration.
-            if events::account_blocker(&error.code) {
-                continue;
-            }
-            if let Ok(store) = shared.store.lock() {
-                let _ = events::task_failed_with_retry(
-                    &store.db,
-                    &task,
-                    &error.code,
-                    error.retry_after_ms,
-                    now_ms().unwrap_or(now),
-                );
-            }
-        }
     }
 }
 
@@ -1895,10 +1906,36 @@ fn voice_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
     }
 }
 
+fn publish_cloud<T: Default>(
+    shared: &CoreState,
+    task: &events::CloudTask,
+    serialize_events: bool,
+    mut publish: impl FnMut(&mut Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    shared.jobs.persist(task.provider.into(), || {
+        let _event_gate = if serialize_events {
+            Some(
+                shared
+                    .asr_outbound
+                    .lock()
+                    .map_err(|_| "store_unavailable")?,
+            )
+        } else {
+            None
+        };
+        let mut store = shared.store.lock().map_err(|_| "store_unavailable")?;
+        if !task_runtime::current_attempt(&store.db, task)? {
+            return Ok(T::default());
+        }
+        publish(&mut store.db)
+    })
+}
+
 fn process_cloud_task(
     shared: &CoreState,
     task: &events::CloudTask,
     now: i64,
+    blocked_account: &mut Option<String>,
 ) -> Result<(), cloud::Failure> {
     let deadline = Instant::now()
         + Duration::from_secs(if task.provider == loppi_protocol::CloudProvider::Llm {
@@ -1957,31 +1994,29 @@ fn process_cloud_task(
                     )?
                 };
                 let key = active_cloud_credential(shared, task.provider)?;
-                let meter = usage::Recorder::task(shared, task.provider, task.id)?;
+                let meter = usage::Recorder::task(shared, task)?;
                 let output = cloud::describe_image(&key, &task.model_id, &png, deadline, &meter)
-                    .map_err(|error| record_account_failure(shared, task, error))?;
-                let mut store = shared.store.lock().map_err(|e| e.to_string())?;
-                moments::publish_image(&mut store.db, task, output, now_ms()?)?;
+                    .map_err(|error| meter.remember_blocked_account(blocked_account, error))?;
+                drop(outbound);
+                publish_cloud(shared, task, false, |db| {
+                    moments::publish_image(db, task, output.clone(), now_ms()?)
+                })?;
                 return Ok(());
             }
             if task.target_kind == "workflow" {
                 let key = active_cloud_credential(shared, task.provider)?;
-                let meter = usage::Recorder::task(shared, task.provider, task.id)?;
-                let ((system, input), attempt) = {
+                let meter = usage::Recorder::task(shared, task)?;
+                let (system, input) = {
                     let store = shared.store.lock().map_err(|e| e.to_string())?;
                     if !events::task_current(&store.db, task)? {
                         events::supersede_task(&store.db, task, now)?;
                         return Ok(());
                     }
-                    let prompt = events::workflow::task_input(&store.db, task)?;
-                    let attempt = store.db.query_row(
-                        "UPDATE cloud_tasks SET submit_attempts=submit_attempts+1 WHERE id=?1 AND state='processing' RETURNING submit_attempts",
-                        [task.id.to_string()],
-                        |row| row.get(0),
-                    ).map_err(|error| error.to_string())?;
-                    (prompt, attempt)
+                    events::workflow::task_input(&store.db, task)?
                 };
-                let preview = shared.workflow_output.start(task.id, attempt)?;
+                let preview = shared
+                    .workflow_output
+                    .start(task.id, task.submit_attempts + 1)?;
                 let output = cloud::chat_markdown(
                     &key,
                     &task.model_id,
@@ -1991,10 +2026,11 @@ fn process_cloud_task(
                     &meter,
                     &mut |body| preview.update(body),
                 )
-                .map_err(|error| record_account_failure(shared, task, error))?;
+                .map_err(|error| meter.remember_blocked_account(blocked_account, error))?;
                 drop(outbound);
-                let mut store = shared.store.lock().map_err(|e| e.to_string())?;
-                events::workflow::publish(&mut store.db, task, &output, now_ms()?)?;
+                publish_cloud(shared, task, false, |db| {
+                    events::workflow::publish(db, task, &output, now_ms()?)
+                })?;
                 return Ok(());
             }
             // Capture prior-event summaries under the same gate as cleanup,
@@ -2004,7 +2040,7 @@ fn process_cloud_task(
                 events::llm_input(&store.db, task)?
             };
             let key = active_cloud_credential(shared, task.provider)?;
-            let meter = usage::Recorder::task(shared, task.provider, task.id)?;
+            let meter = usage::Recorder::task(shared, task)?;
             let base_system = if task.target_kind == "event" {
                 events::rebuild::SYSTEM
             } else {
@@ -2026,13 +2062,11 @@ fn process_cloud_task(
                 deadline,
                 &meter,
             )
-            .map_err(|error| record_account_failure(shared, task, error))?;
+            .map_err(|error| meter.remember_blocked_account(blocked_account, error))?;
             drop(outbound);
-            let _event_gate = shared.asr_outbound.lock().map_err(|e| e.to_string())?;
-            let count = {
-                let mut store = shared.store.lock().map_err(|e| e.to_string())?;
-                events::publish_fit_with_input(&mut store.db, task, &input, output, now_ms()?)?
-            };
+            let count = publish_cloud(shared, task, true, |db| {
+                events::publish_fit_with_input(db, task, &input, output.clone(), now_ms()?)
+            })?;
             let mut event = LogEvent::simple("events", LogLevel::Info, "fit_published");
             event.job_id = Some(task.id);
             event.context = Some(loppi_protocol::LogContext {
@@ -2061,23 +2095,23 @@ fn process_cloud_task(
                 }
                 let account = active_cloud_account(shared, task.provider)?;
                 let key = cloud_key(task.provider, &account)?;
-                let meter = usage::Recorder::task(shared, task.provider, task.id)?;
+                let meter = usage::Recorder::task(shared, task)?;
                 let query = cloud::query_audio(&key, task.remote_id, deadline, &meter)
-                    .map_err(|error| record_account_failure(shared, task, error))?;
+                    .map_err(|error| meter.remember_blocked_account(blocked_account, error))?;
                 (query, account)
             };
             match query {
                 cloud::AsrQuery::Complete(utterances) => {
-                    let mut store = shared.store.lock().map_err(|e| e.to_string())?;
-                    events::publish_asr(&mut store.db, task, &utterances, now_ms()?)?;
+                    publish_cloud(shared, task, false, |db| {
+                        events::publish_asr(db, task, &utterances, now_ms()?)
+                    })?;
                     Ok(())
                 }
                 cloud::AsrQuery::Processing => {
                     if task.submit_attempts > 0 && now - task.updated_ms > 2 * 60 * 60 * 1000 {
                         return Err("provider_processing_timeout".to_owned().into());
                     }
-                    let store = shared.store.lock().map_err(|e| e.to_string())?;
-                    events::asr_wait(&store.db, task, now_ms()?).map_err(Into::into)
+                    schedule_asr_poll(shared, task)
                 }
                 cloud::AsrQuery::Missing => {
                     let (input, parts) = {
@@ -2122,15 +2156,11 @@ fn process_cloud_task(
                     }
                     let key = cloud_key(task.provider, &account)?;
                     cloud::remaining(deadline)?;
-                    {
-                        let store = shared.store.lock().map_err(|e| e.to_string())?;
-                        events::mark_submit_intent(&store.db, task, now_ms()?)?;
-                    }
                     let vocabulary = {
                         let store = shared.store.lock().map_err(|e| e.to_string())?;
                         vocabulary::submission_context(&store.db, task.id)?
                     };
-                    let meter = usage::Recorder::task(shared, task.provider, task.id)?;
+                    let meter = usage::Recorder::task(shared, task)?;
                     cloud::submit_audio(
                         &key,
                         task.remote_id,
@@ -2141,48 +2171,27 @@ fn process_cloud_task(
                         deadline,
                         &meter,
                     )
-                    .map_err(|error| record_account_failure(shared, task, error))?;
-                    let store = shared.store.lock().map_err(|e| e.to_string())?;
-                    events::asr_wait(&store.db, task, now_ms()?).map_err(Into::into)
+                    .map_err(|error| meter.remember_blocked_account(blocked_account, error))?;
+                    drop(_outbound);
+                    schedule_asr_poll(shared, task)
                 }
             }
         }
     }
 }
 
-// Call only while holding this provider's outbound gate. Configuration swaps
-// and retires Keychain references under the same gate.
-fn record_account_failure(
-    shared: &CoreState,
-    task: &events::CloudTask,
-    mut error: cloud::Failure,
-) -> cloud::Failure {
-    if events::account_blocker(&error.code) {
-        // Commit the account fact before releasing the credential's gate. A
-        // newly verified configuration can then clear it without a late old
-        // response blocking the replacement account. The outer task handler
-        // logs this outcome without applying a second account transition.
-        let saved = shared.store.lock().map_err(|_| ()).and_then(|store| {
-            events::task_failed_with_retry(
-                &store.db,
-                task,
-                &error.code,
-                error.retry_after_ms,
-                now_ms().unwrap_or(task.updated_ms),
-            )
-            .map_err(|_| ())
-        });
-        if saved.is_err() {
-            // A storage failure must not later apply this old account fact
-            // outside the gate. The common handler still records the failure.
-            error.code = "cloud_failure_persist_failed".into();
-        }
-    }
-    error
+fn schedule_asr_poll(shared: &CoreState, task: &events::CloudTask) -> Result<(), cloud::Failure> {
+    shared
+        .jobs
+        .persist(Lane::Asr, || {
+            let store = shared.store.lock().map_err(|_| "store_unavailable")?;
+            events::asr_wait(&store.db, task, now_ms()?)
+        })
+        .map_err(Into::into)
 }
 
-// The existing outbound gate serializes this check with event edits, pause
-// and cleanup. Only an unsent obsolete input is automatically replanned.
+// The outbound gate protects event edits and cleanup. A final admission in
+// the transport rechecks pause even after assembly. Only replan unsent input.
 fn asr_upload_current(
     db: &mut Connection,
     task: &events::CloudTask,
@@ -2264,16 +2273,16 @@ fn start_source(shared: &Arc<CoreState>, source: AudioSource) -> SourceSlot {
     let source_frames = Arc::clone(&recorded_frames);
     let stop = Arc::new(AtomicBool::new(false));
     let source_stop = Arc::clone(&stop);
+    if let Ok(mut capture) = shared.capture.lock() {
+        capture.get_mut(source).attempt(session_id);
+    }
     let source_shared = Arc::clone(shared);
     let join = thread::spawn(move || {
         let clock = match record::ClockAnchor::now() {
             Ok(clock) => clock,
             Err(error) => {
                 if let Ok(mut capture) = source_shared.capture.lock() {
-                    match source {
-                        AudioSource::Microphone => capture.microphone_reason = Some(error),
-                        AudioSource::System => capture.system_reason = Some(error),
-                    }
+                    capture.get_mut(source).ended(session_id, Some(&error));
                 }
                 match source {
                     AudioSource::Microphone => source_shared
@@ -2308,20 +2317,13 @@ fn start_source(shared: &Arc<CoreState>, source: AudioSource) -> SourceSlot {
                     source_shared
                         .resources
                         .capture_progress(source_name(source));
-                    if let Ok(mut capture) = source_shared.capture.lock() {
-                        match source {
-                            AudioSource::Microphone => {
-                                capture.microphone_active = true;
-                                capture.microphone_reason = None;
-                            }
-                            AudioSource::System => {
-                                capture.system_active = true;
-                                capture.system_reason = None;
-                            }
-                        }
-                    }
                 },
                 |pid, progress| {
+                    if let Ok(mut capture) = source_shared.capture.lock() {
+                        capture
+                            .get_mut(source)
+                            .observe(session_id, progress, Instant::now());
+                    }
                     source_shared.resources.capture_observed(
                         source_name(source),
                         session_id,
@@ -2332,7 +2334,9 @@ fn start_source(shared: &Arc<CoreState>, source: AudioSource) -> SourceSlot {
             )
         });
         source_shared.resources.capture_stopped(source_name(source));
-        let completed = result.is_ok();
+        // A cooperative shutdown may return Ok with zero samples while a
+        // retry is still opening its device. The lost interval still exists.
+        let completed = result.as_ref().is_ok_and(|stats| stats.frames != 0);
         if result.as_ref().is_err_and(|error| error == "storage_low") {
             if let Ok(mut store) = source_shared.store.lock() {
                 let _ = store.pause_storage_for(capacity::Reason::Disk);
@@ -2344,27 +2348,17 @@ fn start_source(shared: &Arc<CoreState>, source: AudioSource) -> SourceSlot {
             .map_err(|error| error.to_string())
             .and_then(|mut store| store.end_recording_session(session_id, completed));
         if let Ok(mut capture) = source_shared.capture.lock() {
-            let reason = if completed && close_result.is_ok() {
-                None
-            } else if source == AudioSource::System
-                && result
+            capture.get_mut(source).ended(
+                session_id,
+                result
                     .as_ref()
-                    .is_err_and(|error| error.contains("permission probe"))
-            {
-                Some("电脑声音录制授权需要重新验证".to_owned())
-            } else {
-                Some("audio source stopped; retrying when available".to_owned())
-            };
-            match source {
-                AudioSource::Microphone => {
-                    capture.microphone_active = false;
-                    capture.microphone_reason = reason;
-                }
-                AudioSource::System => {
-                    capture.system_active = false;
-                    capture.system_reason = reason;
-                }
-            }
+                    .err()
+                    .or_else(|| close_result.as_ref().err())
+                    .map(String::as_str),
+            );
+        }
+        if let Some(waker) = source_shared.notice_waker.get() {
+            waker.unpark();
         }
         match source {
             AudioSource::Microphone => source_shared
@@ -2569,10 +2563,20 @@ fn capture_supervisor(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
             Err(_) => (false, false),
         };
 
-        if !want_system {
-            shared
-                .system_retry_requested
-                .store(false, Ordering::Release);
+        let awake = !suspended && !slept && system_audio::main_display_asleep() != Some(true);
+        let mut retry_microphone = false;
+        let mut retry_system = false;
+        if let Ok(mut capture) = shared.capture.lock() {
+            capture.microphone.intent(want_microphone, awake, monotonic);
+            capture.system.intent(want_system, awake, monotonic);
+            if !suspended && !slept {
+                retry_microphone = capture
+                    .microphone
+                    .take_retry(microphone.as_ref().map(|s| s.stop.as_ref()), monotonic);
+                retry_system = capture
+                    .system
+                    .take_retry(system.as_ref().map(|s| s.stop.as_ref()), monotonic);
+            }
         }
         for (source, slot, wanted, was_wanted, retry_at, retry_delay, busy) in [
             (
@@ -2594,10 +2598,10 @@ fn capture_supervisor(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
                 &shared.system_busy,
             ),
         ] {
-            let retry_requested = source == AudioSource::System
-                && wanted
-                && !suspended
-                && shared.system_retry_requested.swap(false, Ordering::AcqRel);
+            let retry_requested = match source {
+                AudioSource::System => retry_system,
+                AudioSource::Microphone => retry_microphone,
+            };
             if slept || retry_requested {
                 reset_capture_retry(retry_at, retry_delay);
             }
@@ -2678,6 +2682,7 @@ fn capture_supervisor(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
 }
 
 struct CoreState {
+    jobs: task_runtime::Runtime,
     readers: reads::Pool,
     store: Mutex<Store>,
     llm_outbound: Mutex<()>,
@@ -2685,15 +2690,18 @@ struct CoreState {
     asr_outbound: Mutex<()>,
     voice_outbound: Mutex<()>,
     cleanup_gate: Mutex<()>,
+    recycling: Mutex<recycling::Observation>,
     logs: LogWorker,
     launch_mode: LaunchMode,
     run_id: uuid::Uuid,
     directory: std::path::PathBuf,
     models: Arc<Mutex<ModelState>>,
     model_assets: model_pack::Assets,
+    model_checks: Mutex<model_checks::Checks>,
+    model_stop: Arc<AtomicBool>,
     microphone_busy: AtomicBool,
     system_busy: AtomicBool,
-    system_retry_requested: AtomicBool,
+    notice_waker: std::sync::OnceLock<thread::Thread>,
     capture: Mutex<CaptureRuntime>,
     allow_capture: AtomicBool,
     // A live GUI may arm future actions without starting current capture.
@@ -2731,24 +2739,14 @@ fn close_intent_gaps(tx: &Transaction<'_>, reason: &str, at: i64) -> rusqlite::R
     Ok(())
 }
 
-#[derive(Default)]
-struct CaptureRuntime {
-    microphone_active: bool,
-    system_active: bool,
-    microphone_reason: Option<String>,
-    system_reason: Option<String>,
-}
+use capture_health::Runtime as CaptureRuntime;
 
 impl CoreState {
     fn prepare_gui_playback(&self) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(6);
         loop {
-            let active = self
-                .capture
-                .lock()
-                .map_err(|e| e.to_string())?
-                .system_active;
-            if !active && !self.system_busy.load(Ordering::Acquire) {
+            let active = self.system_busy.load(Ordering::Acquire);
+            if !active {
                 return Ok(());
             }
             let generation = system_audio::playback_exclusion_generation();
@@ -2772,20 +2770,15 @@ impl CoreState {
         let mut state = store.state()?;
         let cloud_ready = events::configured(&store.db)?;
         state.attention_navigation = notices::navigation();
+        {
+            let runtime = self.capture.lock().map_err(|e| e.to_string())?;
+            let now = Instant::now();
+            state.microphone_progress = runtime.microphone.project(&store.db, now)?;
+            state.system_progress = runtime.system.project(&store.db, now)?;
+        }
         drop(store);
         let free = fs2::available_space(&self.directory).ok();
-        if state.storage.recycle_audio
-            && state.storage.audio_quota_reached
-            && let Ok(snapshot) = self.readers.snapshot()
-        {
-            state.storage.can_recycle = if state.storage.pending_recycle_bytes > 0 {
-                Some(true)
-            } else {
-                cleanup::recyclable_block(&snapshot, now_ms()?, None)
-                    .ok()
-                    .map(|candidate| candidate.is_some())
-            };
-        }
+        self.observe_recycling(&mut state);
         state.storage.disk_space_known = free.is_some();
         state.disk_free_bytes = free.unwrap_or(0);
         state.storage_recoverable = state.storage_paused
@@ -2804,18 +2797,11 @@ impl CoreState {
             self.models.lock().map_err(|e| e.to_string())?.phase,
             ModelPhase::Ready
         );
-        let runtime = self.capture.lock().map_err(|error| error.to_string())?;
-        state.microphone_recording = runtime.microphone_active;
-        state.system_recording = runtime.system_active;
-        state.microphone_reason = runtime.microphone_reason.clone();
-        state.system_reason = runtime.system_reason.clone();
-        let any_active = runtime.microphone_active || runtime.system_active;
-        if !state.microphone_enabled && runtime.microphone_active {
-            state.microphone_reason = Some("microphone is stopping".to_owned());
-        }
-        if !state.system_enabled && runtime.system_active {
-            state.system_reason = Some("system audio is stopping".to_owned());
-        }
+        state.microphone_recording = state.microphone_progress.recording();
+        state.system_recording = state.system_progress.recording();
+        state.microphone_reason = state.microphone_progress.reason();
+        state.system_reason = state.system_progress.reason();
+        let any_active = state.microphone_recording || state.system_recording;
         if any_active && (state.paused_intent || state.storage_paused) {
             state.capture_state = CaptureState::Stopping;
             state.reason = Some("audio sources are stopping".to_owned());
@@ -3272,6 +3258,26 @@ fn current_login_session() -> Result<i64, String> {
     Ok(i64::from(info.session))
 }
 
+fn cloud_pause_response(
+    receipt: Response,
+    readers: &reads::Pool,
+    jobs: &task_runtime::Runtime,
+) -> Response {
+    let Response::CloudStatus { id, .. } = receipt else {
+        return receipt;
+    };
+    // The mutation already committed. A failed read must keep the caller on
+    // this receipt ID, so a retry cannot overwrite a later pause or resume.
+    match readers.snapshot().and_then(|reader| jobs.queues(&reader)) {
+        Ok(queues) => Response::CloudStatus { id, queues },
+        Err(message) => Response::Error {
+            id,
+            code: "cloud_pause_unconfirmed".into(),
+            message,
+        },
+    }
+}
+
 fn read_response(id: uuid::Uuid, result: Result<Response, String>) -> Response {
     result.unwrap_or_else(|message| Response::Error {
         id,
@@ -3467,14 +3473,23 @@ fn handle_request(
                     object_id: notice_id,
                 }
             }
-            Request::RetrySystemAudio => {
+            Request::RetrySystemAudio | Request::RetryAudioSource { .. } => {
+                let source = match envelope.request {
+                    Request::RetryAudioSource { source } => source,
+                    _ => AudioSource::System,
+                };
                 let state = shared.service_state()?;
-                if state.system_enabled
-                    && state.enabled_intent
-                    && !state.paused_intent
-                    && state.system_phase == loppi_protocol::SourcePhase::Unavailable
-                {
-                    shared.system_retry_requested.store(true, Ordering::Release);
+                let phase = match source {
+                    AudioSource::System => state.system_phase,
+                    AudioSource::Microphone => state.microphone_phase,
+                };
+                if phase == loppi_protocol::SourcePhase::Unavailable {
+                    shared
+                        .capture
+                        .lock()
+                        .map_err(|e| e.to_string())?
+                        .get_mut(source)
+                        .request_retry();
                     Response::Accepted {
                         id: envelope.id,
                         object_id: envelope.id,
@@ -3482,9 +3497,13 @@ fn handle_request(
                 } else {
                     Response::Error {
                         id: envelope.id,
-                        code: "system_audio_retry_unavailable".into(),
-                        message: "the currently enabled system source is not waiting for recovery"
-                            .into(),
+                        code: if source == AudioSource::System {
+                            "system_audio_retry_unavailable"
+                        } else {
+                            "microphone_retry_unavailable"
+                        }
+                        .into(),
+                        message: "this enabled source is not waiting for recovery".into(),
                     }
                 }
             }
@@ -3492,12 +3511,13 @@ fn handle_request(
                 let result = match shared.readers.snapshot() {
                     Ok(reader) => {
                         let mut result = context::query(&reader, &query, envelope.id);
+                        // Status may itself lease a reader. Never nest leases under load.
+                        drop(reader);
                         if matches!(query, loppi_protocol::context::Query::Status(_))
                             && result["ok"] == true
                         {
                             result["data"]["capture"] =
-                                serde_json::to_value(shared.service_state()?)
-                                    .map_err(|e| e.to_string())?;
+                                context::capture_v1(&shared.service_state()?)?;
                         }
                         result
                     }
@@ -3524,7 +3544,7 @@ fn handle_request(
             Request::CloudStatus => {
                 let queues = {
                     let reader = shared.readers.snapshot()?;
-                    events::queue_states(&reader)?
+                    shared.jobs.queues(&reader)?
                 };
                 Response::CloudStatus {
                     id: envelope.id,
@@ -3655,19 +3675,30 @@ fn handle_request(
                     }
                 }
             }
-            Request::SetCloudPaused { provider, paused } => {
-                let _outbound = shared
-                    .outbound_gate(provider)
+            Request::SetCloudPaused {
+                provider,
+                paused,
+                expected_revision,
+            } => {
+                let _admission = shared
+                    .jobs
+                    .gate(provider)
+                    .admission
                     .lock()
                     .map_err(|e| e.to_string())?;
                 let mut store = shared.store.lock().map_err(|e| e.to_string())?;
-                store.mutate_response(envelope.id, &mutation_fingerprint, |tx| {
-                    events::set_paused(tx, provider, paused)?;
-                    Ok(Response::CloudStatus {
-                        id: envelope.id,
-                        queues: events::queue_states(tx)?,
-                    })
-                })?
+                let response = store.set_cloud_pause(
+                    envelope.id,
+                    &mutation_fingerprint,
+                    provider,
+                    paused,
+                    expected_revision,
+                )?;
+                // Receipts answer "did my operation commit?". Always display
+                // today's state, even if the same ID is replayed much later.
+                drop(store);
+                drop(_admission);
+                cloud_pause_response(response, &shared.readers, &shared.jobs)
             }
             Request::RetryCloudTask { task_id } => {
                 let mut store = shared.store.lock().map_err(|e| e.to_string())?;
@@ -3830,6 +3861,36 @@ fn handle_request(
                 });
                 read_response(envelope.id, result)
             }
+            Request::DetailValid {
+                from_ms,
+                to_ms,
+                generation,
+            } => {
+                let result = shared.readers.snapshot().and_then(|reader| {
+                    let valid = events::detail::valid(&reader, from_ms, to_ms, generation)?;
+                    Ok(Response::DetailValid {
+                        id: envelope.id,
+                        valid,
+                    })
+                });
+                read_response(envelope.id, result)
+            }
+            Request::DetailWindow { query } => {
+                let result = shared.readers.snapshot().and_then(|reader| {
+                    let generation = ingestion::cleanup_generation(&reader)?;
+                    let (event, window) = reader.cached(("detail_window", &query), |db| {
+                        events::detail::window(db, &query, generation)
+                    })?;
+                    Ok(Response::Event {
+                        id: envelope.id,
+                        event,
+                        window: Some(window),
+                        snapshot_version: Some(reader.version_key(shared.run_id)),
+                        cleanup_generation: Some(generation),
+                    })
+                });
+                read_response(envelope.id, result)
+            }
             Request::EventDetail {
                 event_id,
                 offset,
@@ -3844,6 +3905,7 @@ fn handle_request(
                         .map(|event| Response::Event {
                             id: envelope.id,
                             event,
+                            window: None,
                             snapshot_version: Some(reader.version_key(shared.run_id)),
                             cleanup_generation: Some(generation),
                         })
@@ -3871,6 +3933,7 @@ fn handle_request(
                         .map(|event| Response::Event {
                             id: envelope.id,
                             event,
+                            window: None,
                             snapshot_version: Some(reader.version_key(shared.run_id)),
                             cleanup_generation: Some(generation),
                         })
@@ -4352,11 +4415,19 @@ fn handle_request(
                         },
                         hits,
                     },
-                    Err(error) => Response::Error {
-                        id: envelope.id,
-                        code: "search_invalid".into(),
-                        message: error,
-                    },
+                    Err(error)
+                        if matches!(
+                            error.as_str(),
+                            "search phrase is invalid" | "invalid search range or limit"
+                        ) =>
+                    {
+                        Response::Error {
+                            id: envelope.id,
+                            code: "search_invalid".into(),
+                            message: error,
+                        }
+                    }
+                    Err(error) => return Err(error),
                 }
             }
             Request::Moments {
@@ -4966,13 +5037,7 @@ fn handle_request(
                     .clone(),
             },
             Request::PrepareModels => {
-                let (speech, speaker) = {
-                    let mut state = shared.models.lock().map_err(|e| e.to_string())?;
-                    begin_model_check(&mut state)
-                };
-                if speech || speaker {
-                    check_models(shared, speech, speaker, envelope.id);
-                }
+                model_checks::request(shared, model_checks::Trigger::Manual, envelope.id);
                 Response::Models {
                     id: envelope.id,
                     state: shared.models.lock().map_err(|e| e.to_string())?.clone(),
@@ -5530,6 +5595,7 @@ impl Store {
         ingestion::init(&db)?;
         inventory::init(&db)?;
         coarse::init(&db)?;
+        task_runtime::init(&db)?;
         // Earlier workers could publish an empty VAD marker and exhaust all
         // local attempts. Give retained failed blocks one bounded upgrade retry.
         // This neither resets cloud tasks nor changes their paid request IDs.
@@ -5543,6 +5609,7 @@ impl Store {
         )?;
         schedule::init(&db)?;
         archive::init(&db)?;
+        recycling::init(&db)?;
         // SQLite 3.46+ bounds analysis internally. Check all tables on opening
         // this long-lived writer, after migrations have created their indexes.
         db.execute_batch("PRAGMA optimize=0x10002;")
@@ -5641,7 +5708,8 @@ impl Store {
             params![current_ms],
         ).map_err(|error| error.to_string())?;
         recovery.execute(
-            "UPDATE audio_blocks SET analysis_state = 'pending' WHERE analysis_state = 'processing'",
+            "UPDATE audio_blocks SET analysis_state = CASE WHEN analysis_attempts >= 3 THEN 'failed' ELSE 'pending' END
+             WHERE analysis_state='processing' OR (analysis_state='pending' AND analysis_attempts>=3)",
             [],
         ).map_err(|error| error.to_string())?;
         coarse::recover(&recovery)?;
@@ -5756,20 +5824,36 @@ impl Store {
     fn end_recording_session(&mut self, id: uuid::Uuid, completed: bool) -> Result<(), String> {
         let at = now_ms()?;
         let tx = self.db.transaction().map_err(|e| e.to_string())?;
-        let open: bool = tx
+        // Starting a new helper closes the previous session's tail at the
+        // handoff. Its own unconfirmed prefix is still a gap, even when a
+        // zero-frame helper exits cleanly in response to a pause. Respect
+        // the persisted stop boundary rather than the later join time.
+        let session = id.to_string();
+        let open = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM recording_sessions WHERE id=?1 AND state='open')",
-                [id.to_string()],
-                |r| r.get(0),
+                "SELECT last_confirmed_ms>started_ms,
+                (SELECT min(started_ms) FROM media_gaps WHERE source_session_id=?1
+                 AND reason IN ('manual_pause','schedule_pause','storage_limit','source_disabled'))
+             FROM recording_sessions WHERE id=?1 AND state='open'",
+                [&session],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, Option<i64>>(1)?)),
             )
+            .optional()
             .map_err(|e| e.to_string())?;
-        if !completed && open {
-            ingestion::record_tail_gap(&tx, &id.to_string(), "source_failure")?;
+        if let Some((confirmed, boundary)) = open
+            && (!completed || (!confirmed && boundary.is_some()))
+        {
+            ingestion::record_tail_gap_until(&tx, &session, "source_failure", boundary)?;
         }
         tx.execute(
             "UPDATE recording_sessions SET ended_ms = ?2, state = ?3 WHERE id = ?1 AND state = 'open'",
-            params![id.to_string(), at, if completed { "closed" } else { "failed" }],
-        ).map_err(|error| error.to_string())?;
+            params![
+                id.to_string(),
+                at,
+                if completed { "closed" } else { "failed" }
+            ],
+        )
+        .map_err(|error| error.to_string())?;
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -6334,6 +6418,7 @@ impl Store {
                 )
             }),
             Request::RetrySystemAudio
+            | Request::RetryAudioSource { .. }
             | Request::AcknowledgeAttention { .. }
             | Request::Context { .. }
             | Request::Workflow { .. }
@@ -6362,6 +6447,8 @@ impl Store {
             | Request::Timeline { .. }
             | Request::CalendarDays { .. }
             | Request::CalendarAdjacent { .. }
+            | Request::DetailValid { .. }
+            | Request::DetailWindow { .. }
             | Request::EventDetail { .. }
             | Request::RangeDetail { .. }
             | Request::ReorganizeEvents { .. }
@@ -6415,6 +6502,37 @@ impl Store {
         fingerprint: &str,
     ) -> Result<Option<Response>, String> {
         prior_mutation_response(&self.db, id, fingerprint)
+    }
+
+    fn set_cloud_pause(
+        &mut self,
+        id: uuid::Uuid,
+        fingerprint: &str,
+        provider: loppi_protocol::CloudProvider,
+        paused: bool,
+        expected_revision: Option<u64>,
+    ) -> Result<Response, String> {
+        self.mutate_response(id, fingerprint, |tx| {
+            let revision: i64 = tx
+                .query_row(
+                    "SELECT intent_revision FROM cloud_queues WHERE provider=?1",
+                    [events::provider_name(provider)],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if expected_revision.is_some_and(|v| v != revision as u64) {
+                return Ok(Response::Error {
+                    id,
+                    code: "cloud_revision_conflict".into(),
+                    message: "queue state changed".into(),
+                });
+            }
+            events::set_paused(tx, provider, paused)?;
+            Ok(Response::CloudStatus {
+                id,
+                queues: Vec::new(),
+            })
+        })
     }
 
     fn mutate_response(
@@ -6529,6 +6647,7 @@ fn storage_has_capacity(used: u64, limit: u64, free: u64) -> bool {
 
 fn read_state(db: &Connection) -> Result<ServiceState, String> {
     let recording_schedule = schedule::view(db)?;
+    let cleanup_generation = ingestion::cleanup_generation(db)?;
     db.query_row(
         "SELECT revision, enabled_intent, paused_intent, microphone_enabled, system_enabled,
                 (SELECT pause_reason IS NOT NULL OR system_disk_low OR audio_quota_reached FROM capture_guard WHERE id = 1),
@@ -6544,11 +6663,18 @@ fn read_state(db: &Connection) -> Result<ServiceState, String> {
                 EXISTS(SELECT 1 FROM media_deletion_jobs WHERE completed_ms IS NULL AND media_path=
                     (SELECT media_path FROM audio_recycle_history ORDER BY id DESC LIMIT 1)),
                 usage.pending_recycle_bytes,
-                coalesce(usage.failed_since_ms<=?1,0)
+                usage.failed_since_ms IS NOT NULL,
+                (SELECT completed_ms FROM media_deletion_jobs WHERE completed_ms IS NOT NULL
+                    AND recycle_bytes>0 ORDER BY completed_ms DESC,recycle_bytes LIMIT 1),
+                (SELECT recycle_bytes FROM media_deletion_jobs WHERE completed_ms IS NOT NULL
+                    AND recycle_bytes>0 ORDER BY completed_ms DESC,recycle_bytes LIMIT 1),
+                EXISTS(SELECT 1 FROM media_deletion_jobs WHERE completed_ms IS NULL
+                    AND recycle_bytes>0 AND error_code='deletion_denied')
          FROM service_state CROSS JOIN audio_capacity_usage usage WHERE service_state.id = 1",
-        [now_ms()?.saturating_sub(120_000)],
+        [],
         |row| {
             Ok(ServiceState {
+                cleanup_generation,
                 recording_schedule: recording_schedule.clone(),
                 revision: row.get(0)?,
                 enabled_intent: row.get(1)?,
@@ -6560,6 +6686,9 @@ fn read_state(db: &Connection) -> Result<ServiceState, String> {
                     recycle_audio: row.get(10)?,
                     pending_recycle_bytes: row.get::<_, i64>(16)?.max(0) as u64,
                     recycle_delete_failed: row.get(17)?,
+                    recycle_delete_denied: row.get(20)?,
+                    last_released_ms:row.get(18)?,
+                    last_released_bytes:row.get::<_,Option<i64>>(19)?.unwrap_or_default().max(0) as u64,
                     last_recycled: if let Some(started_ms) = row.get(11)? {
                         Some(loppi_protocol::RecycledAudio {
                             started_ms,
@@ -6586,6 +6715,8 @@ fn read_state(db: &Connection) -> Result<ServiceState, String> {
                 reason: Some("local speech models and both cloud providers must be configured before recording".to_owned()),
                 microphone_recording: false,
                 system_recording: false,
+                microphone_progress: Default::default(),
+                system_progress: Default::default(),
                 microphone_phase: loppi_protocol::SourcePhase::Idle,
                 system_phase: loppi_protocol::SourcePhase::Idle,
                 capture_blocker: loppi_protocol::CaptureBlocker::None,
@@ -6635,6 +6766,13 @@ mod tests {
         assert!(state.speaker_error.is_none());
         let models = Mutex::new(state);
         finish_model(&models, false, Err("model_resources_busy".into()));
+        assert!(matches!(models.lock().unwrap().phase, ModelPhase::Ready));
+        models.lock().unwrap().phase = ModelPhase::Checking;
+        finish_model(&models, false, Err("model_resources_busy".into()));
+        assert!(matches!(
+            models.lock().unwrap().phase,
+            ModelPhase::WaitingResources
+        ));
         finish_model(&models, true, Ok(()));
         let mut state = models.lock().unwrap();
         assert_eq!(state.error.as_deref(), Some("model_resources_busy"));
@@ -7244,6 +7382,81 @@ mod tests {
             capture_retry_delay(delay, record::RATE as u64 * 3),
             Duration::from_secs(2)
         );
+    }
+
+    #[test]
+    fn zero_frame_retry_cover_ends_at_manual_or_scheduled_stop() {
+        for reason in [
+            "manual_pause",
+            "schedule_pause",
+            "source_disabled",
+            "storage_limit",
+        ] {
+            for completed in [true, false] {
+                let mut store = Store::new(Connection::open_in_memory().unwrap()).unwrap();
+                store
+                    .db
+                    .execute(
+                        "UPDATE service_state SET enabled_intent=1,microphone_enabled=1",
+                        [],
+                    )
+                    .unwrap();
+                let first = Uuid::new_v4();
+                let retry = Uuid::new_v4();
+                let run = Uuid::new_v4();
+                store
+                    .start_recording_session(
+                        first,
+                        AudioSource::Microphone,
+                        run,
+                        record::ClockAnchor::now().unwrap(),
+                    )
+                    .unwrap();
+                let base = now_ms().unwrap() - 30_000;
+                store
+                    .db
+                    .execute(
+                        "UPDATE recording_sessions SET started_ms=?1,last_confirmed_ms=?1 WHERE id=?2",
+                        params![base, first.to_string()],
+                    )
+                    .unwrap();
+                store.end_recording_session(first, false).unwrap();
+                store
+                    .start_recording_session(
+                        retry,
+                        AudioSource::Microphone,
+                        run,
+                        record::ClockAnchor::now().unwrap(),
+                    )
+                    .unwrap();
+                let tx = store.db.transaction().unwrap();
+                tx.execute(
+                    "UPDATE media_gaps SET ended_ms=?1 WHERE id=?2",
+                    params![base + 10_000, first.to_string()],
+                )
+                .unwrap();
+                tx.execute(
+                    "UPDATE recording_sessions SET started_ms=?1,last_confirmed_ms=?1 WHERE id=?2",
+                    params![base + 10_000, retry.to_string()],
+                )
+                .unwrap();
+                open_intent_gap(&tx, "microphone", reason, base + 25_000).unwrap();
+                tx.commit().unwrap();
+                store.end_recording_session(retry, completed).unwrap();
+                store.close_open_gaps(AudioSource::Microphone).unwrap();
+                let gaps =
+                    events::timeline_gaps(&store.db, base, base + 30_000, base + 30_000).unwrap();
+                assert_eq!(gaps.len(), 2);
+                assert_eq!(
+                    (&*gaps[0].reason, gaps[0].started_ms, gaps[0].ended_ms),
+                    ("source_failure", base, base + 25_000)
+                );
+                assert_eq!(
+                    (&*gaps[1].reason, gaps[1].started_ms),
+                    (reason, base + 25_000)
+                );
+            }
+        }
     }
 
     #[test]

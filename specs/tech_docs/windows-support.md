@@ -108,3 +108,9 @@ Source `30a04cc7879ee69f191b53c744da7483cd48c0e0` builds the final clean four-co
 The final Windows installer is 388800577 bytes, SHA256 `ef3b8f66ee206a2e7c852a0d9a6ac6a6952336f96c2f658ef077523249d4c533`, genuinely unsigned. Its NSIS shell is x86; the four application components are x64. GUI exit0 is captured; Core stopped and released its files, but its individual process exit code was not separately captured. Final default Core test data is archived, test credentials removed, startup off and no test product processes remain.
 
 The full generated NSIS uses read-only final occupancy checks, with no forceful shutdown. The real desktop remains locked: successful GDI capture/OCR, HWND hide/restore and physical OS entry interaction remain mandatory. No release assets, tag or main changes have been made; this checkpoint is not a published delivery. Full path-redacted original JSON and source attribution are linked from the readiness record.
+
+## 0.1.31 专项复验要求
+
+桌面、Core、CLI 和来源子进程同时使用协议 30，跨版本交接保留原始 Status / Lifecycle。Windows 需要用真实 WebView2、WASAPI、麦克风和托盘分别复验双路进度、重试和通知回执。隐藏窗口时仍有周期性入口刷新。可取消退出走桌面协调器，更新安装及强制退出独立处理。
+
+在专用 Windows x64 测试机运行现有 Windows 验证入口，并按[专项协议](../prd/tech_rfc_0.1.31_stability-performance.md)记录升级、设备、权限、睡眠、8 小时与 72 小时测试。CPU 秒、进程树唤醒次数和写入字节须在相同供电与热状态下取得等价计数。进程线程切换数不能直接替代唤醒次数。未取得等价计数时标记未验证。此处不复用以前版本的安装和录音证据。
