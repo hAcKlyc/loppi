@@ -288,6 +288,24 @@ test('Session drafts across the timeline, detail, corrections, navigation, quit 
    assert(!one('.detail-menu-cleanup').disabled);
    await click('button[aria-label="关闭详情"]');
   });
+  await t.test('Timeline search clears on click or Escape and ignores late replies.',async()=>{
+   const input=one('.section-heading .transcript-search input');
+   const enter=()=>settle(()=>{
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'交付');
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+   });
+   await enter();
+   await click('.transcript-search button[type=submit]');
+   await click('button[aria-label="清空搜索"]');
+   assert.equal(input.value,'');
+   assert.equal(document.activeElement,input);
+   await settle(()=>delayedSearch({type:'search',hits:[]}));
+   assert.equal(one('.transcript-results'),null);
+   await enter();
+   await escape(input);
+   assert.equal(input.value,'');
+   assert.equal(one('button[aria-label="清空搜索"]'),null);
+  });
   await t.test('Next-day cleanup evicts a whole cross-midnight search hit and its late reply.',async()=>{
    const input=one('.transcript-search input');
    await settle(()=>{

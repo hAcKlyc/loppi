@@ -434,6 +434,59 @@ export function TimelineView({
 						</Button>
 					)}
 				</h2>
+				<TimelineSearch
+					key={selectedKey}
+					cleanupKey={cleanupKey}
+					from={from}
+					to={to}
+					select={(hit) => {
+						const { kind, item_id, source, started_ms, ended_ms, owner } = hit;
+						const target = { kind, item_id, source, started_ms, ended_ms };
+						const item = owner
+							? sorted.find(
+									(entry) =>
+										entry.id === owner.id &&
+										entry.manual_range_id === owner.manual_range_id &&
+										entry.started_ms === owner.started_ms &&
+										entry.ended_ms === owner.ended_ms &&
+										entry.sources === owner.sources,
+								)
+							: sorted.find(
+									(entry) =>
+										entry.started_ms < hit.ended_ms &&
+										entry.ended_ms > hit.started_ms &&
+										(!hit.source ||
+											entry.sources === "both" ||
+											entry.sources === hit.source),
+								);
+						if (item) onSelect(item, hit.started_ms, target);
+						else
+							onSelect(
+								{
+									id: null,
+									manual_range_id: null,
+									started_ms: hit.started_ms,
+									ended_ms: Math.max(hit.ended_ms, hit.started_ms + 1),
+									sources: hit.source ?? "both",
+									...owner,
+									title: null,
+									summary: null,
+									revision: null,
+									processing_state: "unorganized",
+									local_analysis_failures: 0,
+									fit_state: null,
+									manual_asr_state: null,
+									manual_asr_started_ms: null,
+									manual_asr_ended_ms: null,
+									manual_asr_source: null,
+									coarse_segments: [],
+									precise_segments: [],
+								},
+								hit.started_ms,
+								target,
+							);
+					}}
+				/>
 				<div className="section-actions">
 					{onDrafts && drafts.length > 0 && (
 						<Button className="draft-count" tone="quiet" onClick={onDrafts}>
@@ -450,59 +503,6 @@ export function TimelineView({
 					</Button>
 				</div>
 			</div>
-			<TimelineSearch
-				key={selectedKey}
-				cleanupKey={cleanupKey}
-				from={from}
-				to={to}
-				select={(hit) => {
-					const { kind, item_id, source, started_ms, ended_ms, owner } = hit;
-					const target = { kind, item_id, source, started_ms, ended_ms };
-					const item = owner
-						? sorted.find(
-								(entry) =>
-									entry.id === owner.id &&
-									entry.manual_range_id === owner.manual_range_id &&
-									entry.started_ms === owner.started_ms &&
-									entry.ended_ms === owner.ended_ms &&
-									entry.sources === owner.sources,
-							)
-						: sorted.find(
-								(entry) =>
-									entry.started_ms < hit.ended_ms &&
-									entry.ended_ms > hit.started_ms &&
-									(!hit.source ||
-										entry.sources === "both" ||
-										entry.sources === hit.source),
-							);
-					if (item) onSelect(item, hit.started_ms, target);
-					else
-						onSelect(
-							{
-								id: null,
-								manual_range_id: null,
-								started_ms: hit.started_ms,
-								ended_ms: Math.max(hit.ended_ms, hit.started_ms + 1),
-								sources: hit.source ?? "both",
-								...owner,
-								title: null,
-								summary: null,
-								revision: null,
-								processing_state: "unorganized",
-								local_analysis_failures: 0,
-								fit_state: null,
-								manual_asr_state: null,
-								manual_asr_started_ms: null,
-								manual_asr_ended_ms: null,
-								manual_asr_source: null,
-								coarse_segments: [],
-								precise_segments: [],
-							},
-							hit.started_ms,
-							target,
-						);
-				}}
-			/>
 			<div className="event-list" id="day-records">
 				<LoadBoundary
 					ready={ready}

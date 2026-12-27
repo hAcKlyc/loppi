@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { core, type Source, type TimelineItem, time } from "./api";
-import { Button } from "./Controls";
+import { Button, Icon, IconButton } from "./Controls";
 import { onCleanup } from "./detail-drafts";
 
 export type DetailHit = {
@@ -39,6 +39,17 @@ export function TimelineSearch({
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState("");
 	const version = useRef(0);
+	const input = useRef<HTMLInputElement>(null);
+
+	function edit(value: string) {
+		setDraft(value);
+		if (value.trim()) return;
+		version.current++;
+		setResults(null);
+		setBusy(false);
+		setError("");
+		setMore(false);
+	}
 	// Preserve what the user is typing, but never reuse hits or an in-flight
 	// continuation from the previous material generation.
 	// biome-ignore lint/correctness/useExhaustiveDependencies: cleanupKey invalidates ongoing search.
@@ -110,57 +121,76 @@ export function TimelineSearch({
 	}
 
 	return (
-		<section className="transcript-search" aria-label="搜索当天转写">
+		<search className="transcript-search" aria-label="搜索当天转写">
 			<form
 				onSubmit={(event) => {
 					event.preventDefault();
+					input.current?.focus();
 					if (draft.trim()) void search(draft.trim(), 0);
 				}}
 			>
+				<IconButton type="submit" label="搜索">
+					<Icon name="search" />
+				</IconButton>
 				<input
+					ref={input}
 					type="search"
 					aria-label="搜索当天转写"
 					placeholder="搜索当天转写"
 					maxLength={256}
 					value={draft}
-					onChange={(event) => {
-						setDraft(event.target.value);
-						if (!event.target.value.trim()) {
-							version.current += 1;
-							setResults(null);
-							setBusy(false);
-							setError("");
+					onChange={(event) => edit(event.target.value)}
+					onKeyDown={(event) => {
+						if (
+							event.key === "Escape" &&
+							draft &&
+							!event.nativeEvent.isComposing
+						) {
+							event.preventDefault();
+							edit("");
 						}
 					}}
 				/>
-				<Button type="submit" tone="quiet" disabled={!draft.trim()}>
-					搜索
-				</Button>
+				{draft && (
+					<IconButton
+						label="清空搜索"
+						onClick={() => {
+							edit("");
+							input.current?.focus();
+						}}
+					>
+						<Icon name="close" />
+					</IconButton>
+				)}
 			</form>
-			{error && <p role="alert">{error}</p>}
-			{busy && <p role="status">正在搜索…</p>}
-			{results?.length === 0 && <p role="status">未找到相关记录</p>}
-			{results && results.length > 0 && (
-				<ul>
-					{results.map((hit) => (
-						<li key={hit.item_id}>
-							<button type="button" onClick={() => select(hit)}>
-								<time>{time(hit.started_ms)}</time> {hit.text.slice(0, 160)}
-							</button>
-						</li>
-					))}
-				</ul>
+			{(error || busy || results) && (
+				<div className="transcript-results">
+					{error && <p role="alert">{error}</p>}
+					{busy && <p role="status">正在搜索…</p>}
+					{results?.length === 0 && <p role="status">未找到相关记录</p>}
+					{results && results.length > 0 && (
+						<ul>
+							{results.map((hit) => (
+								<li key={hit.item_id}>
+									<button type="button" onClick={() => select(hit)}>
+										<time>{time(hit.started_ms)}</time> {hit.text.slice(0, 160)}
+									</button>
+								</li>
+							))}
+						</ul>
+					)}
+					{more && results && (
+						<Button
+							type="button"
+							tone="quiet"
+							disabled={busy}
+							onClick={() => void search(searched, results.length)}
+						>
+							更多结果
+						</Button>
+					)}
+				</div>
 			)}
-			{more && results && (
-				<Button
-					type="button"
-					tone="quiet"
-					disabled={busy}
-					onClick={() => void search(searched, results.length)}
-				>
-					更多结果
-				</Button>
-			)}
-		</section>
+		</search>
 	);
 }

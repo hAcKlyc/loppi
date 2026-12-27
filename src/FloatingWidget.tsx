@@ -630,7 +630,7 @@ export function FloatingWidget() {
 							status.plan.subtitle
 						)}
 					</span>
-					{status.plan.check ? (
+					{status.plan.check && (
 						<button
 							type="button"
 							onClick={() =>
@@ -640,10 +640,6 @@ export function FloatingWidget() {
 							}
 						>
 							重新检查
-						</button>
-					) : (
-						<button type="button" onClick={() => void openSettings("schedule")}>
-							查看计划
 						</button>
 					)}
 				</>

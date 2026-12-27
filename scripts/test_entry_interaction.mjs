@@ -207,9 +207,8 @@ try {
   assert.equal(actions.length,beforeHealth,'rabbit and settings never trigger pause');
   await observe(paused);
   assert.match(document.querySelector('.entry-message').textContent,/下次自动开录/);
-  await click(button('查看计划'));
-  assert.equal(targets.at(-1),'schedule');
-  assert.equal(actions.length,beforeHealth,'viewing the plan never triggers resume');
+  assert.equal(button('查看计划'),undefined);
+  assert.equal(actions.length,beforeHealth,'showing the plan never triggers resume');
   const shotCount=()=>actions.filter(a=>a.kind==='screenshot').length;
   const prompt=(scope,needs_confirmation=true)=>({scope,needs_confirmation});
   const cloud='deepseek_original_v1', queued='deepseek_original_paused_v1';
@@ -361,8 +360,13 @@ try {
   await settle(()=>finishRetry({type:'ok'}));
   assert.equal(actions.length,beforeMain+1,'late recovery never sends a resume');
   assert.match(document.querySelector('.capture-status-copy').textContent,/已手动暂停下次自动开录/);
-  await click(button('查看计划'));
-  assert.equal(targets.at(-1),'schedule');
+  assert.equal(button('查看计划'),undefined);
+  assert.equal(document.querySelector('.capture-actions'),null);
+  await renderMain({...paused,state:{...paused.state,recording_schedule:{enabled:false}}});
+  assert.match(document.querySelector('.capture-status-copy').textContent,/定时录制已关闭/);
+  assert.equal(document.querySelector('.capture-actions'),null);
+  await renderMain({...paused,state:{...paused.state,recording_schedule:{enabled:true}}});
+  assert(button('重新检查'));
   assert.equal(actions.length,beforeMain+1);
   await renderMain({...partial,state:{...working,microphone_recording:false,microphone_phase:'unavailable',system_recording:true,system_phase:'recording'}});
   assert.equal(button('重试电脑声音'),undefined);

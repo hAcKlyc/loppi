@@ -295,7 +295,7 @@ export function CaptureStatus({
 					{actionLabel}
 				</Button>
 			)}
-			{(hasFault || view.plan) && (
+			{(hasFault || view.plan?.check) && (
 				<div className="capture-actions">
 					{repairs.map(({ source, recovering, retry }) => (
 						<Button
@@ -327,15 +327,6 @@ export function CaptureStatus({
 							onClick={() => void onRefresh()}
 						>
 							重新检查
-						</Button>
-					)}
-					{view.plan && (
-						<Button
-							size="compact"
-							type="button"
-							onClick={() => onSettings("schedule")}
-						>
-							查看计划
 						</Button>
 					)}
 				</div>

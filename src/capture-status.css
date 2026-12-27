@@ -141,11 +141,6 @@
 .capture-banner .capture-actions .quiet-button:hover {
 	background: var(--color-control-hover);
 }
-.settings-page [data-capture-target]:focus {
-	outline: var(--space-1) solid var(--color-focus);
-	outline-offset: var(--space-1);
-	border-radius: var(--radius-control);
-}
 @media (max-width: 960px) {
 	.capture-status {
 		--layout-capture-rabbit: var(--space-12);
