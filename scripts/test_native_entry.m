@@ -132,6 +132,9 @@ static void testCompletionAndFocus(void) {
   }
   e.mode=1; e.view=1;
   assert(!loppi_entry_focus(handle,1,0,10)); // floating keeps its existing main-window comment path
+  e.view=3; e.keyboard=YES; // floating screenshot prompt accepts Escape
+  assert(loppi_entry_focus(handle,1,0,10));
+  loppi_entry_focus(handle,0,0,11);
   e.mode=0; e.view=0;
   assert(!loppi_entry_focus(handle,1,0,10));
 }
@@ -327,6 +330,9 @@ int main(void) {
   assert(hitRegion(compact,0,0,NO,NSMakePoint(22,16)));
   assert(!hitRegion(compact,0,0,NO,NSMakePoint(0,0)));
   LoppiEntryGeometry floating={132,230,0,72,170,0,0,8};
+  LoppiEntryGeometry disclosure={320,230,0,260,170,8};
+  assert(hitRegion(disclosure,1,3,NO,NSMakePoint(275,128))); // confirm near right edge
+  assert(!hitRegion(disclosure,1,3,NO,NSMakePoint(317,128)));
   assert(hitRegion(floating,1,1,NO,NSMakePoint(98,196)));
   assert(hitRegion(floating,1,1,NO,NSMakePoint(50,100)));
   assert(!hitRegion(floating,1,1,NO,NSMakePoint(0,200)));

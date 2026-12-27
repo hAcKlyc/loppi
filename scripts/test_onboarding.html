@@ -17,7 +17,7 @@ const state={disk_free_bytes:flags.has('disk')?0:3_000_000_000,audio_used_bytes:
 const privacy={microphone:flags.has('denied')?2:ready?3:0,microphone_available:true,tap_required:!windows,tap_ready:ready,screen_and_system_audio:0,system_audio:windows&&ready?1:0};
 const models={phase:ready?'ready':'missing',speaker_phase:flags.has('speaker')?'failed':ready?'ready':'missing',progress_percent:0,error:null,speaker_error:flags.has('speaker')?'model_network':null};
 const queues=[{provider:'llm',configured:ready},{provider:'asr',configured:ready}];
-const calls=[];window.calls=calls;
+const calls=[];window.calls=calls;let lost=null;
 mockIPC((command,args)=>{
  // Deliberately omit entered test keys from the visible call log.
  calls.push({command,type:args?.request?.type,source:args?.source??args?.request?.source,provider:args?.provider??args?.request?.provider});
@@ -31,10 +31,12 @@ mockIPC((command,args)=>{
    if(flags.has('pending'))return new Promise(()=>{});
    state[r.source+'_enabled']=r.enabled;state.revision++;
   }
+  if(r.type==='cloud_configuration_receipt' && r.request_id===lost) return {type:r.type,id:args.requestId,pending:false,response:{type:'cloud_status',id:lost}};
   if(r.type==='configure_cloud'){
    if(flags.has('cloudpending'))return new Promise(()=>{});
    if(flags.has('cloudfail')&&r.provider==='asr')return {type:'error',code:'cloud_validation',message:'测试凭据无效'};
    queues.find(q=>q.provider===r.provider).configured=true;
+   if(flags.has('lost') && !lost){lost=args.requestId;throw new Error('模拟回执丢失');}
   }
   if(r.type==='prepare_models')models.phase=models.speaker_phase='ready';
   return {type:'cloud_status',id:'test'};
@@ -56,7 +58,12 @@ if(flags.has('regression')){
   check(calls.filter(c=>c.command==='open_setup_help').map(c=>c.provider).join(',')==='llm,asr','获取密钥分服务商直达原生命令');
   check(!calls.some(c=>c.type==='configure_cloud'),'获取密钥不会提交凭据');
   const key=document.querySelector('input[aria-label="DeepSeek API Key"]');key.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(key,'test-only-onboarding');key.dispatchEvent(new Event('input',{bubbles:true}));await wait(30);key.blur();await wait(100);
-  check(calls.filter(c=>c.type==='configure_cloud').length===1,'compact 失焦提交一次');check(key.value==='••••••••••••','成功恢复掩码');
+  check(!calls.some(c=>c.type==='configure_cloud'),'失焦不触发验证');
+  key.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));await wait(30);
+  check(!calls.some(c=>c.type==='configure_cloud'),'输入框回车不触发验证');
+  const verify=key.closest('.setup-cloud').querySelector('.setup-key-field button');
+  verify.click();verify.click();await wait(100);
+  check(calls.filter(c=>c.type==='configure_cloud').length===1,'明确激活按钮，双击验证只提交一次');check(key.value==='••••••••••••','成功恢复掩码');
   document.querySelector('[aria-label="选择声音来源与授权帮助"]').click();await wait(30);document.querySelector('input[type=checkbox]').click();await wait(100);check(!state.microphone_enabled&&calls.some(c=>c.type==='set_source'),'compact 来源选择继续生效');
   const finish=[...document.querySelectorAll('button')].find(b=>b.textContent.includes('完成设置'));finish.click();await wait(100);check(calls.some(c=>c.command==='complete_onboarding')&&!calls.some(c=>['start','resume'].includes(c.type)),'完成首次设置不开始录音');
   out.textContent=`PASS · ${n} 项首次引导检查`;

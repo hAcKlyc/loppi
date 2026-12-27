@@ -5,6 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+mod review;
+
 const PREVIEW_TTL_MS: i64 = 3_600_000;
 
 pub fn init(db: &Connection) -> Result<(), String> {
@@ -193,6 +195,29 @@ pub fn preview(
     mode: CleanupMode,
     now: i64,
 ) -> Result<CleanupPreview, String> {
+    preview_for(db, start, end, sources, mode, now, false)
+}
+
+pub fn desktop_preview(
+    db: &Connection,
+    start: i64,
+    end: i64,
+    sources: EventSources,
+    mode: CleanupMode,
+    now: i64,
+) -> Result<CleanupPreview, String> {
+    preview_for(db, start, end, sources, mode, now, true)
+}
+
+fn preview_for(
+    db: &Connection,
+    start: i64,
+    end: i64,
+    sources: EventSources,
+    mode: CleanupMode,
+    now: i64,
+    desktop: bool,
+) -> Result<CleanupPreview, String> {
     validate(start, end)?;
     let mask = source_mask(sources);
     let audio_blocks = count(
@@ -311,7 +336,18 @@ pub fn preview(
         mask,
     )? > 0;
     let token = Uuid::new_v4();
-    let signature = selection_signature(db, start, end, mask)?;
+    let mut signature = selection_signature(db, start, end, mask)?;
+    let impact = if desktop {
+        let (mut review, extra) = review::read(db, start, end, mask, mode, now)?;
+        signature = format!("gui1:{signature}:{extra}");
+        review.has_content |= audio_blocks + asr_tasks_awaiting_upload
+            + voice_extractions_awaiting_audio > 0
+            || (mode == CleanupMode::AllData
+                && coarse_segments + precise_segments + voice_samples + moment_count > 0);
+        Some(Box::new(review))
+    } else {
+        None
+    };
     db.execute(
         "DELETE FROM cleanup_previews WHERE created_ms<?1
           AND NOT EXISTS(SELECT 1 FROM cleanup_jobs j WHERE j.token=cleanup_previews.token)",
@@ -358,6 +394,7 @@ pub fn preview(
         },
         overlap_may_remove_whole_sentences: mode == CleanupMode::AllData && partial,
         voice_features_retained: mode == CleanupMode::RawAudio,
+        impact,
     })
 }
 
@@ -497,6 +534,18 @@ pub fn verified_scope(
     {
         return Err("cleanup requires a fresh preview and extra all-data confirmation".to_owned());
     }
+    // Desktop review covers additional effects. Keep the execution snapshot and
+    // previously issued CLI previews on the original signature format.
+    let signature = if let Some(desktop) = signature.strip_prefix("gui1:") {
+        let (base, expected) = desktop.split_once(':').ok_or("cleanup preview invalid")?;
+        let (_, current) = review::read(db, start, end, mask, mode, created)?;
+        if expected != current {
+            return Err(review::changes(expected, &current));
+        }
+        base.to_owned()
+    } else {
+        signature
+    };
     if selection_signature(db, start, end, mask)? != signature {
         return Err("cleanup preview changed; review the current data again".to_owned());
     }
@@ -1829,7 +1878,7 @@ mod tests {
         assert_eq!(fs::read_dir(media_dir).unwrap().count(), 0);
     }
 
-    fn audio(db: &Connection, directory: &Path, source: &str) -> Uuid {
+    pub(super) fn audio(db: &Connection, directory: &Path, source: &str) -> Uuid {
         let id = Uuid::new_v4();
         let media_dir = directory.join("media").join(source);
         let mut block = crate::media::OpusBlock::create(&media_dir, id).unwrap();

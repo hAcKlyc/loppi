@@ -1,0 +1,102 @@
+<!doctype html><html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>07 / 08 · 导出与清理隔离验收</title>
+<style>
+#fixtures {display:grid;align-content:start;gap:10px;padding:16px;overflow:auto;background:var(--color-sidebar)}
+#fixtures p {margin:0;font-size:13px}
+#fixtures button,#fixtures select {padding:8px;background:var(--color-surface);border:1px solid var(--color-border);border-radius:8px}
+#fixtures output {font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6}
+</style>
+<div id="root"></div>
+<script type="module">
+import React,{useState,useCallback,useEffect} from 'react';
+import{createRoot}from'react-dom/client';
+import{mockIPC}from'@tauri-apps/api/mocks';
+import{SettingsView}from'/src/WorkspaceViews.tsx';
+import{useCleanupReceipts}from'/src/useCleanupReceipts.tsx';
+import'/src/App.css';
+const h=React.createElement, wait=ms=>new Promise(r=>setTimeout(r,ms));
+window.isTauri=true;
+const date=new Date(2026,11,25), stamp=(h,m,s=0,ms=0)=>new Date(2026,11,25,h,m,s,ms).getTime();
+const start=stamp(16,35),end=stamp(16,36);
+const state={revision:1,enabled_intent:false,paused_intent:false,microphone_enabled:true,system_enabled:true,microphone_phase:'idle',system_phase:'idle',audio_limit_bytes:10*1073741824,audio_used_bytes:1073741824,disk_free_bytes:10*1073741824,storage_paused:false,recording_schedule:{enabled:false,start_minute:480,stop_minute:1380,paused_by_schedule:false,next_at_ms:null,next_action:null,error:null}};
+const privacy={microphone:3,microphone_available:true,tap_required:true,tap_ready:false,screen_and_system_audio:0},queues=[{provider:'llm',configured:true},{provider:'asr',configured:false}];
+const jobs=new Map();
+let scenario='正常完成',version=0, submissions=0, report=()=>{};
+function impact(r){
+ const all=r.mode==='all_data', mic=r.sources!=='system', matched=r.from_ms<end&&r.to_ms>start&&scenario!=='空范围';
+ const count=matched&&scenario!=='仅文字'&&scenario!=='仅生成结果'?(r.sources==='both'?2:1):0;
+ const crossing=all&&mic&&matched&&r.to_ms===end;
+ const labels=all&&matched?[{id:'l1',name:'项目'},{id:'l2',name:version?'内部':'周会'}]:[];
+ const removed=all&&r.sources==='both'&&r.from_ms<=stamp(16,30)&&r.to_ms>=stamp(17,30);
+ const events=matched?[{id:'e1',title:'产品周会',removed,summary_invalidated:all,adjacent:false,labels}]:[];
+ if(crossing)events.push({id:'e2',title:'会后沟通',removed:false,summary_invalidated:true,adjacent:true,labels:[]});
+ if(scenario==='长列表')for(let n=3;n<=108;n++) events.push({id:String(n),title:'合成记录 '+n,removed:false,summary_invalidated:all,adjacent:false,labels:[]});
+ const runs=all&&matched&&scenario!=='仅文字'?[{id:'r1',event_id:'e1',title:'产品周会',name:version?'周会简报':'会议纪要',completed:true,started_ms:stamp(16,30),ended_ms:stamp(17,30)}]:[];
+ const boundaries=crossing?[{id:'sentence',source:'microphone',started_ms:stamp(16,35,59),ended_ms:stamp(16,36,3),precise:true}]:[];
+ const details={created_ms:Date.now(),has_content:matched&&!!(count||all),coarse_jobs:count,cloud_jobs:count,corrections:all?count:0,speaker_bindings:all?count:0,people:[],notes:all&&count?1:0,events,runs,boundaries};
+ return {token:crypto.randomUUID(),mode:r.mode,from_ms:r.from_ms,to_ms:r.to_ms,sources:r.sources,audio_blocks:count,audio_bytes:count*1048576,coarse_segments:matched&&scenario!=='仅生成结果'?2:0,precise_segments:matched&&mic&&scenario!=='仅生成结果'?1:0,voice_samples:count,asr_tasks_awaiting_upload:count,voice_extractions_awaiting_audio:count,affected_event_count:events.length,affected_events:events.map(e=>e.id),moment_count:all&&count?2:0,screenshot_count:all&&count?1:0,overlap_may_remove_whole_sentences:crossing,voice_features_retained:!all,impact:scenario==='缺少影响'?undefined:details};
+}
+mockIPC(async(command,args)=>{
+ if(command==='plugin:event|listen')return 1;
+ if(command==='plugin:event|unlisten')return;
+ if(command==='entry_snapshot')return{mode:'top'};
+ if(command==='plugin:dialog|save')return '/tmp/loppi-synthetic.tar';
+ const r=args.request;
+ if(command==='cleanup_request'){
+   const token=r.preview_token;
+   if(scenario==='系统取消')throw Error('cleanup_cancelled: cancelled');
+   if(scenario==='同数替换'&&!version){version++;return{type:'cleanup_result',accepted:false,result:{type:'error',code:'cleanup_invalid',message:'cleanup preview changed: workflows,labels'}};}
+   if(scenario==='预览过期')return{type:'error',code:'cleanup_invalid',message:'cleanup preview expired'};
+   const action=scenario;
+   jobs.set(token,{at:Date.now(),action});
+   report('模拟提交 '+(++submissions)+' 次\n'+args.summary);
+   await wait(500);
+   if(action==='回执超时'||action==='任务查不到')throw Error('cleanup_ack_unknown: timeout');
+   return {type:'accepted',object_id:token};
+ }
+ if(command!=='core_request')throw Error(command);
+ if(r.type==='export_range'){report('模拟导出，不写文件');return{type:'exported'};}
+ if(r.type==='preview_cleanup'){
+   const result=impact(r);
+   report('模拟预览\n'+new Date(r.from_ms).toLocaleString()+' 至 '+new Date(r.to_ms).toLocaleString()+'\n'+r.sources+' · '+r.mode);
+   if(scenario==='迟到成功'||scenario==='迟到失败'){const fail=scenario==='迟到失败'; await wait(5000);if(fail)throw Error('迟到失败');}
+   return {type:'cleanup_preview',preview:result};
+ }
+ if(r.type==='cleanup_result'){
+   const job=jobs.get(r.preview_token);
+   if(!job||job.action==='任务查不到')return{type:'error',code:'cleanup_not_found',message:'not found'};
+   const elapsed=Date.now()-job.at;
+   if(job.action==='回执超时'&&elapsed<4500)return{type:'cleanup_result',accepted:false,result:null};
+   return {type:'cleanup_result',accepted:true,result:elapsed<(job.action==='回执超时'?8000:3500)?null:job.action==='执行失败'?{type:'error',code:'cleanup_failed',message:'测试文件不可用'}:{type:'cleanup_complete',physical_deletions_pending:job.action==='空间回收中'?1:0}};
+ }
+ throw Error('unexpected '+r.type);
+});
+function App(){
+ const [details,setDetails]=useState('仅使用合成数据，不操作本机记录。');
+ const [notice,setNotice]=useState('');
+ const [selected,setSelected]=useState({key:0,value:null});
+ const [day,setDay]=useState(date);
+ const notify=useCallback(msg=>setNotice(msg),[]);
+ const {watchCleanup,notices}=useCleanupReceipts(day,notify,()=>setDetails(t=>t+'\n已刷新列表与可用操作'));
+ report=setDetails;
+ function open(kind,sources,precise=false){
+   setNotice('');
+   const item={id:'e1',title:'产品周会',started_ms:precise?stamp(16,30,5,25):start,ended_ms:precise?stamp(17,30,23,876):end,sources};
+   setSelected({key:selected.key+1,value:kind?{kind,item}:null});
+ }
+ useEffect(()=>{document.querySelector('.settings-page')?.lastElementChild?.scrollIntoView?.({block:'end'});},[]);
+ return h('div',{className:'app-shell'},h('aside',{id:'fixtures'},
+ h('strong',null,'07 / 08 · 隔离验收'),
+ h('p',null,'时间线所选日期'),
+ h('select',{'aria-label':'日期',onChange:e=>{setDay(e.target.value==='today'?new Date():date);open(null);}},h('option',{value:'day'},'2026/12/25'),h('option',{value:'today'},'今天')),
+ h('p',null,'从详情打开'),
+ ...[['清理 · 一分钟麦克风','cleanup','microphone'],['清理 · 一分钟电脑','cleanup','system'],['清理 · 一分钟双路','cleanup','both'],['清理 · 毫秒事件','cleanup','microphone',true],['导出 · 毫秒事件','export','microphone',true]].map(([name,...args])=>h('button',{key:name,onClick:()=>open(...args)},name)),
+ h('p',null,'模拟 Core 状态'),
+ h('select',{'aria-label':'场景',onChange:e=>{scenario=e.target.value;version=0;setNotice('');setDetails('已还原资料 · '+scenario)}},...['正常完成','长列表','空范围','仅文字','仅生成结果','缺少影响','同数替换','预览过期','迟到成功','迟到失败','系统取消','回执超时','任务查不到','执行失败','空间回收中'].map(n=>h('option',{key:n},n))),
+ h('output',null,details),h('strong',null,notice)),
+ h('main',{className:'main-area'},h(SettingsView,{key:selected.key,date:day,state,privacy,queues,loginStatus:0,models:{phase:'ready',speaker_phase:'ready',progress_percent:100},selection:selected.value,busy:false,onStatus:async()=>{},onContext:async()=>{},onMutate:async()=>true,onCleanupWatch:watchCleanup,onMessage:notify})),notices);
+}
+createRoot(document.getElementById('root')).render(h(App));
+</script></html>

@@ -192,6 +192,35 @@ fn read(db: &Connection) -> rusqlite::Result<(RecordingSchedule, i64, String)> {
     })
 }
 
+// Use exactly the same ordering as settle, including a DST gap where both
+// boundaries move to one instant and only the later wall-clock action wins.
+fn next_start(config: &RecordingSchedule, first: &Window) -> Option<i64> {
+    if first.next_start {
+        return Some(first.next_ms);
+    }
+    let mut at = first.next_ms;
+    // Usually one lookup. Allow consecutive stops when a start was skipped
+    // by a civil-time collision, but fail closed if the calendar cannot advance.
+    for _ in 0..3 {
+        let w = window(
+            at,
+            config.start_minute,
+            config.stop_minute,
+            config.weekday_mask,
+            Some(&first.zone),
+        )
+        .ok()?;
+        if w.next_ms <= at {
+            return None;
+        }
+        if w.next_start {
+            return Some(w.next_ms);
+        }
+        at = w.next_ms;
+    }
+    None
+}
+
 pub fn view(db: &Connection) -> Result<RecordingSchedule, String> {
     let (mut config, cursor, zone) = read(db).map_err(|e| e.to_string())?;
     if config.enabled {
@@ -219,6 +248,7 @@ pub fn view(db: &Connection) -> Result<RecordingSchedule, String> {
         match planned {
             Ok(w) => {
                 config.next_at_ms = Some(w.next_ms);
+                config.next_start_ms = next_start(&config, &w);
                 config.next_action = Some(if w.next_start { "start" } else { "stop" }.into());
             }
             Err(_) => config.error = Some("schedule_clock_unavailable".into()),
@@ -406,6 +436,42 @@ mod tests {
         assert!(window(BEFORE, 0, 0, DAILY, Some("UTC")).is_err());
         assert!(window(BEFORE, 480, 1380, DAILY, Some("invalid-zone")).is_err());
     }
+    #[test]
+    fn next_start_skips_intervening_stops_and_weekends() {
+        let resolve = |now, start_minute, stop_minute, weekday_mask, zone| {
+            let config = RecordingSchedule {
+                start_minute,
+                stop_minute,
+                weekday_mask,
+                ..Default::default()
+            };
+            let w = window(now, start_minute, stop_minute, weekday_mask, Some(zone)).unwrap();
+            next_start(&config, &w).unwrap()
+        };
+        const FRIDAY_22: i64 = 1_794_002_400_000;
+        const HOUR: i64 = 3_600_000;
+        assert_eq!(resolve(START - 1, 480, 1380, DAILY, "UTC"), START);
+        assert_eq!(resolve(STOP - 1, 480, 1380, DAILY, "UTC"), START);
+        assert_eq!(resolve(STOP, 480, 1380, DAILY, "UTC"), START);
+        assert_eq!(
+            resolve(FRIDAY_22 + HOUR, 1320, 360, 16, "UTC"),
+            FRIDAY_22 + 7 * 24 * HOUR
+        );
+        assert_eq!(
+            resolve(FRIDAY_22, 480, 1380, 31, "UTC"),
+            FRIDAY_22 + 58 * HOUR
+        );
+        // Spring Sunday: the 02:30 start and 03:00 stop collide. Monday wins.
+        assert_eq!(
+            resolve(1_772_949_600_000, 150, 180, DAILY, "America/New_York"),
+            1_772_953_200_000 + 23 * HOUR + HOUR / 2
+        );
+        assert_eq!(
+            resolve(1_793_509_200_000, 90, 180, DAILY, "America/New_York"),
+            1_793_511_000_000
+        );
+    }
+
     #[test]
     fn weekly_window_attributes_overnight_stop_to_start_day() {
         const FRIDAY: u8 = 1 << 4;

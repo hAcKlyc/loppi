@@ -6,6 +6,8 @@ mod lifecycle;
 pub mod platform;
 pub mod vocabulary;
 pub mod workflow;
+mod cleanup;
+pub use cleanup::{CleanupBoundary, CleanupEvent, CleanupImpact, CleanupPerson, CleanupRun};
 pub use diagnostic::*;
 pub mod log_files;
 use ipc::Stream as UnixStream;
@@ -313,7 +315,12 @@ pub enum Request {
         offset: u32,
         limit: u16,
     },
+    DraftClears {
+        generation: i64,
+    },
     AddMoment {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cleanup_generation: Option<i64>,
         kind: MomentKind,
         anchor_ms: i64,
         text: Option<String>,
@@ -323,6 +330,13 @@ pub enum Request {
         excluded_window_ids: Vec<u32>,
         #[serde(default)]
         anchor_ms: Option<i64>,
+    },
+    // A distinct request makes older cores reject this operation instead of
+    // silently ignoring a new consent field on the legacy CLI operation.
+    CaptureDesktopScreenshot {
+        excluded_window_ids: Vec<u32>,
+        anchor_ms: Option<i64>,
+        scope: DesktopScreenshotScope,
     },
     ScreenshotData {
         moment_id: Uuid,
@@ -429,8 +443,10 @@ impl Request {
             Self::ResolveReview { .. } => "resolve_review",
             Self::Search { .. } => "search",
             Self::Moments { .. } => "moments",
+            Self::DraftClears { .. } => "draft_clears",
             Self::AddMoment { .. } => "add_moment",
             Self::CaptureScreenshot { .. } => "capture_screenshot",
+            Self::CaptureDesktopScreenshot { .. } => "capture_desktop_screenshot",
             Self::ScreenshotData { .. } => "screenshot_data",
             Self::PreviewCleanup { .. } => "preview_cleanup",
             Self::ExecuteCleanup { .. } => "execute_cleanup",
@@ -606,6 +622,9 @@ pub struct CleanupPreview {
     pub screenshot_count: u64,
     pub overlap_may_remove_whole_sentences: bool,
     pub voice_features_retained: bool,
+    /// Present only on desktop previews. Older Core replies cannot confirm via the new UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<Box<CleanupImpact>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -637,6 +656,14 @@ pub struct CloudTaskView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftClear {
+    pub generation: i64,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub sources: EventSources,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimelinePreview {
     pub text: String,
     pub source: AudioSource,
@@ -662,6 +689,13 @@ pub struct TimelineItem {
     pub revision: Option<i64>,
     pub fit_state: Option<String>,
     pub processing_state: String,
+    /// At least one retained audio block overlaps the displayed interval and sources.
+    /// Absent on older responses. Does not imply uninterrupted coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_audio: Option<bool>,
+    /// Day list only. Keeps a range discoverable while moment pages are loading.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_moments: bool,
     /// Missing audio, independently derived from persisted coverage evidence.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_coverage: Vec<AudioCoverage>,
@@ -870,6 +904,11 @@ pub enum Response {
         id: Uuid,
         tasks: Vec<CloudTaskView>,
     },
+    DraftClears {
+        id: Uuid,
+        generation: i64,
+        ranges: Vec<DraftClear>,
+    },
     Timeline {
         id: Uuid,
         items: Vec<TimelineItem>,
@@ -1067,7 +1106,27 @@ fn default_schedule_weekdays() -> u8 {
     ALL_SCHEDULE_WEEKDAYS
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// A changed destination or disclosure requires a new variant. Older clients
+// must not authorize a wider use of an image with a previous confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopScreenshotScope {
+    Local,
+    DeepseekOriginalV1,
+    DeepseekOriginalPausedV1,
+}
+
+impl DesktopScreenshotScope {
+    pub fn for_queue(configured: bool, paused: bool) -> Self {
+        match (configured, paused) {
+            (false, _) => Self::Local,
+            (true, false) => Self::DeepseekOriginalV1,
+            (true, true) => Self::DeepseekOriginalPausedV1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordingSchedule {
     pub enabled: bool,
     pub start_minute: u16,
@@ -1077,6 +1136,8 @@ pub struct RecordingSchedule {
     pub weekday_mask: u8,
     pub paused_by_schedule: bool,
     pub next_at_ms: Option<i64>,
+    #[serde(default)]
+    pub next_start_ms: Option<i64>,
     pub next_action: Option<String>,
     pub error: Option<String>,
 }
@@ -1089,6 +1150,7 @@ impl Default for RecordingSchedule {
             weekday_mask: ALL_SCHEDULE_WEEKDAYS,
             paused_by_schedule: false,
             next_at_ms: None,
+            next_start_ms: None,
             next_action: None,
             error: None,
         }
@@ -1238,6 +1300,8 @@ pub struct ServiceState {
     pub capture_blocker: CaptureBlocker,
     pub microphone_reason: Option<String>,
     pub system_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub system_permission_recheck: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1376,6 +1440,7 @@ fn send_with_policy(
         | Response::UsageStatistics { id, .. }
         | Response::CloudStatus { id, .. }
         | Response::CloudTasks { id, .. }
+        | Response::DraftClears { id, .. }
         | Response::Timeline { id, .. }
         | Response::CalendarDays { id, .. }
         | Response::CalendarAdjacent { id, .. }

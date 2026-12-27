@@ -37,6 +37,8 @@ const errorLabels: Record<string, string> = {
 	asr_upload_scope_changed: "当前范围已变化，不能补发原音频",
 	asr_submit_account_unverified: "无法确认原精转请求的账号，未补发音频",
 	export_failed: "导出未完成，请检查目标位置后重试",
+	screenshot_scope_changed: "截图设置已变化，请重新核对后截图",
+	system_audio_retry_unavailable: "电脑声音状态已变化，请重新检查",
 	screenshot_unavailable: "暂时无法读取这张截图",
 	screenshot_failed: "截屏未完成，请重试",
 	screenshot_desktop_unavailable:
@@ -178,6 +180,7 @@ export interface RecordingSchedule {
 	weekday_mask?: number;
 	paused_by_schedule: boolean;
 	next_at_ms: number | null;
+	next_start_ms?: number | null;
 	next_action: "start" | "stop" | null;
 	error: string | null;
 }
@@ -250,6 +253,7 @@ export interface ServiceState {
 		| "source_unavailable";
 	microphone_reason: string | null;
 	system_reason: string | null;
+	system_permission_recheck?: boolean;
 	capture_state:
 		| "not_ready"
 		| "stopped"
@@ -300,6 +304,8 @@ export interface TimelineItem {
 	revision: number | null;
 	fit_state: string | null;
 	processing_state: string;
+	has_audio?: boolean;
+	has_moments?: boolean;
 	audio_coverage?: {
 		source: Source;
 		duration_ms: number;
@@ -404,7 +410,49 @@ export interface CloudTask {
 	manual: boolean;
 }
 
+export interface CleanupImpact {
+	created_ms: number;
+	has_content: boolean;
+	coarse_jobs: number;
+	cloud_jobs: number;
+	corrections: number;
+	speaker_bindings: number;
+	people: {
+		id: string;
+		name: string;
+		removed: boolean;
+		outside_bindings: number;
+		outside_history: number;
+	}[];
+	notes: number;
+	events: {
+		id: string;
+		title: string;
+		removed: boolean;
+		summary_invalidated: boolean;
+		adjacent: boolean;
+		labels: { id: string; name: string }[];
+	}[];
+	runs: {
+		id: string;
+		event_id: string;
+		title: string;
+		name: string;
+		completed: boolean;
+		started_ms: number;
+		ended_ms: number;
+	}[];
+	boundaries: {
+		id: string;
+		source: Source;
+		started_ms: number;
+		ended_ms: number;
+		precise: boolean;
+	}[];
+}
+
 export interface CleanupPreview {
+	impact?: CleanupImpact;
 	token: string;
 	mode: "raw_audio" | "all_data";
 	from_ms: number;
@@ -491,10 +539,12 @@ export async function cleanupResult(previewToken: string) {
 export async function queueCleanup(
 	previewToken: string,
 	allData: boolean,
-): Promise<void> {
+	summary: string,
+): Promise<"accepted" | "unknown"> {
 	let response: CoreResponse;
 	try {
 		response = await invoke<CoreResponse>("cleanup_request", {
+			summary,
 			request: {
 				type: "queue_cleanup",
 				preview_token: previewToken,
@@ -505,7 +555,7 @@ export async function queueCleanup(
 		if (!String(error).includes("cleanup_ack_unknown:")) throw error;
 		// The result observer already has the token. A lost reply leaves it
 		// watching the same confirmation and cannot trigger another request.
-		return;
+		return "unknown";
 	}
 	if (response.type === "error") {
 		throw new Error(`${String(response.code)}: ${String(response.message)}`);
@@ -518,8 +568,9 @@ export async function queueCleanup(
 			);
 	}
 	if (response.type !== "accepted" || response.object_id !== previewToken) {
-		throw new Error("清理受理结果无效");
+		return "unknown";
 	}
+	return "accepted";
 }
 
 export function dayBounds(date: Date): [number, number] {

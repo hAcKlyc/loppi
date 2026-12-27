@@ -104,7 +104,7 @@ static BOOL hitRegion(LoppiEntryGeometry g, NSInteger mode, NSInteger view, BOOL
     return YES;
   }
   if(mode==1 && view!=0) {
-    if(roundedRegion(NSMakeRect(8,g.menu_y,116,167),20,p)) return YES;
+    if(roundedRegion(NSMakeRect(8,g.menu_y,g.width-16,167),20,p)) return YES;
     double detailX=g.rabbit_x<34 ? g.width-31 : 8;
     if(detail && roundedRegion(NSMakeRect(detailX,g.rabbit_y+19,23,23),8,p)) return YES;
   }
@@ -151,7 +151,7 @@ static BOOL hitRegion(LoppiEntryGeometry g, NSInteger mode, NSInteger view, BOOL
 - (void)notify:(int)kind value:(int)value { if(_callback) _callback(kind,value,_layoutGeneration); }
 - (BOOL)ownsKeyboard { return NSApp.isActive && _window.isKeyWindow; }
 - (BOOL)confirmFocus {
-  BOOL confirmed=_commentFocus && _mode==0 && _view!=0 && [self ownsKeyboard];
+  BOOL confirmed=_commentFocus && (_mode==0 || _view==3) && _view!=0 && [self ownsKeyboard];
   if(confirmed && !_focusConfirmed) {
     _focusConfirmed=YES;
     if(_callback) _callback(9,1,_focusGeneration);
@@ -254,6 +254,12 @@ static BOOL hitRegion(LoppiEntryGeometry g, NSInteger mode, NSInteger view, BOOL
     if(!_displayUUID && !_drag) _anchor=NSMakePoint(NSMaxX(visible)-54,NSMinY(visible)+54);
     if(!_drag) _anchor=floatingAnchor(visible,_anchor,YES);
     g=floatingLayout(visible,_anchor,!_drag && (_view!=0 || _feedback),&frame);
+    if(!_drag && (_view==3 || (_view!=0 && _detail) || _feedback)) {
+      // Keep the rabbit anchored while widening just the menu hit region.
+      g.width=320; frame.size.width=g.width;
+      frame.origin.x=MIN(MAX(_anchor.x-(_anchor.x>NSMidX(visible) ? g.width-34 : 34),NSMinX(visible)),NSMaxX(visible)-g.width);
+      g.rabbit_x=_anchor.x-frame.origin.x-26;
+    }
     _displayUUID=[self uuid:s]; _window.level=NSFloatingWindowLevel;
   }
   _geometry=g; _targetFrame=frame;
@@ -314,7 +320,7 @@ static BOOL hitRegion(LoppiEntryGeometry g, NSInteger mode, NSInteger view, BOOL
   }]];
   for(NSString *name in @[NSApplicationDidBecomeActiveNotification,NSApplicationDidResignActiveNotification]) {
     [_tokens addObject:[center addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){ (void)n;
-      if(!NSApp.isActive && weak.mode==0 && weak.view!=0) {
+      if(!NSApp.isActive && (weak.mode==0 || weak.view==3) && weak.view!=0) {
         weak.inhibited=YES;
         weak.view=0; [weak releaseFocus:NO]; [weak layout]; [weak notify:2 value:0];
       }
@@ -393,7 +399,7 @@ LoppiEntryGeometry loppi_entry_layout(void *window,int mode,int view,int feedbac
 int loppi_entry_focus(void *window,int acquire,int restore,uint64_t generation) {
   LoppiEntry *e=entry(window);
   if(acquire) {
-    if(e.mode!=0 || e.view==0) return 0;
+    if((e.mode!=0 && e.view!=3) || e.view==0) return 0;
     if(e.commentFocus) return [e confirmFocus];
     if(!e.commentFocus) { e.previous=NSWorkspace.sharedWorkspace.frontmostApplication; e.previousWindow=NSApp.isActive ? NSApp.keyWindow : nil; }
     e.commentFocus=YES; e.focusConfirmed=NO; e.focusGeneration=generation;

@@ -149,7 +149,7 @@ try {
  await settle(()=>root.render(null));
  cleanupAccepted=true;
  await settle(()=>root.render(React.createElement(App)));
- await until(()=>document.body.textContent.includes('已受理，将在后台清理'));
+ await until(()=>document.body.textContent.includes('清理完成'));
  assert.equal(window.localStorage.getItem(key),'[]');
  console.log('PASS: stale moments stop paging; timeline renders before calendar/moments and survives auxiliary failure');
 } finally {await settle(()=>root.unmount());clearMocks();dom.window.close();}

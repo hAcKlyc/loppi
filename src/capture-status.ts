@@ -1,6 +1,7 @@
 import type { EntrySnapshot } from "./entry-api";
-import { nextScheduleAction } from "./recording-schedule.ts";
+import { pausedSchedule } from "./recording-schedule.ts";
 
+export type CaptureTarget = "system" | "microphone" | "schedule";
 export type CaptureStatusAction =
 	| "pause"
 	| "resume"
@@ -13,12 +14,16 @@ export type CaptureStatusView = {
 	subtitle: string;
 	detail: string;
 	action: CaptureStatusAction | null;
+	issues?: ("microphone" | "system")[];
+	systemPermission?: boolean;
+	plan?: ReturnType<typeof pausedSchedule>;
 };
 
 // The host already projects real capture into appearance/control. This only
 // supplies readable main-window copy; it does not infer state from error text.
 export function captureStatusView(
 	snapshot: EntrySnapshot | null,
+	now = Date.now(),
 ): CaptureStatusView {
 	const state = snapshot?.state;
 	if (!state || snapshot?.error) {
@@ -47,13 +52,33 @@ export function captureStatusView(
 			action: control,
 		};
 	}
-	if (snapshot.appearance === "partial") {
+	if (
+		snapshot.appearance === "partial" ||
+		(snapshot.appearance === "interrupted" && !state.storage_paused)
+	) {
+		const partial = snapshot.appearance === "partial";
+		const issues = (["microphone", "system"] as const).filter(
+			(source) =>
+				state[`${source}_enabled`] &&
+				state[`${source}_phase`] === "unavailable",
+		);
+		// Device diagnostics can contain private or localized text. Use the Core flag.
+		const permission = "电脑声音录制授权需要重新验证";
+		const systemPermission =
+			issues.includes("system") && state.system_permission_recheck === true;
 		return {
 			tone: "warning",
-			label: "部分记录",
-			subtitle: `${sources}仍在记录`,
+			systemPermission,
+			label: partial ? `仅${sources}记录中` : "记录中断",
+			subtitle: systemPermission
+				? (issues.includes("microphone") ? "麦克风暂不可用 · " : "") +
+					permission
+				: issues.length
+					? `${issues.map((source) => (source === "system" ? "电脑声音" : "麦克风")).join("、")}暂不可用`
+					: "检查权限或声音设备",
 			detail,
-			action: control,
+			issues,
+			action: partial ? control : issues.length ? null : "settings",
 		};
 	}
 	if (snapshot.appearance === "interrupted") {
@@ -92,18 +117,20 @@ export function captureStatusView(
 				action: control,
 			};
 		}
+		const plan = state.paused_intent
+			? pausedSchedule(state.recording_schedule, now)
+			: undefined;
 		return {
 			tone: "paused",
-			label: state.paused_intent
-				? state.recording_schedule?.paused_by_schedule
-					? "定时暂停"
-					: "已暂停"
-				: "未开始",
-			subtitle: state.paused_intent
-				? state.recording_schedule?.paused_by_schedule
-					? nextScheduleAction(state.recording_schedule)
-					: "声音记录已暂停"
-				: "准备好后，开始记录",
+			label: !state.paused_intent
+				? "未开始"
+				: state.recording_schedule?.paused_by_schedule
+					? state.recording_schedule.enabled
+						? "已按计划暂停"
+						: "已暂停"
+					: "已手动暂停",
+			subtitle: plan?.subtitle ?? "准备好后，开始记录",
+			plan,
 			detail,
 			action: control,
 		};
@@ -151,10 +178,16 @@ export function captureStatusView(
 			action: "settings",
 		};
 	}
+	const starting =
+		state.system_phase === "starting"
+			? "电脑声音"
+			: state.microphone_phase === "starting"
+				? "麦克风"
+				: "";
 	return {
 		tone: "waiting",
-		label: "正在连接",
-		subtitle: "等待声音来源就绪",
+		label: sources ? `仅${sources}记录中` : "正在启动",
+		subtitle: starting ? `${starting}正在连接` : "等待声音来源就绪",
 		detail,
 		action: control,
 	};

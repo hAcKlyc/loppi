@@ -1,5 +1,6 @@
 @import "./tokens.css";
 @import "./controls.css";
+@import "./detail-drafts.css";
 @import "./people-settings.css";
 
 :root {
@@ -634,6 +635,16 @@ p {
 }
 .timeline-page .section-heading {
 	margin: var(--space-10) 0 var(--space-6);
+}
+.timeline-page .raw-fold {
+	margin-left: var(--space-4);
+	color: var(--color-text-secondary);
+}
+.event-card .card-entry {
+	margin-left: auto;
+	order: 1;
+	color: var(--color-brand);
+	font-weight: var(--weight-semibold);
 }
 .record-count {
 	margin-left: var(--space-4);

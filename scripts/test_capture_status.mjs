@@ -27,7 +27,7 @@ test('healthy copy names only actual recording sources, and partial never claims
  assert.equal(captureStatusView(snapshot()).subtitle, '麦克风 · 电脑声音');
  assert.equal(captureStatusView(snapshot('listening', {system_enabled:false, system_recording:false, system_phase:'disabled'})).subtitle, '麦克风');
  const partial = captureStatusView(snapshot('partial', {system_recording:false, system_phase:'unavailable'}, {detail:'电脑声音暂不可用'}));
- assert.equal(partial.label, '部分记录');
+ assert.equal(partial.label, '仅麦克风记录中');
  assert.equal(partial.tone, 'warning');
  assert.equal(partial.action, 'pause');
  assert.equal(partial.detail, '电脑声音暂不可用');
@@ -35,7 +35,7 @@ test('healthy copy names only actual recording sources, and partial never claims
 test('paused, never started, and query-only are distinct from real capture', () => {
  const stopped = {microphone_recording:false, system_recording:false, microphone_phase:'idle', system_phase:'idle'};
  const paused = captureStatusView(snapshot('sleeping', {...stopped, paused_intent:true}, {control:'resume'}));
- assert.equal(paused.label,'已暂停'); assert.equal(paused.action,'resume');
+ assert.equal(paused.label,'已手动暂停'); assert.equal(paused.action,'resume');
  const first = captureStatusView(snapshot('sleeping', {...stopped, enabled_intent:false}, {control:'start'}));
  assert.equal(first.label,'未开始'); assert.equal(first.action,'start');
  const query = captureStatusView(snapshot('waiting', {...stopped, capture_blocker:'query_only'}, {control:'resume'}));
@@ -117,4 +117,58 @@ test('confirming an accepted control still in flight retains its ID until its re
 test('recovered capacity keeps recording paused and offers the host resume control', () => {
  const view=captureStatusView(snapshot('sleeping', {storage_paused:true,storage_recoverable:true,microphone_recording:false,system_recording:false}, {control:'resume'}));
  assert.equal(view.label,'已暂停'); assert.equal(view.subtitle,'空间已恢复，可继续记录'); assert.equal(view.action,'resume');
+});
+
+test('unavailable selected sources offer only supported fixes and never hide the working source', () => {
+ const mic = {microphone_recording:false, microphone_phase:'unavailable'};
+ const computer = {system_recording:false,system_phase:'unavailable'};
+ const partial = captureStatusView(snapshot('partial',mic));
+ assert.equal(partial.label,'仅电脑声音记录中');
+ assert.equal(partial.subtitle,'麦克风暂不可用');
+ assert.deepEqual(partial.issues,['microphone']);
+ assert.equal(partial.action,'pause');
+ for (const [fields,issues] of [
+  [{...mic, system_enabled:false,system_recording:false,system_phase:'disabled'},['microphone']],
+  [{...computer, microphone_enabled:false,microphone_recording:false,microphone_phase:'disabled'},['system']],
+  [{...computer,...mic},['microphone','system']],
+ ]) {
+  const down = captureStatusView(snapshot('interrupted',fields));
+  assert.equal(down.label,'记录中断');
+  assert.deepEqual(down.issues,issues);
+  assert.equal(down.action,null);
+ }
+ const starting = captureStatusView(snapshot('waiting',{...computer,system_phase:'starting'}));
+ assert.equal(starting.label,'仅麦克风记录中');
+ assert.equal(starting.subtitle,'电脑声音正在连接');
+});
+
+test('checking a lost screenshot reply cannot call the capture command again',async()=>{
+ let action,reads=0;
+ mockIPC((command,args)=>{
+  if(command==='entry_action') {assert.equal(action,undefined); action=args.action; return {outcome:'uncertain'};}
+  assert.equal(command,'entry_screenshot_result');
+  assert.deepEqual(args,{id:action.id});
+  return {outcome:++reads===1?'uncertain':'confirmed'};
+ });
+ try {
+  const requests=new EntryRequests();
+  await requests.send('screenshot',100,null,{screenshot_scope:'deepseek_original_v1'});
+  await requests.send('screenshot',200,null); await requests.send('screenshot',300,null);
+  assert.equal(reads,2); assert.equal(requests.isUncertain('screenshot'),false);
+ } finally {clearMocks();}
+});
+
+test('known permission failure stays actionable, arbitrary source diagnostics are never echoed',()=>{
+ const reason='电脑声音录制授权需要重新验证';
+ const get = (system_reason,extra={})=>captureStatusView(snapshot('partial',{system_recording:false,system_phase:'unavailable',system_reason,...extra}));
+ assert.equal(get('localized',{system_permission_recheck:true}).subtitle,reason);
+ assert.equal(get(reason).subtitle,'电脑声音暂不可用');
+ assert.equal(get(reason).label,'仅麦克风记录中');
+ assert.equal(get(reason).action,'pause');
+ for(const raw of ['unexpected device details',reason+' /private/path',null]) {
+  assert.equal(get(raw).subtitle,'电脑声音暂不可用');
+ }
+ const only=captureStatusView(snapshot('interrupted',{microphone_enabled:false,microphone_recording:false,system_recording:false,system_phase:'unavailable',system_reason:null,system_permission_recheck:true}));
+ assert.equal(only.label,'记录中断');
+ assert.equal(only.subtitle,reason);
 });

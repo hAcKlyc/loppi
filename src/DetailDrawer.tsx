@@ -34,6 +34,20 @@ import {
 	TabPanel,
 	Tabs,
 } from "./Controls";
+import { CorrectionEditor, NoteComposer } from "./DraftEditors";
+import {
+	type DetailDraft,
+	draftHidden,
+	forgetDraft,
+	intersectsCleanup,
+	locationItem,
+	observeGeneration,
+	onCleanup,
+	type ReturnPoint,
+	saveDraft,
+	useDraftIndex,
+	verifyDrafts,
+} from "./detail-drafts";
 import { entryTime, nearestSegmentIndex, pageCoversTime } from "./detail-entry";
 import {
 	bestSegments,
@@ -43,6 +57,7 @@ import {
 import { MomentList } from "./MomentList";
 import { type Chunk, ContinuousPlayback } from "./playback";
 import { type SpeakerAction, SpeakerPicker } from "./SpeakerPicker";
+import { clearedAudio } from "./timeline-view";
 
 import {
 	useWorkflowTabs,
@@ -59,6 +74,11 @@ const PAGE_SIZE = 30;
 type Props = {
 	item: TimelineItem;
 	initialAt?: number;
+	restore?: ReturnPoint;
+	draftKey?: string;
+	onLocate?: (draft: DetailDraft) => void;
+	onLeave?: (point: ReturnPoint) => void;
+	onLocation?: (at: number) => void;
 	people: Person[];
 	peopleReady?: boolean;
 	peopleError?: string;
@@ -156,6 +176,11 @@ function LoadError({ message, retry }: { message: string; retry: () => void }) {
 export function DetailDrawer({
 	item,
 	initialAt,
+	restore,
+	draftKey,
+	onLocate,
+	onLeave,
+	onLocation,
 	people,
 	peopleReady = true,
 	peopleError,
@@ -200,6 +225,11 @@ export function DetailDrawer({
 		},
 		[onMessage],
 	);
+	useEffect(() => {
+		if (!feedback) return;
+		const timer = window.setTimeout(() => setFeedback(""), 4500);
+		return () => window.clearTimeout(timer);
+	}, [feedback]);
 	const [detail, setDetail] = useState<TimelineItem>(item);
 	const [localSpeakers, setLocalSpeakers] = useState<LocalSpeaker[]>([]);
 	const [speakersReady, setSpeakersReady] = useState(false);
@@ -209,7 +239,7 @@ export function DetailDrawer({
 	const [detailReady, setDetailReady] = useState(false);
 	const [detailError, setDetailError] = useState<string | null>(null);
 	const [transcriptStale, setTranscriptStale] = useState(false);
-	const [selectedTab, setTab] = useState("transcript");
+	const [selectedTab, setTab] = useState(restore?.tab ?? "transcript");
 	const [strategyOpen, setStrategyOpen] = useState(false);
 	const focusNewStrategy = useRef(false);
 	const [tagEditor, setTagEditor] = useState(false);
@@ -241,7 +271,19 @@ export function DetailDrawer({
 		}
 	}, [tab, tabsId, strategyOpen]);
 	const offset = useRef(0);
-	const initialScroll = useRef(initialAt);
+	const initialScroll = useRef(restore?.readAt ?? initialAt);
+	const savedPosition = useRef(restore);
+	const notesPanel = useRef<HTMLElement>(null);
+	const drafts = useDraftIndex();
+	const [newNote, setNewNote] = useState<string>();
+	const [selected, setSelected] = useState(
+		initialAt !== undefined || !!restore,
+	);
+	const hasAudio =
+		detail.processing_state !== "moment_only" && detail.has_audio !== false;
+	const restoreEdit = useRef(
+		restore?.editing ?? drafts.find((d) => d.key === draftKey)?.sentence?.id,
+	);
 	const transcriptRef = useRef<HTMLDivElement>(null);
 	const [more, setMore] = useState<TranscriptMore>({
 		coarse: false,
@@ -253,7 +295,7 @@ export function DetailDrawer({
 	const [pageError, setPageError] = useState<string | null>(null);
 	const moreRef = useRef<HTMLDivElement>(null);
 	const [editing, setEditing] = useState<string | null>(null);
-	const [draft, setDraft] = useState("");
+	const draftForEdit = drafts.find((d) => d.sentence?.id === editing);
 	const [assigning, setAssigning] = useState<string | null>(null);
 	const speakerAnchor = useRef<HTMLButtonElement | null>(null);
 	const [busy, setBusy] = useState(false);
@@ -286,13 +328,15 @@ export function DetailDrawer({
 	const [momentsReady, setMomentsReady] = useState(false);
 	const [momentsError, setMomentsError] = useState<string | null>(null);
 	const [transcriptSource, setTranscriptSource] = useState<"best" | "coarse">(
-		"best",
+		restore?.transcriptSource ?? "best",
 	);
-	const [note, setNote] = useState("");
-	const [anchor, setAnchor] = useState(() => entryTime(item, initialAt));
-	const [playhead, setPlayhead] = useState(() => entryTime(item, initialAt));
+	const [playhead, setPlayhead] = useState(
+		() => restore?.at ?? entryTime(item, initialAt),
+	);
 	const [playing, setPlaying] = useState(false);
-	const [playSource, setPlaySource] = useState<Sources>(item.sources);
+	const [playSource, setPlaySource] = useState<Sources>(
+		restore?.playbackSource ?? item.sources,
+	);
 	const [shownImage, setShownImage] = useState<string | null>(null);
 	const imageTrigger = useRef<HTMLButtonElement | null>(null);
 	const [imageBusy, setImageBusy] = useState<string | null>(null);
@@ -306,10 +350,33 @@ export function DetailDrawer({
 	const player = useRef<ContinuousPlayback | null>(null);
 	const messageRef = useRef(onMessage);
 	messageRef.current = onMessage;
-	const sourceRef = useRef<Sources>(item.sources);
+	const sourceRef = useRef<Sources>(restore?.playbackSource ?? item.sources);
+	useEffect(() => {
+		onLocation?.(playhead);
+	}, [playhead, onLocation]);
+	useEffect(() => {
+		if (!newNote) return;
+		const id = window.setTimeout(() => setNewNote(undefined), 2500);
+		return () => window.clearTimeout(id);
+	}, [newNote]);
+	useLayoutEffect(() => {
+		if (!momentsReady) return;
+		const stream = notesPanel.current?.querySelector(".notes-stream");
+		if (!stream) return;
+		if (newNote)
+			stream
+				.querySelector(".just-saved")
+				?.scrollIntoView?.({ block: "nearest" });
+		else if (savedPosition.current) {
+			stream.scrollTop = savedPosition.current.notesTop;
+			savedPosition.current = undefined;
+		}
+	}, [momentsReady, newNote]);
+	const imageRequest = useRef(0);
 	const momentsRequest = useRef(0);
 	const detailRequest = useRef(0);
 	const snapshotVersion = useRef<string | undefined>(undefined);
+
 	const cleanupGeneration = useRef<number | undefined>(undefined);
 	const asrDefaults = useRef({
 		from: localDateTime(Math.ceil(item.started_ms / 1000) * 1000),
@@ -373,6 +440,10 @@ export function DetailDrawer({
 							snapshot_version?: string;
 							cleanup_generation?: number;
 						}>(request);
+						if (token !== detailRequest.current) return;
+						if (response.cleanup_generation != null) {
+							observeGeneration(response.cleanup_generation);
+						}
 						if (token !== detailRequest.current) return;
 						if (
 							!rebuildingAfterCleanup &&
@@ -464,12 +535,13 @@ export function DetailDrawer({
 						Math.min(current, response.event.ended_ms),
 					),
 				);
-				setAnchor((current) =>
-					Math.max(
-						response.event.started_ms,
-						Math.min(current, response.event.ended_ms - 1),
-					),
-				);
+				if (
+					loadedGeneration != null &&
+					cleanupGeneration.current !== loadedGeneration
+				) {
+					await verifyDrafts();
+					if (token !== detailRequest.current) return;
+				}
 				setDetail({
 					...response.event,
 					coarse_segments: uniqueSegments(allCoarse),
@@ -515,10 +587,11 @@ export function DetailDrawer({
 			} catch (error) {
 				if (token === detailRequest.current) {
 					if (rebuildingAfterCleanup) {
+						setDetailReady(false);
 						setDetail((current) => ({
-							...current,
-							coarse_segments: [],
-							precise_segments: [],
+							...locationItem(current),
+							title: null,
+							has_audio: false,
 						}));
 						setMore({ coarse: false, precise: false });
 						snapshotVersion.current = undefined;
@@ -538,9 +611,56 @@ export function DetailDrawer({
 		[item.id, item.started_ms, item.ended_ms, item.sources],
 	);
 
+	useLayoutEffect(
+		() =>
+			onCleanup((ranges) => {
+				if (!intersectsCleanup(detailRef.current, ranges)) return;
+				// Invalidate every outstanding read before replacing a deleted snapshot.
+				// The editor's input lives in the session store and survives outside the scope.
+				++momentsRequest.current;
+				++imageRequest.current;
+				imageTrigger.current = null;
+				setShownImage(null);
+				setImageBusy(null);
+				setMoments([]);
+				setMomentsReady(false);
+				setMomentsError(null);
+
+				++detailRequest.current;
+				snapshotVersion.current = undefined;
+				cleanupGeneration.current = undefined;
+				setTitleDraft(null);
+				setRetranscription(null);
+				setStrategyOpen(false);
+				setTagEditor(false);
+				setLocalSpeakers([]);
+				setSpeakersReady(false);
+				setAssigning(null);
+				setDetail((current) => ({
+					...locationItem(current),
+					title: null,
+					has_audio: false,
+				}));
+				setDetailReady(false);
+				setMore({ precise: false, coarse: false });
+				player.current?.stop();
+				setPlaying(false);
+				void load(offset.current);
+			}),
+		[load],
+	);
+
+	const priorDraft = useRef<string | null>(null);
 	useEffect(() => {
-		if (refreshToken >= 0 && editing === null && assigning === null)
+		if (editing && priorDraft.current === editing && !draftForEdit)
+			void load(offset.current);
+		priorDraft.current = draftForEdit ? editing : null;
+	}, [editing, draftForEdit, load]);
+	useEffect(() => {
+		if (refreshToken < 0) return;
+		if (editing === null && assigning === null)
 			void load(offset.current, false, true);
+		else if (cleanupGeneration.current != null) void verifyDrafts(true);
 	}, [load, refreshToken, editing, assigning]);
 	useEffect(() => {
 		if (editing !== null || assigning !== null) return;
@@ -549,7 +669,8 @@ export function DetailDrawer({
 			item.revision !== current.revision ||
 			item.processing_state !== current.processing_state ||
 			item.completion_state !== current.completion_state ||
-			item.completed_ms !== current.completed_ms
+			item.completed_ms !== current.completed_ms ||
+			item.has_audio !== current.has_audio
 		)
 			void load(offset.current);
 	}, [
@@ -560,6 +681,7 @@ export function DetailDrawer({
 		item.processing_state,
 		item.completion_state,
 		item.completed_ms,
+		item.has_audio,
 	]);
 	useEffect(() => {
 		const next = {
@@ -582,6 +704,7 @@ export function DetailDrawer({
 	useEffect(
 		() => () => {
 			detailRequest.current += 1;
+			imageRequest.current += 1;
 		},
 		[],
 	);
@@ -672,9 +795,12 @@ export function DetailDrawer({
 		player.current?.stop();
 		setPlaying(false);
 		setPlayhead((at) =>
-			Math.max(detail.started_ms, Math.min(at, detail.ended_ms)),
+			Math.max(
+				detail.started_ms,
+				Math.min(at, hasAudio ? detail.ended_ms : detail.ended_ms - 1),
+			),
 		);
-	}, [detail.started_ms, detail.ended_ms]);
+	}, [detail.started_ms, detail.ended_ms, hasAudio]);
 	const playFrom = (at: number, playbackSource = sourceRef.current) => {
 		setPlaySource(playbackSource);
 		sourceRef.current = playbackSource;
@@ -682,26 +808,31 @@ export function DetailDrawer({
 		at = Math.max(detail.started_ms, Math.min(at, detail.ended_ms - 1));
 		stopAudio();
 		setPlayhead(at);
-		setAnchor(at);
+		setSelected(true);
+		if (!hasAudio) return;
 		setPlaying(true);
 		player.current?.start(at, detail.ended_ms, playbackSource);
 	};
 
-	const sendNote = async () => {
-		if (!note.trim()) return;
+	const sendNote = async (draft: DetailDraft) => {
 		setBusy(true);
 		try {
-			await core({
+			const result = await saveDraft(draft, {
 				type: "add_moment",
 				kind: "comment",
-				anchor_ms: Math.max(
-					detail.started_ms,
-					Math.min(anchor, detail.ended_ms - 1),
-				),
-				text: note.trim(),
+				anchor_ms: draft.at,
+				text: draft.value.trim(),
+				...(draft.generation != null
+					? { cleanup_generation: draft.generation }
+					: {}),
 			});
-			setNote("");
+			if (!result) return;
+			const saved = result.moment as Moment | undefined;
+			report(
+				`已保存到 ${wallClock(draft.at, true, !sameLocalDay(detail.started_ms, detail.ended_ms))}`,
+			);
 			await loadMoments();
+			setNewNote(saved?.id);
 			onChanged();
 		} catch (error) {
 			report(userError(error));
@@ -710,8 +841,37 @@ export function DetailDrawer({
 		}
 	};
 
+	const saveCorrection = useCallback(
+		async (draft: DetailDraft, segment: PreciseSegment) => {
+			setBusy(true);
+			try {
+				if (
+					!(await saveDraft(draft, {
+						type: "correct_text",
+						segment_id: segment.id,
+						text: draft.value.trim(),
+						expected_revision: segment.revision,
+					}))
+				)
+					return;
+				setEditing((current) => (current === segment.id ? null : current));
+				await load(offset.current);
+				onChanged();
+				report("文字已修正");
+			} catch (error) {
+				if (String(error).includes("revision_conflict"))
+					await load(offset.current);
+				report(userError(error));
+			} finally {
+				setBusy(false);
+			}
+		},
+		[load, onChanged, report],
+	);
+
 	const showScreenshot = async (id: string) => {
 		if (imageBusy !== null) return;
+		const request = ++imageRequest.current;
 		setImageBusy(id);
 		try {
 			const response = await core<{
@@ -722,11 +882,12 @@ export function DetailDrawer({
 				type: "screenshot_data",
 				moment_id: id,
 			});
+			if (request !== imageRequest.current) return;
 			setShownImage(`data:image/png;base64,${response.png_base64}`);
 		} catch (error) {
-			report(userError(error));
+			if (request === imageRequest.current) report(userError(error));
 		} finally {
-			setImageBusy(null);
+			if (request === imageRequest.current) setImageBusy(null);
 		}
 	};
 
@@ -1040,6 +1201,24 @@ export function DetailDrawer({
 		load,
 	]);
 
+	function locateMoment(at: number) {
+		playFrom(at);
+		if (tab !== "transcript") return;
+		if (hasMore && at >= transcriptPageEnd(detail, more)) {
+			initialScroll.current = at;
+			if (!loadingPage) void load(offset.current + PAGE_SIZE, true);
+			return;
+		}
+		const list = transcriptRef.current;
+		const index = nearestSegmentIndex(
+			segments,
+			entryTime(detail, at),
+			playSource,
+		);
+		list
+			?.querySelectorAll<HTMLElement>(".transcript-row")
+			[index]?.scrollIntoView?.({ block: "nearest" });
+	}
 	const positionedIndex =
 		!playing && playhead < detail.ended_ms
 			? nearestSegmentIndex(segments, playhead, playSource)
@@ -1056,9 +1235,53 @@ export function DetailDrawer({
 		const row = list.querySelectorAll<HTMLElement>(".transcript-row")[index];
 		if (row)
 			list.scrollTop +=
-				row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+				row.getBoundingClientRect().top -
+				list.getBoundingClientRect().top -
+				(restore?.readOffset ?? 0);
+		else if (restore) list.scrollTop = restore.scrollTop;
+		if (restoreEdit.current) {
+			setEditing(restoreEdit.current);
+			restoreEdit.current = undefined;
+		}
 		initialScroll.current = undefined;
-	}, [detailReady, detail, segments, playSource]);
+	}, [detailReady, detail, segments, playSource, restore]);
+	function leave() {
+		if (!onLeave) return;
+		const list = transcriptRef.current;
+		const top = list?.getBoundingClientRect().top ?? 0;
+		const rows = list?.querySelectorAll<HTMLElement>(".transcript-row");
+		const i = rows
+			? Array.from(rows).findIndex(
+					(row) => row.getBoundingClientRect().bottom > top,
+				)
+			: -1;
+		const panel = list?.parentElement?.querySelector<HTMLElement>(
+			'[role="tabpanel"]:not([hidden])',
+		);
+		onLeave({
+			item: locationItem(detail),
+			at: playhead,
+			tab,
+			playbackSource: playSource,
+			transcriptSource,
+			editing,
+			scrollTop: panel?.scrollTop ?? 0,
+			readAt: segments[i]?.started_ms,
+			readOffset: rows?.[i] ? rows[i].getBoundingClientRect().top - top : 0,
+			notesTop:
+				notesPanel.current?.querySelector(".notes-stream")?.scrollTop ?? 0,
+		});
+	}
+	const restoredPanel = useRef(restore?.tab === "transcript" ? null : restore);
+	useLayoutEffect(() => {
+		const target = restoredPanel.current;
+		if (!target || target.tab !== tab || !detailReady) return;
+		const panel = document.getElementById(`${tabsId}-panel-${tab}`);
+		if (panel) {
+			panel.scrollTop = target.scrollTop;
+			restoredPanel.current = undefined;
+		}
+	}, [tab, tabsId, detailReady]);
 	const labels = useMemo(
 		() => new Map(localSpeakers.map((s) => [s.group_id, s.name])),
 		[localSpeakers],
@@ -1067,6 +1290,8 @@ export function DetailDrawer({
 	const rowContents = useMemo(
 		() =>
 			segments.map((segment) => {
+				const correction = drafts.find((d) => d.sentence?.id === segment.id);
+				const pending = correction && draftHidden(correction);
 				const precise =
 					"revision" in segment ? (segment as PreciseSegment) : null;
 				return (
@@ -1119,45 +1344,24 @@ export function DetailDrawer({
 								<button
 									type="button"
 									className="text-action"
-									onClick={() => {
-										setEditing(segment.id);
-										setDraft(segment.text);
-									}}
+									disabled={busy || Boolean(pending)}
+									onClick={() => setEditing(segment.id)}
 								>
-									修正
+									{!pending && correction && editing !== segment.id
+										? "有草稿 · 继续编辑"
+										: "修正"}
 								</button>
 							)}
 						</div>
 						{editing === segment.id && precise ? (
-							<div className="inline-editor">
-								<textarea
-									aria-label="修正这句文字"
-									value={draft}
-									onChange={(event) => setDraft(event.target.value)}
-								/>
-								<div>
-									<button type="button" onClick={() => setEditing(null)}>
-										取消
-									</button>
-									<button
-										type="button"
-										disabled={busy || !draft.trim()}
-										onClick={() =>
-											void mutate(
-												{
-													type: "correct_text",
-													segment_id: segment.id,
-													text: draft.trim(),
-													expected_revision: precise.revision,
-												},
-												"文字已修正",
-											)
-										}
-									>
-										保存
-									</button>
-								</div>
-							</div>
+							<CorrectionEditor
+								item={detail}
+								segment={precise}
+								generation={cleanupGeneration.current}
+								busy={busy}
+								onClose={() => setEditing(null)}
+								onSave={(d) => void saveCorrection(d, precise)}
+							/>
 						) : (
 							<p>{segment.text}</p>
 						)}
@@ -1212,7 +1416,9 @@ export function DetailDrawer({
 			assigning,
 			busy,
 			editing,
-			draft,
+			drafts,
+			detail,
+			saveCorrection,
 			mutate,
 			updateSpeaker,
 			peopleReady,
@@ -1256,6 +1462,7 @@ export function DetailDrawer({
 				? "正在判断自动流程"
 				: processingLabel(detail.processing_state, detail.transcription);
 	const coverageText = audioCoverageLabel(detail);
+	const cleared = clearedAudio(detail);
 	const sourceText =
 		detail.processing_state === "moment_only"
 			? "时刻记录"
@@ -1266,6 +1473,12 @@ export function DetailDrawer({
 					: "电脑声音";
 	const shortEvent = detail.ended_ms - detail.started_ms < 60_000;
 	const crossesDay = !sameLocalDay(detail.started_ms, detail.ended_ms);
+	const seek = (at: number) => {
+		initialScroll.current = undefined;
+		setPlayhead(at);
+		setSelected(true);
+		if (playing) playFrom(at);
+	};
 	const playbackProgress =
 		detail.ended_ms > detail.started_ms
 			? Math.max(
@@ -1404,14 +1617,23 @@ export function DetailDrawer({
 										className="detail-status-link"
 										disabled={busy}
 										title={busy ? undefined : "查看处理进度"}
-										onClick={() => onQueue()}
+										onClick={() => {
+											leave();
+											onQueue();
+										}}
 									>
 										{statusText} <span aria-hidden="true">›</span>
 									</button>
 								) : (
-									<span>{statusText}</span>
+									!(
+										cleared && detail.processing_state === "audio_unavailable"
+									) && <span>{statusText}</span>
 								)}
-								{coverageText && <span title={coverageText}>录音有缺口</span>}
+								{coverageText && (
+									<span title={coverageText}>
+										{cleared ? "原声已清理" : "录音有缺口"}
+									</span>
+								)}
 							</div>
 						</div>
 						<h2
@@ -1532,9 +1754,17 @@ export function DetailDrawer({
 								)}
 								<Button
 									tone="quiet"
-									disabled={busy}
+									disabled={
+										busy ||
+										!detailReady ||
+										Boolean(detailError) ||
+										transcriptStale
+									}
 									onClick={() =>
-										menuAction(() => onDataAction("export", detail))
+										menuAction(() => {
+											leave();
+											onDataAction("export", detail);
+										})
 									}
 								>
 									导出
@@ -1543,10 +1773,16 @@ export function DetailDrawer({
 								<Button
 									tone="quiet"
 									className="detail-menu-cleanup"
-									disabled={busy}
+									disabled={
+										busy ||
+										!detailReady ||
+										Boolean(detailError) ||
+										transcriptStale
+									}
 									onClick={() =>
 										menuAction(() => {
 											stopAudio();
+											leave();
 											onDataAction("cleanup", detail);
 										})
 									}
@@ -1570,63 +1806,89 @@ export function DetailDrawer({
 				</header>
 				<div className="detail-columns">
 					<div className="detail-main">
-						<div className="audio-player">
-							<button
-								type="button"
-								className="play-button"
-								aria-label={playing ? "暂停播放" : "播放录音"}
-								onClick={() =>
-									playing
-										? stopAudio()
-										: playFrom(
-												playhead >= detail.ended_ms
-													? detail.started_ms
-													: playhead,
+						{hasAudio ? (
+							<div className="audio-player">
+								<button
+									type="button"
+									className="play-button"
+									aria-label={playing ? "暂停播放" : "播放录音"}
+									onClick={() =>
+										playing
+											? stopAudio()
+											: playFrom(
+													playhead >= detail.ended_ms
+														? detail.started_ms
+														: playhead,
+												)
+									}
+								>
+									<Icon name={playing ? "pause" : "play"} />
+								</button>
+								<div className="player-timeline">
+									<input
+										className="player-track"
+										style={{
+											background: `linear-gradient(to right, var(--color-live) ${playbackProgress}%, var(--color-border) ${playbackProgress}%)`,
+										}}
+										type="range"
+										min={detail.started_ms}
+										max={detail.ended_ms}
+										value={Math.min(playhead, detail.ended_ms)}
+										aria-label="定位录音"
+										aria-valuetext={wallClock(playhead, true, crossesDay)}
+										onChange={(event) => seek(Number(event.target.value))}
+										onKeyDown={(event) => {
+											const { key } = event;
+											const delta =
+												key === "ArrowLeft" || key === "ArrowDown"
+													? -1000
+													: key === "ArrowRight" || key === "ArrowUp"
+														? 1000
+														: 0;
+											if (
+												!delta ||
+												event.altKey ||
+												event.metaKey ||
+												event.ctrlKey
 											)
-								}
-							>
-								<Icon name={playing ? "pause" : "play"} />
-							</button>
-							<div className="player-timeline">
-								<input
-									className="player-track"
-									style={{
-										background: `linear-gradient(to right, var(--color-live) ${playbackProgress}%, var(--color-border) ${playbackProgress}%)`,
-									}}
-									type="range"
-									min={detail.started_ms}
-									max={detail.ended_ms}
-									value={Math.min(playhead, detail.ended_ms)}
-									aria-label="定位录音"
-									aria-valuetext={wallClock(playhead, true, crossesDay)}
+												return;
+											event.preventDefault();
+											seek(
+												Math.min(
+													detail.ended_ms,
+													Math.max(detail.started_ms, playhead + delta),
+												),
+											);
+										}}
+									/>
+									<span>
+										当前位置 {wallClock(playhead, true, crossesDay)} /{" "}
+										{wallClock(detail.ended_ms, true, crossesDay)}
+									</span>
+								</div>
+								<select
+									aria-label="播放来源"
+									value={playSource}
 									onChange={(event) => {
-										const at = Number(event.target.value);
-										initialScroll.current = undefined;
-										setPlayhead(at);
-										setAnchor(at);
-										if (playing) playFrom(at);
+										const source = event.target.value as Sources;
+										setPlaySource(source);
+										sourceRef.current = source;
+										if (playing) playFrom(playhead);
 									}}
-								/>
-								<span>
-									当前位置 {wallClock(playhead, true, crossesDay)} /{" "}
-									{wallClock(detail.ended_ms, true, crossesDay)}
-								</span>
+								>
+									<option value="both">混合</option>
+									<option value="microphone">麦克风</option>
+									<option value="system">电脑声音</option>
+								</select>
 							</div>
-							<select
-								aria-label="播放来源"
-								value={playSource}
-								onChange={(event) => {
-									const source = event.target.value as Sources;
-									setPlaySource(source);
-									sourceRef.current = source;
-									if (playing) playFrom(playhead);
-								}}
-							>
-								<option value="both">混合</option>
-								<option value="microphone">麦克风</option>
-								<option value="system">电脑声音</option>
-							</select>
-						</div>
+						) : (
+							<div className="audio-missing">
+								{detail.processing_state === "moment_only"
+									? "暂无关联录音"
+									: "暂无可回听的原声"}{" "}
+								· {wallClock(playhead, true, crossesDay)}
+							</div>
+						)}
 						<div className="detail-toolbar">
 							<div className="workflow-detail-tabs">
 								<Tabs
@@ -1691,7 +1953,7 @@ export function DetailDrawer({
 										)}
 									{!detail.id &&
 										!detail.manual_range_id &&
-										detail.processing_state !== "moment_only" &&
+										hasAudio &&
 										segments.length > 0 && (
 											<Button
 												type="button"
@@ -1735,7 +1997,34 @@ export function DetailDrawer({
 								initialScroll.current = undefined;
 							}}
 						>
+							{!detailReady && !detailError && (restore || draftKey) && (
+								<span role="status">正在定位…</span>
+							)}
 							{!detailReady && !detailError && <DetailSkeleton />}
+							{detailReady &&
+								editing &&
+								draftForEdit &&
+								!draftHidden(draftForEdit) &&
+								transcriptSource === "best" &&
+								!segments.some((s) => s.id === editing) && (
+									<div className="draft-status">
+										原句已变化。请复制草稿后重新核对。
+										<textarea
+											readOnly
+											aria-label="原句已变化的修正草稿"
+											value={draftForEdit.value}
+										/>
+										<Button
+											tone="quiet"
+											onClick={() => {
+												forgetDraft(draftForEdit);
+												setEditing(null);
+											}}
+										>
+											放弃修改
+										</Button>
+									</div>
+								)}
 							{detailReady && segments.length === 0 && !hasMore && (
 								<div className="detail-empty">
 									<strong>还没有转录文字</strong>
@@ -1747,20 +2036,18 @@ export function DetailDrawer({
 											)}
 										</span>
 									)}
-									{!detail.id &&
-										!detail.manual_range_id &&
-										detail.processing_state !== "moment_only" && (
-											<Button
-												type="button"
-												tone="secondary"
-												onClick={() => {
-													setAssigning(null);
-													setTab("info");
-												}}
-											>
-												选择范围精转
-											</Button>
-										)}
+									{!detail.id && !detail.manual_range_id && hasAudio && (
+										<Button
+											type="button"
+											tone="secondary"
+											onClick={() => {
+												setAssigning(null);
+												setTab("info");
+											}}
+										>
+											选择范围精转
+										</Button>
+									)}
 								</div>
 							)}
 							{(detailReady ? segments : []).map((segment, index) => {
@@ -1785,11 +2072,13 @@ export function DetailDrawer({
 											type="button"
 											className="transcript-time"
 											title={
-												current
-													? "当前位置 · 点击回听"
-													: index === positionedIndex
-														? "定位到此处 · 点击回听"
-														: "从这里播放"
+												!hasAudio
+													? "定位到此刻"
+													: current
+														? "当前位置 · 点击回听"
+														: index === positionedIndex
+															? "定位到此处 · 点击回听"
+															: "从这里播放"
 											}
 											onClick={() => playFrom(segment.started_ms)}
 										>
@@ -1848,40 +2137,44 @@ export function DetailDrawer({
 									</strong>
 								</div>
 							)}
-							{(detail.transcription?.empty_ranges?.length ?? 0) > 0 && (
-								<div className="empty-transcription-ranges">
-									<span>
-										这些片段已完成精转，但未识别出文字，可回听原声核对。
-									</span>
-									{detail.transcription?.empty_ranges
-										?.filter(
-											(range) =>
-												range.started_ms < detail.ended_ms &&
-												range.ended_ms > detail.started_ms,
-										)
-										.map((range) => (
-											<Button
-												type="button"
-												tone="quiet"
-												key={`${range.source}:${range.started_ms}:${range.ended_ms}`}
-												onClick={() => playFrom(range.started_ms, range.source)}
-											>
-												回听 {range.source === "system" ? "电脑声音" : "麦克风"}{" "}
-												{wallClock(
-													Math.max(range.started_ms, detail.started_ms),
-													true,
-													crossesDay,
-												)}
-												—
-												{wallClock(
-													Math.min(range.ended_ms, detail.ended_ms),
-													true,
-													crossesDay,
-												)}
-											</Button>
-										))}
-								</div>
-							)}
+							{hasAudio &&
+								(detail.transcription?.empty_ranges?.length ?? 0) > 0 && (
+									<div className="empty-transcription-ranges">
+										<span>
+											这些片段已完成精转，但未识别出文字，可回听原声核对。
+										</span>
+										{detail.transcription?.empty_ranges
+											?.filter(
+												(range) =>
+													range.started_ms < detail.ended_ms &&
+													range.ended_ms > detail.started_ms,
+											)
+											.map((range) => (
+												<Button
+													type="button"
+													tone="quiet"
+													key={`${range.source}:${range.started_ms}:${range.ended_ms}`}
+													onClick={() =>
+														playFrom(range.started_ms, range.source)
+													}
+												>
+													回听{" "}
+													{range.source === "system" ? "电脑声音" : "麦克风"}{" "}
+													{wallClock(
+														Math.max(range.started_ms, detail.started_ms),
+														true,
+														crossesDay,
+													)}
+													—
+													{wallClock(
+														Math.min(range.ended_ms, detail.ended_ms),
+														true,
+														crossesDay,
+													)}
+												</Button>
+											))}
+									</div>
+								)}
 							{manualStatus && (
 								<div>
 									<span>手动精转</span>
@@ -1911,7 +2204,7 @@ export function DetailDrawer({
 								</strong>
 							</div>
 							{infoError && <p className="inline-error">{infoError}</p>}
-							{detail.id && (
+							{hasAudio && detail.id && (
 								<Button
 									tone="secondary"
 									disabled={busy || !detailReady}
@@ -1920,59 +2213,55 @@ export function DetailDrawer({
 									重新识别录音
 								</Button>
 							)}
-							{!detail.id &&
-								!detail.manual_range_id &&
-								detail.processing_state !== "moment_only" && (
-									<div className="asr-range-form">
+							{!detail.id && !detail.manual_range_id && hasAudio && (
+								<div className="asr-range-form">
+									<label>
+										开始时间
+										<input
+											type="datetime-local"
+											step="1"
+											value={asrFrom}
+											onChange={(event) => setAsrFrom(event.target.value)}
+										/>
+									</label>
+									<label>
+										结束时间
+										<input
+											type="datetime-local"
+											step="1"
+											value={asrTo}
+											onChange={(event) => setAsrTo(event.target.value)}
+										/>
+									</label>
+									{detail.sources === "both" && (
 										<label>
-											开始时间
-											<input
-												type="datetime-local"
-												step="1"
-												value={asrFrom}
-												onChange={(event) => setAsrFrom(event.target.value)}
-											/>
+											声音来源
+											<select
+												value={asrSources}
+												onChange={(event) =>
+													setAsrSources(event.target.value as Sources)
+												}
+											>
+												<option value="both">双路声音</option>
+												<option value="microphone">麦克风</option>
+												<option value="system">电脑声音</option>
+											</select>
 										</label>
-										<label>
-											结束时间
-											<input
-												type="datetime-local"
-												step="1"
-												value={asrTo}
-												onChange={(event) => setAsrTo(event.target.value)}
-											/>
-										</label>
-										{detail.sources === "both" && (
-											<label>
-												声音来源
-												<select
-													value={asrSources}
-													onChange={(event) =>
-														setAsrSources(event.target.value as Sources)
-													}
-												>
-													<option value="both">双路声音</option>
-													<option value="microphone">麦克风</option>
-													<option value="system">电脑声音</option>
-												</select>
-											</label>
-										)}
-									</div>
-								)}
-							{!detail.id &&
-								!detail.manual_range_id &&
-								detail.processing_state !== "moment_only" && (
-									<Button
-										type="button"
-										tone="secondary"
-										onClick={() => void transcribe()}
-										disabled={busy}
-									>
-										{manualStatus || detail.precise_segments.length > 0
-											? "重新精转"
-											: "开始精转"}
-									</Button>
-								)}
+									)}
+								</div>
+							)}
+							{!detail.id && !detail.manual_range_id && hasAudio && (
+								<Button
+									type="button"
+									tone="secondary"
+									onClick={() => void transcribe()}
+									disabled={busy}
+								>
+									{manualStatus || detail.precise_segments.length > 0
+										? "重新精转"
+										: "开始精转"}
+								</Button>
+							)}
 						</TabPanel>
 						{canRunStrategy &&
 							workflowTabs.tabs.map((strategy) => {
@@ -1999,12 +2288,16 @@ export function DetailDrawer({
 								);
 							})}
 					</div>
-					<aside className="notes-panel">
+					<aside className="notes-panel" ref={notesPanel}>
 						<div className="notes-heading">
 							<h3>现场记录</h3>
 							{momentsReady && <span>{moments.length} 条</span>}
 						</div>
-						<p className="notes-hint">点击时间回听，点击截图查看画面</p>
+						<p className="notes-hint">
+							{hasAudio
+								? "点击时间回听，点击截图查看画面"
+								: "点击时间定位，点击截图查看画面"}
+						</p>
 						{momentsError && (
 							<LoadError
 								message={`现场记录读取失败：${momentsError}`}
@@ -2028,7 +2321,9 @@ export function DetailDrawer({
 							<MomentList
 								moments={moments}
 								formatTime={(at) => wallClock(at, true, crossesDay)}
-								onPlay={playFrom}
+								onPlay={locateMoment}
+								hasAudio={hasAudio}
+								newNote={newNote}
 								onScreenshot={(id, trigger) => {
 									imageTrigger.current = trigger;
 									void showScreenshot(id);
@@ -2036,34 +2331,24 @@ export function DetailDrawer({
 								loadingImage={imageBusy}
 							/>
 						)}
-						<div className="note-composer">
-							<textarea
-								aria-label="写一条笔记"
-								placeholder="写一条笔记…"
-								value={note}
-								onChange={(event) => setNote(event.target.value)}
-							/>
-							<div className="note-composer-footer">
-								<span title="笔记关联到当前选择的回听位置">
-									笔记时间{" "}
-									{wallClock(
-										Math.max(
-											detail.started_ms,
-											Math.min(anchor, detail.ended_ms - 1),
-										),
-										true,
-										crossesDay,
-									)}
-								</span>
-								<button
-									type="button"
-									disabled={busy || !note.trim()}
-									onClick={() => void sendNote()}
-								>
-									保存笔记
-								</button>
-							</div>
-						</div>
+						<NoteComposer
+							item={detail}
+							playhead={playhead}
+							selected={selected}
+							ready={detailReady}
+							busy={busy}
+							generation={cleanupGeneration.current}
+							format={(at) =>
+								wallClock(
+									at,
+									true,
+									crossesDay || !sameLocalDay(detail.started_ms, at),
+								)
+							}
+							onSave={sendNote}
+							restore={draftKey}
+							onLocate={onLocate}
+						/>
 					</aside>
 				</div>
 			</section>
@@ -2125,7 +2410,10 @@ export function DetailDrawer({
 					eventId={eventId}
 					revision={detail.revision}
 					onClose={() => setStrategyOpen(false)}
-					onManage={() => onQueue("automation")}
+					onManage={() => {
+						leave();
+						onQueue("automation");
+					}}
 					onRun={(run) => {
 						focusNewStrategy.current = true;
 						workflowTabs.accept(run);
@@ -2138,7 +2426,10 @@ export function DetailDrawer({
 				<WorkflowTagEditor
 					item={detail}
 					onClose={() => setTagEditor(false)}
-					onManage={() => onQueue("labels")}
+					onManage={() => {
+						leave();
+						onQueue("labels");
+					}}
 					onSaved={() => {
 						setTagEditor(false);
 						void load(offset.current);

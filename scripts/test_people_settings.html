@@ -52,7 +52,7 @@ window.runRegression=async()=>{let n=0;const out=document.getElementById('result
  await click(button('删除人物'));check(document.querySelector('dialog').textContent.includes('历史转录'),'人物删除说明');await click(button('取消'));check(people.length===3,'人物取消不删除');
  await click(document.querySelector('.person-detail-heading button'));readFail=true;await click(document.querySelector('.people-list-row'));check(document.querySelector('[role="alert"]'),'加载错误显示');readFail=false;await click(button('重试'));check(document.querySelectorAll('.voice-sample-row').length===1,'加载重试');
  await click(document.querySelector('.person-detail-heading button'));await click([...document.querySelectorAll('.people-list-row')].find(b=>b.textContent.includes('林研究员')));await click(button('删除人物'));await click(button('确认删除'));check(people.length===2&&!document.querySelector('.person-profile'),'确认删除人物后返回列表');
- setView('settings');await wait(140);check(document.querySelectorAll('[role=switch]').length===4,'四项布尔设置使用标准开关');check(document.querySelectorAll('.segmented-options input[type=radio]').length===2,'入口互斥选项使用radio');check(!document.querySelector('input[type=password]'),'密钥仅在独立编辑流程显示');
+ setView('settings');await wait(140);check(document.querySelectorAll('[role=switch]').length===5,'五项布尔设置使用标准开关');check(document.querySelectorAll('.segmented-options input[type=radio]').length===2,'入口互斥选项使用radio');check(!document.querySelector('input[type=password]'),'密钥仅在独立编辑流程显示');
  out.textContent=`PASS · ${n} 项交互检查`;return {passed:n};
  }catch(e){out.textContent='FAIL · '+e.message;throw e}};
 document.getElementById('run').onclick=()=>void window.runRegression();

@@ -385,6 +385,28 @@ pub fn save_capture(
     })
 }
 
+fn image_queue(db: &Connection) -> Result<Option<(String, bool)>, String> {
+    let config: Option<(String, bool)> = db.query_row(
+        "SELECT q.model,q.paused FROM cloud_queues q JOIN cloud_credential_refs c USING(provider)
+         WHERE q.provider='llm' AND q.configured=1", [], |r| Ok((r.get(0)?,r.get(1)?)))
+        .optional().map_err(|e|e.to_string())?;
+    Ok(config)
+}
+
+// The pre-capture check and the write transaction both use the exact enqueue
+// predicate. A changed scope aborts before publishing any pending file.
+pub fn desktop_scope_matches(
+    db: &Connection,
+    scope: loppi_protocol::DesktopScreenshotScope,
+) -> Result<bool, String> {
+    let queue = image_queue(db)?;
+    Ok(scope
+        == loppi_protocol::DesktopScreenshotScope::for_queue(
+            queue.is_some(),
+            queue.is_some_and(|(_, paused)| paused),
+        ))
+}
+
 // Called only by the new capture transaction: configuration changes never backfill history.
 fn enqueue_image(
     db: &Connection,
@@ -392,10 +414,7 @@ fn enqueue_image(
     anchor: i64,
     now: i64,
 ) -> Result<Option<String>, String> {
-    let config: Option<(String, bool)> = db.query_row(
-        "SELECT q.model,q.paused FROM cloud_queues q JOIN cloud_credential_refs c USING(provider)
-         WHERE q.provider='llm' AND q.configured=1", [], |r| Ok((r.get(0)?,r.get(1)?)))
-        .optional().map_err(|e|e.to_string())?;
+    let config = image_queue(db)?;
     let Some((model, paused)) = config else {
         return Ok(None);
     };
@@ -642,6 +661,25 @@ mod tests {
                 output["transcript"].as_str()
             );
         }
+    }
+
+    #[test]
+    fn desktop_scope_is_rechecked_at_publication() {
+        use loppi_protocol::DesktopScreenshotScope::*;
+        let mut store = crate::Store::new(Connection::open_in_memory().unwrap()).unwrap();
+        assert!(desktop_scope_matches(&store.db, Local).unwrap());
+        configured(&store.db);
+        let tx = store.db.transaction().unwrap();
+        assert!(!desktop_scope_matches(&tx, Local).unwrap());
+        assert!(desktop_scope_matches(&tx, DeepseekOriginalV1).unwrap());
+        tx.execute("UPDATE cloud_queues SET paused=1 WHERE provider='llm'", [])
+            .unwrap();
+        assert!(!desktop_scope_matches(&tx, DeepseekOriginalV1).unwrap());
+        assert!(desktop_scope_matches(&tx, DeepseekOriginalPausedV1).unwrap());
+        tx.execute("DELETE FROM cloud_credential_refs WHERE provider='llm'", [])
+            .unwrap();
+        assert!(!desktop_scope_matches(&tx, DeepseekOriginalPausedV1).unwrap());
+        assert!(desktop_scope_matches(&tx, Local).unwrap());
     }
 
     #[test]

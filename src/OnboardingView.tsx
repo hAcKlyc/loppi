@@ -3,7 +3,7 @@ import { useCallback, useRef, useState } from "react";
 import { type CloudQueue, type ServiceState, userError } from "./api";
 import wordmark from "./assets/brand/wordmark.svg";
 import { CloudKeyInput } from "./CloudKeyInput";
-import { Button } from "./Controls";
+import { Button, Modal } from "./Controls";
 import { LoadBoundary } from "./LoadingState";
 import { desktopPlatform } from "./platform";
 import { ModelPreparation, SourcePreparation } from "./SetupGroups";
@@ -36,19 +36,26 @@ export function OnboardingView({
 	const [sourceBusy, setSourceBusy] = useState(false);
 	const [llmBusy, setLlmBusy] = useState(false);
 	const [asrBusy, setAsrBusy] = useState(false);
+	const [llmDirty, setLlmDirty] = useState(false);
+	const [asrDirty, setAsrDirty] = useState(false);
+	const [discarding, setDiscarding] = useState(false);
+	const dirty = llmDirty || asrDirty;
+	const keepEditing = useRef<HTMLButtonElement>(null);
 	const llmActivity = useCallback((value: boolean) => setLlmBusy(value), []);
 	const asrActivity = useCallback((value: boolean) => setAsrBusy(value), []);
 	const blocker = sourceBusy
 		? "请等待声音来源操作完成"
 		: llmBusy || asrBusy
 			? "请等待或确认云服务验证结果"
-			: setupBlocker(
-					state,
-					models,
-					privacy,
-					queues,
-					Object.values(errors).find(Boolean),
-				);
+			: dirty
+				? "请验证并保存密钥，或放弃未提交的更改"
+				: setupBlocker(
+						state,
+						models,
+						privacy,
+						queues,
+						Object.values(errors).find(Boolean),
+					);
 	const finish = async () => {
 		if (active.current || blocker) return;
 		active.current = true;
@@ -121,6 +128,9 @@ export function OnboardingView({
 								rows={2}
 								compact
 							>
+								<p className="setup-cloud-notice">
+									验证会向服务商发送测试文字或合成音频。验证和实际使用都可能产生费用。
+								</p>
 								{(["llm", "asr"] as const).map((provider) => (
 									<div className="setup-cloud" key={provider}>
 										<div className="setup-cloud-label">
@@ -140,9 +150,15 @@ export function OnboardingView({
 										>
 											获取密钥
 										</button>
+										<p className="setup-cloud-scope">
+											{provider === "llm"
+												? "DeepSeek 接收事件文字、时间、来源和主动保存的新截图原图。"
+												: "火山引擎接收需要精转的音频。"}
+										</p>
 										<CloudKeyInput
 											compact
 											provider={provider}
+											onDirty={provider === "llm" ? setLlmDirty : setAsrDirty}
 											configured={
 												queues.find((q) => q.provider === provider)?.configured
 											}
@@ -154,14 +170,8 @@ export function OnboardingView({
 									</div>
 								))}
 								<details className="setup-help setup-disclosure">
-									<summary>云端处理 · 按量付费</summary>
-									<p>
-										DeepSeek
-										接收文字、时间与来源信息，以及主动保存的新截图原图；火山引擎接收待准确转录的音频。声纹与人物库不会因此外发。
-									</p>
-									<p>
-										密钥保存在本机安全存储中。验证和使用可能产生服务商费用。
-									</p>
+									<summary>密钥与本机资料</summary>
+									<p>密钥保存在本机安全存储中。声纹与人物库不会因此外发。</p>
 								</details>
 							</LoadBoundary>
 						</div>
@@ -177,7 +187,7 @@ export function OnboardingView({
 						type="button"
 						className="setup-text-button setup-later"
 						disabled={busy || sourceBusy}
-						onClick={onLater}
+						onClick={() => (dirty ? setDiscarding(true) : onLater())}
 					>
 						稍后
 					</button>
@@ -204,6 +214,29 @@ export function OnboardingView({
 					</div>
 				</footer>
 			</div>
+			{discarding && (
+				<Modal
+					title="放弃未保存的密钥？"
+					initialFocusRef={keepEditing}
+					onClose={() => setDiscarding(false)}
+				>
+					<p>
+						仅放弃尚未提交的输入。已保存的配置仍然有效，已发出的验证请求不会被撤回。
+					</p>
+					<div className="modal-actions">
+						<Button tone="quiet" onClick={onLater}>
+							放弃并稍后设置
+						</Button>
+						<Button
+							ref={keepEditing}
+							tone="primary"
+							onClick={() => setDiscarding(false)}
+						>
+							继续编辑
+						</Button>
+					</div>
+				</Modal>
+			)}
 		</main>
 	);
 }

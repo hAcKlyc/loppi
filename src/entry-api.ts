@@ -32,11 +32,18 @@ export interface EntryGeometry {
 }
 export type EntryView = "collapsed" | "panel" | "comment";
 export type EntryKind = "mark" | "comment" | "screenshot" | "control";
+export type ScreenshotScope =
+	| "local"
+	| "deepseek_original_v1"
+	| "deepseek_original_paused_v1";
 export interface EntryAction {
 	id: string;
 	kind: EntryKind;
 	anchor_ms: number;
 	text: string | null;
+	screenshot_scope?: ScreenshotScope;
+	screenshot_confirmation?: ScreenshotScope;
+	control?: EntrySnapshot["control"];
 }
 export interface EntryResult {
 	outcome: "confirmed" | "rejected" | "uncertain";
@@ -60,21 +67,36 @@ export class EntryRequests {
 		kind: EntryKind,
 		anchor: number,
 		text: string | null,
+		options?: Pick<
+			EntryAction,
+			"screenshot_scope" | "screenshot_confirmation" | "control"
+		>,
 	): Promise<EntryResult> {
 		let slot = this.slots.get(kind);
 		if (slot?.busy) throw new Error("操作正在处理，请稍候");
+		const checkScreenshot = !!slot && kind === "screenshot";
 		if (!slot) {
 			slot = {
-				action: { id: crypto.randomUUID(), kind, anchor_ms: anchor, text },
+				action: {
+					id: crypto.randomUUID(),
+					kind,
+					anchor_ms: anchor,
+					text,
+					...options,
+				},
 				busy: false,
 			};
 			this.slots.set(kind, slot);
 		}
 		slot.busy = true;
 		try {
-			const result = await invoke<EntryResult>("entry_action", {
-				action: slot.action,
-			});
+			// Looking up a lost reply must not take another screenshot if the
+			// initial dispatch never reached the host, or Core timed out.
+			const result = checkScreenshot
+				? await invoke<EntryResult>("entry_screenshot_result", {
+						id: slot.action.id,
+					})
+				: await invoke<EntryResult>("entry_action", { action: slot.action });
 			if (result.outcome !== "uncertain") this.slots.delete(kind);
 			return result;
 		} finally {

@@ -76,9 +76,9 @@ window.runRegression=async()=>{
  check(panel().querySelector('.speaker-picker-avatar').getBoundingClientRect().height<=20,'头像未缩小到文字行高');
  check(!panel().textContent.includes('设置人物身份')&&!panel().textContent.includes('人物姓名')&&!panel().textContent.includes('按当前说话人分组'),'冗余文案未移除');
  const optionNames=[...panel().querySelectorAll('.speaker-picker-option')].map(b=>b.textContent.trim());
- check(optionNames.findIndex(t=>t.includes('陈老师'))<optionNames.findIndex(t=>t.includes('新建人物'))&&optionNames.findIndex(t=>t.includes('新建人物'))<optionNames.findIndex(t=>t.includes('说话人 2')),'候选顺序错误');
+ check(optionNames.findIndex(t=>t.includes('陈老师'))<optionNames.findIndex(t=>t.includes('新建并指定人物'))&&optionNames.findIndex(t=>t.includes('新建并指定人物'))<optionNames.findIndex(t=>t.includes('说话人 2')),'候选顺序错误');
  check(optionNames.some(t=>t.includes('林同学')&&t.includes('待补充声纹')),'没有标记无样例人物');
- await choose('新建人物');check(document.activeElement===panel().querySelector('input[type=search]')&&button('确认').disabled,'新建入口未引导输入姓名');
+ await choose('新建并指定人物');check(document.activeElement===panel().querySelector('input[type=search]')&&button('确认').disabled,'新建入口未引导输入姓名');
  await input('无匹配人物');check(Math.abs(panel().getBoundingClientRect().top-geometry.top)<1&&panel().getBoundingClientRect().height===geometry.height,'搜索导致浮层跳动');
  await input('  周研究员  ');await choose('新建');panel().querySelectorAll('input[type=radio]')[0].click();await close();
  check(Math.abs(rows[2].getBoundingClientRect().top-rowTop)<1,'打开关闭导致正文位移');
@@ -121,7 +121,7 @@ window.runRegression=async()=>{
  const options=panel().querySelector('.speaker-picker-options');check(options.scrollHeight>options.clientHeight,'人物列表未独立滚动');
  check(panel().scrollWidth<=panel().clientWidth,'长名称撑出浮层');
  output.textContent=`PASS · ${count} 项检查`;window.regressionResult={ok:true,count};return window.regressionResult;
- } catch(error){output.textContent='FAIL · '+error.message;window.regressionResult={ok:false,error:error.message};throw error;}
+ } catch(error){output.textContent='FAIL · '+error.message+' '+(error.stack||'');window.regressionResult={ok:false,error:error.message};throw error;}
 };
 document.getElementById('run').onclick=()=>window.runRegression();
 </script></html>

@@ -446,10 +446,14 @@ pub fn initialize_process() -> io::Result<()> {
 }
 
 pub fn confirm_cleanup() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    let message = wide(
+    confirm_cleanup_summary(
         "将永久清除选中范围的录音、文字、笔记、截图和相关声纹样例。已经导出或发送给服务商的副本无法从这里撤回。",
-    );
+    )
+}
+
+pub fn confirm_cleanup_summary(prompt: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let message = wide(prompt);
     let title = wide("清除全部数据");
     unsafe {
         MessageBoxW(

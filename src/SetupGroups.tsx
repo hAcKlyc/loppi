@@ -320,7 +320,12 @@ export function SourcePreparation({
 							);
 						}
 						return (
-							<div className="setting-row" key={source}>
+							<div
+								className="setting-row"
+								key={source}
+								data-capture-target={source}
+								tabIndex={-1}
+							>
 								<div>
 									<div className="setting-heading">
 										<strong>{label}</strong>

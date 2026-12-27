@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from test_upgrade_lifecycle import wait_status
 
 ROOT = Path(__file__).resolve().parent.parent
 CORE = ROOT / 'target/debug/loppi-core'
@@ -25,14 +26,11 @@ with tempfile.TemporaryDirectory(prefix='loppi-test-owner-') as directory:
     pid = int(owner.stdout.readline())
     exited = False
     try:
-        for _ in range(200):
-            if (Path(directory)/'core.sock').exists():
-                break
-            if owner.poll() is not None:
-                raise AssertionError('test owner exited before Core readiness')
-            time.sleep(.025)
-        else:
-            raise AssertionError('disposable Core did not become ready')
+        # The socket is bound before migrations. Wait for this exact test
+        # instance to answer a real query before seeding its disposable DB.
+        version = json.loads(subprocess.check_output([CORE, '--build-info'], env=env))['protocol_version']
+        ready = wait_status(Path(directory), version)
+        assert ready['type'] == 'status' and owner.poll() is None, ready['type']
         with sqlite3.connect(Path(directory)/'loppi.sqlite') as db:
             for provider, account in [('llm','deepseek'),('asr','volcengine')]:
                 db.execute('UPDATE cloud_queues SET configured=1 WHERE provider=?',(provider,))

@@ -3,7 +3,8 @@
   Isolated visual fixture: real App and mockIPC, with no native/data/cloud access.
   Run the existing Vite server and open /scripts/test_design_scene.html?scene=…
   Scenes: timeline (the original three-event comparison), detail (long text),
-  recording (real ServiceState/live projection), empty, error, crossday.
+  recording (real ServiceState/live projection), empty, error, crossday,
+  raw, mixed, retained, late, offline, balance and blocked (P0 timeline and search regressions).
   error deliberately rejects every timeline request, including retries.
   #fixture-evidence exposes the selected scene and rendered state without adding
   a toolbar to screenshots. The parent agent owns browser/viewport verification.
@@ -48,7 +49,7 @@
       for (const sheet of document.styleSheets) activate(sheet.cssRules);
       document.documentElement.dataset.reducedFixture = 'true';
     }
-    const scenes = ['timeline', 'detail', 'recording', 'empty', 'error', 'crossday'];
+    const scenes = ['timeline', 'detail', 'recording', 'empty', 'error', 'crossday', 'raw', 'mixed', 'retained', 'late', 'offline', 'balance', 'blocked'];
     const requested = new URLSearchParams(location.search).get('scene') ?? 'timeline';
     const scene = scenes.includes(requested) ? requested : 'timeline';
     const showFixtureGaps = new URLSearchParams(location.search).has('gaps');
@@ -111,6 +112,19 @@
         title: event.title, summary: event.summary, sources: event.sources,
         started_ms: from + event.start * 3600000, ended_ms: from + event.end * 3600000,
       })).filter(item => !shortRecording || item.started_ms < fixedNow);
+      const raw = (item) => ({...item,id:null,title:null,summary:null,has_audio:true,processing_state:'raw_audio'});
+      if (scene === 'raw') return items.map(raw);
+      if (['mixed','retained','late','offline','balance','blocked'].includes(scene)) {
+        const text = {...raw(items[1]),processing_state:'unorganized',preview:{source:'microphone',text:'周三前确认交付日期。',is_precise:false}};
+        if (scene === 'mixed') return [items[0],text,raw(items[2]),{...raw(items[2]),sources:'system',started_ms:from+8*3600000,ended_ms:from+9*3600000}];
+        if (scene === 'offline') return [{...text,processing_state:'fit_retrying'}];
+        if (scene === 'balance') return [{...text,processing_state:'fit_failed'}];
+        if (scene === 'blocked') return [{...text,processing_state:'fit_credentials_unavailable'}];
+        return [
+          {...text, has_audio:false,audio_coverage:[{source:'microphone',duration_ms:text.ended_ms-text.started_ms,interval_count:1,reasons:['cleared_audio']}]},
+          {...raw(items[2]),processing_state:'moment_only',has_audio:false,has_moments:true,ended_ms:items[2].started_ms+1}
+        ];
+      }
       if (unorganizedHistory) for (const item of items) Object.assign(item, {
         id: null, title: null, summary: null, processing_state: 'unorganized',
         preview: { text: '已经留下的声音，等待整理。', source: 'microphone', is_precise: false },
@@ -196,7 +210,8 @@
     window.isTauri = true;
     mockIPC(async (command, args) => {
       requests.push({ command, type: args?.request?.type ?? null });
-      if (command === 'gui_ready') return null;
+      if (['gui_ready','set_draft_guard','update_status','check_update'].includes(command)) return null;
+      if (command === 'plugin:app|version') return '0.1.30';
       if (command === 'agent_access_info') {
         if (workspace === 'error') throw Error('模拟接入信息读取失败');
         if (workspace === 'loading') return new Promise(() => {});
@@ -229,6 +244,10 @@
         if (workspace === 'loading') return new Promise(() => {});
       }
       if (request.type === 'status') return response({ state });
+      if (request.type === 'search') return response({hits:fixtureItems.filter(i=>i.preview?.text.includes(request.query)).map(i=>({...i, item_id:'fixture-hit', ...i.preview}))});
+      if (request.type === 'draft_clears') return response({generation:0,ranges:[]});
+      if (request.type === 'workflow') return response({result:{ok:true,data:{runs:[],strategies:[],revision:1,config:{tags:[],strategies:[]}}}});
+      if (request.type === 'vocabulary') return response({result:{ok:true,data:{entries:[],settings:{llm:true,local_asr:true,cloud_asr:false}}}});
       if (request.type === 'calendar_days') return response({ days: scene === 'empty' ? [] : [day(19), day(20), day(21), day(22)] });
       if (request.type === 'calendar_adjacent') {
         const days = scene === 'empty' ? [] : [day(19), day(20), day(21), day(22)];
@@ -247,7 +266,8 @@
         const item = fixtureItems.find(item => request.event_id ? item.id === request.event_id : item.started_ms === request.started_ms) ?? fixtureItems[0];
         if (!item) throw Error('隔离样例没有对应事件');
         await wait(120);
-        const precise = segmentsFor(item);
+        const precise = ['raw_audio','moment_only'].includes(item.processing_state) ? [] :
+          item.preview?.text ? [{...segmentsFor(item)[0],text:item.preview.text}] : segmentsFor(item);
         return { type: 'event', id: 'design-fixture', event: {
           ...item, precise_segments: precise.slice(request.offset ?? 0, (request.offset ?? 0) + (request.limit ?? 100)), coarse_segments: [],
         } };
@@ -257,12 +277,21 @@
         name: person.display_name, anonymous: false, revision: 1,
       })) });
       if (request.type === 'moments') {
+        const point = fixtureItems.find(item=>item.processing_state==='moment_only');
+        if(point){
+          if (scene==='late' && requests.filter(r=>r.type==='moments').length===1) {
+            await wait(1800);
+            throw Error('仅模拟首次现场记录读取失败');
+          }
+          return response({moments:point.started_ms>=request.from_ms && point.started_ms<request.to_ms ?
+            [{id:'point',kind:'comment',anchor_ms:point.started_ms,created_ms:point.started_ms,text:'没有录音时写下的笔记。'}] : []});
+        }
         const item = fixtureItems.find(item => item.id !== null);
         const all = hasDetail && item ? momentsFor(item).filter(moment => moment.anchor_ms >= request.from_ms && moment.anchor_ms < request.to_ms) : [];
         return response({ moments: all.slice(request.offset ?? 0, (request.offset ?? 0) + (request.limit ?? 200)) });
       }
       if (request.type === 'people') return response({ people: workspace === 'empty' ? [] : people });
-      if (request.type === 'cloud_status') return response({ queues: ['llm', 'asr'].map(provider => ({ provider, configured: true, paused: false, pending: workspace === 'populated' && provider === 'llm' ? 1 : 0, processing: 0, failed: workspace === 'populated' && provider === 'asr' ? 1 : 0, blocked_reason: workspace === 'populated' && provider === 'llm' ? 'provider_http_402' : null })) });
+      if (request.type === 'cloud_status') return response({ queues: ['llm', 'asr'].map(provider => ({ provider, configured: true, paused: false, pending: workspace === 'populated' && provider === 'llm' ? 1 : 0, processing: 0, failed: workspace === 'populated' && provider === 'asr' ? 1 : 0, blocked_reason: (workspace === 'populated' || scene === 'balance') && provider === 'llm' ? 'provider_http_402' : null })) });
       if (request.type === 'models') return response({ state: { phase: 'ready', speaker_phase: 'ready', progress_percent: 100 } });
       if (request.type === 'cloud_tasks') return response({ tasks: workspace === 'populated' ? [
         {id:'task-failed',provider:'asr',target_kind:'event',target_id:'fixture-task',source:'microphone',started_ms:day(22)+9*3600000,ended_ms:day(22)+10*3600000,state:'failed',error_code:'provider_transport',manual:false},
@@ -303,7 +332,9 @@
       result.ready = hasDetail ? result.transcriptRows >= 10 && result.moments === 6
         : scene === 'recording' ? result.recording
         : scene === 'empty' ? !!result.empty
-        : scene === 'error' ? result.errors.length > 0 : result.cards === 3;
+        : scene === 'error' ? result.errors.length > 0
+        : ['offline','balance','blocked'].includes(scene) ? result.cards === 1 && document.querySelector('.event-card').textContent.includes('周三前确认交付日期。')
+        : result.cards === 3;
       evidence.dataset.ready = String(result.ready);
       evidence.dataset.scene = scene;
       evidence.textContent = JSON.stringify(result, null, 2);

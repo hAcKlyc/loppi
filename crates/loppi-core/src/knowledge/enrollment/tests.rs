@@ -1049,3 +1049,106 @@ fn long_scene_preparation_fits_the_background_read_budget() {
     assert!(confirmation < std::time::Duration::from_secs(1));
     assert!(preparation < std::time::Duration::from_secs(3));
 }
+#[test]
+fn batch_speech_checks_match_direct_checks_across_nested_and_touching_intervals() {
+    let (db, _, s) = fixture(&[
+        ("A", 0, 6000),
+        ("B", 1000, 1500),
+        ("C", 3000, 4500),
+        ("D", 6000, 7800),
+        ("D", 7900, 9700),
+    ]);
+    let mut index = SceneSpeech::new();
+    for row in &s {
+        let (_, start, end) = visible_segment(&db, row.id).unwrap().unwrap();
+        let direct = scene_has_other_segment(&db, None, row.id, None, start, end).unwrap();
+        assert_eq!(direct, start < 7000);
+        assert_eq!(
+            scene_has_other_segment(&db, Some(&mut index), row.id, None, start, end).unwrap(),
+            direct
+        );
+    }
+    assert_eq!(index.len(), 1);
+}
+
+#[test]
+fn composite_planning_keeps_the_maximum_eligible_gap_and_skips_isolated_speech() {
+    let (mut db, _, s) = fixture(&[("A", 0, 2999), ("A", 4499, 5000), ("A", 18000, 20000)]);
+    let p = person(&mut db);
+    let tx = db.transaction().unwrap();
+    bind_speaker(&tx, s[0].id, p, true, 71000).unwrap();
+    tx.commit().unwrap();
+    let plan = prepare_request(&db).unwrap().unwrap();
+    assert_eq!(plan.parts.len(), 3);
+    assert_eq!(plan.candidates.len(), 1);
+    let parts = &plan.candidates[0].0.parts;
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].segment_id, s[0].id);
+    assert_eq!(parts[1].segment_id, s[1].id);
+}
+
+#[test]
+fn dense_scene_preparation_does_not_rescan_every_earlier_utterance() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    fn work(size: i64) -> usize {
+        let utterances: Vec<_> = (0..size).map(|i| ("A", i * 100, i * 100 + 80)).collect();
+        let (mut db, _, s) = fixture(&utterances);
+        db.execute_batch(
+            "UPDATE precise_segments SET started_ms=1000+(started_ms-1000)*10,
+          ended_ms=1000+(ended_ms-1000)*10;
+          UPDATE named_events SET ended_ms=600000;
+          UPDATE cloud_tasks SET ended_ms=600000;
+          UPDATE event_asr_refs SET ended_ms=600000;",
+        )
+        .unwrap();
+        let p = person(&mut db);
+        let tx = db.transaction().unwrap();
+        bind_speaker(&tx, s[0].id, p, true, 71000).unwrap();
+        tx.commit().unwrap();
+        db.execute_batch("PRAGMA query_only=ON").unwrap();
+        // Count SQLite work rather than elapsed time on a shared CI machine.
+        let steps = Arc::new(AtomicUsize::new(0));
+        let n = Arc::clone(&steps);
+        db.progress_handler(
+            100,
+            Some(move || {
+                n.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+        let plan = prepare_request(&db).unwrap().unwrap();
+        assert_eq!(plan.parts.len(), size as usize);
+        assert_eq!(plan.candidates.len(), 12);
+        steps.load(Ordering::Relaxed)
+    }
+    let small = work(128);
+    let large = work(512);
+    assert!(
+        large < small * 6,
+        "four times the speech took {large} vs {small} progress ticks"
+    );
+}
+
+#[test]
+fn group_confirmation_keeps_only_visible_segments_once_across_shared_tasks() {
+    let (db, _, s) = fixture(&[("A", 0, 1500), ("A", 1800, 3000), ("A", 3500, 5500)]);
+    db.execute_batch(
+        "UPDATE event_asr_refs SET ended_ms=4000;
+        CREATE TEMP TABLE duplicate_event AS SELECT * FROM named_events;
+        UPDATE duplicate_event SET id='shared-event';
+        INSERT INTO named_events SELECT * FROM duplicate_event;
+        INSERT INTO event_asr_refs
+          SELECT 'shared-event',task_id,started_ms,ended_ms FROM event_asr_refs;",
+    )
+    .unwrap();
+    let selected = current_scope_segments(&db, s[0].id, true).unwrap();
+    assert_eq!(
+        selected.iter().map(|r| r.0).collect::<Vec<_>>(),
+        [s[0].id, s[1].id]
+    );
+    assert!(current_scope_segments(&db, s[2].id, true).is_err());
+}

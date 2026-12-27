@@ -1,6 +1,7 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { core, type Source, time } from "./api";
 import { Button } from "./Controls";
+import { onCleanup } from "./detail-drafts";
 
 export type TranscriptHit = {
 	item_id: string;
@@ -28,6 +29,30 @@ export function TimelineSearch({
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState("");
 	const version = useRef(0);
+
+	useLayoutEffect(
+		() =>
+			onCleanup((ranges) => {
+				// The index returns whole sentences, including those crossing midnight.
+				// Invalidate in-flight reads too, as their endpoints are still unknown.
+				const affected = ranges.some(
+					(r) =>
+						(r.from_ms < to && r.to_ms > from) ||
+						results?.some(
+							(hit) => hit.started_ms < r.to_ms && hit.ended_ms > r.from_ms,
+						),
+				);
+				if (!affected && !busy) return;
+				version.current++;
+				setBusy(false);
+				if (!affected) return;
+				setResults(null);
+				setSearched("");
+				setMore(false);
+				setError("");
+			}),
+		[from, to, busy, results],
+	);
 
 	async function search(query: string, offset: number) {
 		const request = ++version.current;
@@ -94,7 +119,7 @@ export function TimelineSearch({
 			</form>
 			{error && <p role="alert">{error}</p>}
 			{busy && <p role="status">正在搜索…</p>}
-			{results?.length === 0 && <p role="status">当天没有匹配的记录</p>}
+			{results?.length === 0 && <p role="status">未找到相关记录</p>}
 			{results && results.length > 0 && (
 				<ul>
 					{results.map((hit) => (
