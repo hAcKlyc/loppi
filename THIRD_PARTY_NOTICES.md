@@ -4,8 +4,9 @@ loppi 自有代码、文档和图像采用根目录 [Apache License 2.0](LICENSE
 
 ## 应用依赖
 
-[组件清单](licenses/component-inventory.json)按当前 `Cargo.lock` 与 `package-lock.json` 记录精确版本、声明许可、来源和许可文本哈希。清单包含 **571 个第三方 Cargo 包**（含构建、测试与其他平台依赖）及 **108 个前端生产依赖**，用于来源与许可追踪，不是某个平台二进制实际链接内容的 SBOM。其余 **19 个更新器相关 Cargo 包**见[更新器依赖声明](licenses/updater-third-party.txt)，其版本和源码校验和由 Cargo 锁文件固定。
+[组件清单](licenses/component-inventory.json)按当前 `Cargo.lock` 与 `package-lock.json` 记录精确版本、声明许可、来源和许可文本哈希。清单包含 **539 个第三方 Cargo 包**（含构建、测试与其他平台依赖）及 **108 个前端生产依赖**，用于来源与许可追踪，不是某个平台二进制实际链接内容的 SBOM。其余 **19 个更新器相关 Cargo 包**见[更新器依赖声明](licenses/updater-third-party.txt)，其版本和源码校验和由 Cargo 锁文件固定。
 
+- Windows 单实例插件使用 [tauri-plugin-single-instance 2.5.5 的 Windows 子集](vendor/tauri-plugin-single-instance/README.md)。Rust 源文件及许可保留上游原文，项目单独维护平台依赖清单。
 - [前端许可原文](licenses/frontend-third-party.txt)：React、Tauri JS API、Markdown 及其生产依赖的版权与许可声明。
 - [Rust 包内许可原文](licenses/rust-third-party.txt)及[上游补充声明](licenses/rust-upstream-notices.txt)：保留 crate 自带文本，缺少独立许可文件的包补充其固定源码提交中的声明或明确的标准许可文本。
 - [MPL 2.0](licenses/MPL-2.0.txt)：适用于清单中相应组件。每个 Cargo 组件的完整源码可从清单的固定版本 `.crate` 链接获取，并以 Cargo 锁文件校验和核对；保留上游源文件声明，修改相关文件时继续履行其许可义务。

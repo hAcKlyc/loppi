@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/loppi-protocol", "crates/loppi-core", "crates/loppi-cli", "crates/loppi-worker", "src-tauri"]
+exclude = ["vendor/tauri-plugin-single-instance"]
 resolver = "2"
 
 [workspace.package]
