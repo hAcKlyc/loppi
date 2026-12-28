@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { emit, listen } from "@tauri-apps/api/event";
+import { emit } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { userError } from "./api";
@@ -16,7 +16,6 @@ import {
 	entryAppearance,
 	getEntrySnapshot,
 	type ScreenshotScope,
-	topRabbitMotion,
 } from "./entry-api";
 import { desktopPlatform } from "./platform";
 import { Rabbit } from "./Rabbit";
@@ -102,15 +101,22 @@ export function FloatingWidget() {
 	const composing = useRef(false);
 	const requests = useRef(new EntryRequests());
 	const active = useRef(new Set<EntryKind>());
-	const [busy, setBusy] = useState<Partial<Record<EntryKind, boolean>>>({});
-	const [uncertain, setUncertain] = useState<
-		Partial<Record<EntryKind, boolean>>
-	>({});
+	const [localBusy, setBusy] = useState<Partial<Record<EntryKind, boolean>>>(
+		{},
+	);
+
+	const busy = { ...localBusy };
+	const uncertain: Partial<Record<EntryKind, boolean>> = {};
+	for (const kind of ["control", "mark", "screenshot", "comment"] as const) {
+		busy[kind] ||= requests.current.isBusy(kind);
+		uncertain[kind] = !busy[kind] && requests.current.isUncertain(kind);
+	}
 	const [feedback, setFeedback] = useState("");
 	const [disclosure, setDisclosure] = useState<Disclosure | null>(null);
 	const shotSerial = useRef(0);
 	const checkingShot = useRef(false);
 	const cancelShot = useRef<HTMLButtonElement>(null);
+	const disclosureFocus = useRef(false);
 	const afterCollapse = useRef<null | {
 		mode: EntrySnapshot["mode"];
 		capture: () => void;
@@ -123,20 +129,13 @@ export function FloatingWidget() {
 	} | null>(null);
 	const [nativeVisible, setNativeVisible] = useState(true);
 	const actionSerial = useRef(0);
-	const pointerInside = useRef(false);
-	const focusInside = useRef(false);
-	const keyboardExpand = useRef(false);
 	const commentFocusIntent = useRef<number | "new" | null>(null);
-	const inhibit = useRef(false);
-	const dragging = useRef(false);
-	const rabbitButton = useRef<HTMLButtonElement>(null);
-	const collapseTimer = useRef<number | undefined>(undefined);
 	const layoutQueue = useRef(Promise.resolve());
 	const generation = useRef(0);
 	const mounted = useRef(false);
 	const [ready, setReady] = useState(false);
 	const restoreFocus = useRef(true);
-	const lastMode = useRef(snapshot.mode);
+
 	const notice = useRef(0);
 	const focusComment = useCallback((intent: number) => {
 		if (
@@ -159,14 +158,15 @@ export function FloatingWidget() {
 			setAction({ name, id: ++actionSerial.current }),
 		[],
 	);
-	const collapse = useCallback((restore = true, suppress = false) => {
-		window.clearTimeout(collapseTimer.current);
+	const collapse = useCallback((restore = true) => {
+		composing.current = false;
+		disclosureFocus.current = false;
 		shotSerial.current++;
 		checkingShot.current = false;
 		setDisclosure(null);
 		afterCollapse.current = null;
 		restoreFocus.current = restore;
-		if (suppress && viewRef.current !== "collapsed") inhibit.current = true;
+
 		generation.current++;
 		if (
 			!draftRef.current.trim() &&
@@ -175,28 +175,21 @@ export function FloatingWidget() {
 		)
 			anchor.current = null;
 		const focused = document.activeElement;
-		if (focused instanceof HTMLElement) focused.blur();
-		focusInside.current = false;
-		keyboardExpand.current = false;
+		if (
+			focused instanceof HTMLElement &&
+			!focused.classList.contains("entry-rabbit")
+		)
+			focused.blur();
+
 		commentFocusIntent.current = null;
 		viewRef.current = "collapsed";
 		setPanelReady(false);
 		setView("collapsed");
 	}, []);
 	const openPanel = useCallback(
-		(explicit = false) => {
-			window.clearTimeout(collapseTimer.current);
-			if (
-				dragging.current ||
-				afterCollapse.current ||
-				viewRef.current !== "collapsed"
-			)
-				return;
-			if (explicit) inhibit.current = false;
-			if (inhibit.current) return;
-			keyboardExpand.current = focusInside.current;
+		(opened: number) => {
 			if (snapshotRef.current.mode === "top") {
-				anchor.current ??= Date.now();
+				anchor.current ??= opened;
 				commentFocusIntent.current = "new";
 			}
 			viewRef.current = "panel";
@@ -206,21 +199,6 @@ export function FloatingWidget() {
 		},
 		[respond],
 	);
-	const leave = useCallback(() => {
-		pointerInside.current = false;
-
-		window.clearTimeout(collapseTimer.current);
-		collapseTimer.current = window.setTimeout(() => {
-			if (
-				!pointerInside.current &&
-				!focusInside.current &&
-				!keyboardExpand.current &&
-				viewRef.current === "panel" &&
-				!dragging.current
-			)
-				collapse(false);
-		}, 200);
-	}, [collapse]);
 	useEffect(() => {
 		mounted.current = true;
 		document.body.classList.add("floating-body");
@@ -228,11 +206,19 @@ export function FloatingWidget() {
 		const accept = (next: EntrySnapshot) => {
 			if (disposed) return;
 			if (next.sequence < snapshotRef.current.sequence) return;
-			if (lastMode.current !== next.mode) {
-				lastMode.current = next.mode;
-				collapse(true, true);
-			}
+			const previous = snapshotRef.current;
+			const session = next.session;
 			snapshotRef.current = next;
+			if (session) requests.current.sync(session);
+			if (
+				previous.mode !== next.mode ||
+				previous.session?.epoch !== session?.epoch ||
+				previous.session?.enabled !== session?.enabled
+			) {
+				collapse(false);
+				if (session?.enabled && session.opened_ms !== null)
+					openPanel(session.opened_ms);
+			}
 			setSnapshot(next);
 			setReady(true);
 			if (next.notice && next.notice.id !== notice.current) {
@@ -240,11 +226,17 @@ export function FloatingWidget() {
 				showFeedback(next.notice.message);
 			}
 		};
+		// Global Tauri listeners also receive events addressed to sibling windows.
+		// Subscribe to this label so each window gets only its own projection.
+		const surface = getCurrentWindow();
 		const subscriptions = [
-			listen<EntrySnapshot>("loppi-entry-snapshot", (event) =>
+			surface.listen<string>("loppi-entry-feedback", ({ payload }) => {
+				if (!disposed) showFeedback(payload);
+			}),
+			surface.listen<EntrySnapshot>("loppi-entry-snapshot", (event) =>
 				accept(event.payload),
 			),
-			listen<{
+			surface.listen<{
 				kind: number;
 				value: number;
 				generation: number;
@@ -252,34 +244,16 @@ export function FloatingWidget() {
 				error?: string | null;
 			}>("loppi-entry-native", ({ payload }) => {
 				if (disposed) return;
-				if (payload.kind === 1) {
-					if (payload.value) {
-						pointerInside.current = true;
-						openPanel();
-					} else leave();
-				} else if (payload.kind === 2) collapse(false, true);
-				else if (payload.kind === 3) {
-					collapse(false, true);
+				if (payload.kind === 3 || payload.kind === 5) {
 					if (payload.geometry) setGeometry(payload.geometry);
-				} else if (payload.kind === 7) {
-					inhibit.current = false;
-				} else if (payload.kind === 5) {
-					dragging.current = !!payload.value;
-					if (payload.value) collapse(false, true);
 					if (payload.error) showFeedback(userError(payload.error));
-					if (payload.geometry) setGeometry(payload.geometry);
-				} else if (payload.kind === 10) rabbitButton.current?.click();
-				else if (payload.kind === 6) setNativeVisible(!!payload.value);
-				else if (
-					payload.kind === 8 &&
-					payload.generation === generation.current &&
-					viewRef.current === "panel" &&
-					snapshotRef.current.mode === "top"
-				) {
-					if (payload.geometry) setGeometry(payload.geometry);
-					setPanelReady(true);
-				} else if (payload.kind === 9 && payload.value)
-					focusComment(payload.generation);
+				} else if (payload.kind === 6) setNativeVisible(!!payload.value);
+				else if (payload.kind === 9 && payload.value) {
+					if (cancelShot.current && payload.generation === generation.current) {
+						disclosureFocus.current = true;
+						cancelShot.current.focus();
+					} else focusComment(payload.generation);
+				}
 			}),
 		];
 		void Promise.all(subscriptions)
@@ -294,11 +268,33 @@ export function FloatingWidget() {
 			generation.current++;
 			for (const subscription of subscriptions)
 				void subscription.then((unlisten) => unlisten());
-			window.clearTimeout(collapseTimer.current);
+
 			window.clearTimeout(feedbackTimer.current);
 			document.body.classList.remove("floating-body");
 		};
-	}, [collapse, leave, openPanel, showFeedback, focusComment]);
+	}, [collapse, openPanel, showFeedback, focusComment]);
+	// A disclosure can replace its focused button during a scope recheck.
+	// Handle Escape on this document only, including when focus falls to body.
+	useEffect(() => {
+		const handleEscape = (event: KeyboardEvent) => {
+			if (
+				viewRef.current === "collapsed" ||
+				event.defaultPrevented ||
+				event.key !== "Escape" ||
+				composing.current ||
+				event.isComposing ||
+				event.keyCode === 229
+			)
+				return;
+			event.preventDefault();
+			collapse();
+		};
+		window.addEventListener("keydown", handleEscape);
+		return () => window.removeEventListener("keydown", handleEscape);
+	}, [collapse]);
+	useEffect(() => {
+		if (disclosure && disclosureFocus.current) cancelShot.current?.focus();
+	}, [disclosure]);
 	const showingDisclosure = disclosure !== null;
 	const hasFeedback = !!feedback && !showingDisclosure;
 	const status = captureStatusView(snapshot);
@@ -318,8 +314,10 @@ export function FloatingWidget() {
 		return () => window.clearInterval(timer);
 	}, [view, hasPlan]);
 	const mode = snapshot.mode;
+	const epoch = snapshot.session?.epoch ?? 0;
+	const enabled = snapshot.session?.enabled ?? false;
 	useEffect(() => {
-		if (!ready) return;
+		if (!ready || !enabled) return;
 		const token = ++generation.current;
 		const desired = view;
 		if (
@@ -336,21 +334,13 @@ export function FloatingWidget() {
 					mode !== snapshotRef.current.mode
 				)
 					return;
-				if (
-					desired === "collapsed" ||
-					(mode === "floating" && !showingDisclosure)
-				)
-					await invoke("entry_focus", {
-						acquire: false,
-						restore: restoreFocus.current,
-						generation: token,
-					});
 				const next = await invoke<EntryGeometry | null>("entry_layout", {
 					view: showingDisclosure ? "disclosure" : desired,
 					generation: token,
 					feedback: hasFeedback,
 					detail: hasDetail,
-					suppress: inhibit.current,
+					epoch,
+					restore: restoreFocus.current,
 				});
 				if (
 					!mounted.current ||
@@ -363,13 +353,16 @@ export function FloatingWidget() {
 					return;
 				}
 				setGeometry(next);
+				if (desired === "panel" && !showingDisclosure) setPanelReady(true);
 				if (showingDisclosure) {
-					await invoke("entry_focus", {
-						acquire: true,
-						restore: false,
+					const confirmed = await invoke<boolean>("entry_focus", {
+						epoch,
 						generation: token,
 					});
-					if (token === generation.current) cancelShot.current?.focus();
+					if (confirmed && token === generation.current) {
+						disclosureFocus.current = true;
+						cancelShot.current?.focus();
+					}
 				} else if (
 					desired === "collapsed" &&
 					afterCollapse.current?.mode === mode
@@ -386,6 +379,8 @@ export function FloatingWidget() {
 			});
 	}, [
 		ready,
+		enabled,
+		epoch,
 		view,
 		mode,
 		hasDetail,
@@ -405,8 +400,7 @@ export function FloatingWidget() {
 		)
 			return;
 		void invoke<boolean>("entry_focus", {
-			acquire: true,
-			restore: false,
+			epoch,
 			generation: intent,
 		})
 			.then((acquired) => {
@@ -415,15 +409,23 @@ export function FloatingWidget() {
 			.catch((error) => {
 				if (mounted.current) showFeedback(userError(error));
 			});
-	}, [panelReady, view, mode, focusComment, showFeedback]);
+	}, [panelReady, view, mode, epoch, focusComment, showFeedback]);
 
+	const actionFeedback = (text: string) => {
+		void invoke("entry_feedback", { text }).catch(() => showFeedback(text));
+	};
 	const perform = async (
 		kind: EntryKind,
 		scope?: ScreenshotScope,
 		trigger?: number,
 		confirmation?: ScreenshotScope,
 	) => {
-		if (active.current.has(kind) || requests.current.isBusy(kind)) return;
+		if (
+			epoch !== snapshotRef.current.session?.epoch ||
+			active.current.has(kind) ||
+			requests.current.isBusy(kind)
+		)
+			return;
 		if (
 			kind === "comment" &&
 			!requests.current.isUncertain(kind) &&
@@ -436,12 +438,7 @@ export function FloatingWidget() {
 			kind === "comment"
 				? (anchor.current ?? Date.now())
 				: (trigger ?? Date.now());
-		if (
-			snapshotRef.current.mode === "top" &&
-			kind !== "control" &&
-			viewRef.current !== "collapsed"
-		)
-			collapse(true, true);
+		if (kind !== "control" && viewRef.current !== "collapsed") collapse();
 		setBusy((current) => ({ ...current, [kind]: true }));
 		try {
 			if (kind === "screenshot" && !requests.current.isUncertain(kind)) {
@@ -451,7 +448,7 @@ export function FloatingWidget() {
 				if (privacy.screen_and_system_audio !== 1) {
 					const granted = await invoke<number>("request_screenshot_permission");
 					if (granted !== 1) {
-						showFeedback(
+						actionFeedback(
 							desktopPlatform() === "windows"
 								? "当前桌面无法截图，请解锁 Windows 并保持桌面可见后重试"
 								: "截屏暂不可用，请检查屏幕访问设置后重试",
@@ -460,6 +457,7 @@ export function FloatingWidget() {
 					}
 				}
 			}
+			if (snapshotRef.current.session?.epoch !== epoch) return;
 			const result = await requests.current.send(
 				kind,
 				savedAnchor,
@@ -467,22 +465,24 @@ export function FloatingWidget() {
 				kind === "screenshot"
 					? { screenshot_scope: scope, screenshot_confirmation: confirmation }
 					: kind === "control"
-						? { control: snapshotRef.current.control }
+						? {
+								control: snapshot.control,
+								expected_revision: snapshot.state?.revision,
+							}
 						: undefined,
 			);
-			setUncertain((current) => ({
-				...current,
-				[kind]: result.outcome === "uncertain",
-			}));
 			if (result.outcome === "confirmed") {
 				if (kind === "comment") {
 					setDraft("");
 					draftRef.current = "";
-					anchor.current = null;
+					anchor.current =
+						viewRef.current === "panel"
+							? (snapshotRef.current.session?.opened_ms ?? null)
+							: null;
 				}
 				if (kind !== "control") {
 					respond("nod");
-					showFeedback(
+					actionFeedback(
 						kind === "mark"
 							? "已标记重点"
 							: kind === "screenshot"
@@ -491,7 +491,7 @@ export function FloatingWidget() {
 					);
 				}
 			} else
-				showFeedback(
+				actionFeedback(
 					result.outcome === "uncertain"
 						? kind === "control" && control === "pause"
 							? "正在核对暂停结果"
@@ -499,11 +499,7 @@ export function FloatingWidget() {
 						: userError(result.message ?? "保存未完成，请重试"),
 				);
 		} catch (error) {
-			setUncertain((current) => ({
-				...current,
-				[kind]: requests.current.isUncertain(kind),
-			}));
-			showFeedback(userError(error));
+			actionFeedback(userError(error));
 		} finally {
 			active.current.delete(kind);
 			setBusy((current) => ({ ...current, [kind]: false }));
@@ -563,7 +559,7 @@ export function FloatingWidget() {
 			}
 			// The native entry window is also excluded from capture. Release
 			// focus and await the compact layout before starting any capture.
-			collapse(true, true);
+			collapse();
 			afterCollapse.current = {
 				mode: snapshotRef.current.mode,
 				// Bind the explicit approval only to this matching capture. The
@@ -586,15 +582,18 @@ export function FloatingWidget() {
 	};
 	const openComment = async () => {
 		if (snapshotRef.current.mode === "floating") {
+			const anchor_ms = Date.now();
+			collapse(false);
 			try {
 				await invoke("show_main");
-				await emit("loppi-open-comment", { anchor_ms: Date.now() });
+				await emit("loppi-open-comment", { anchor_ms });
 			} catch (error) {
 				showFeedback(userError(error));
 			}
 		}
 	};
 	const openSettings = async (target?: CaptureTarget) => {
+		collapse(false);
 		try {
 			await invoke("show_main");
 			await emit("loppi-open-settings", target ?? null);
@@ -622,6 +621,7 @@ export function FloatingWidget() {
 			{status.plan ? (
 				<>
 					<span>
+						{status.label} ·{" "}
 						{status.plan.when ? (
 							<>
 								下次自动开录 <b>{status.plan.when}</b>
@@ -685,19 +685,30 @@ export function FloatingWidget() {
 		<ScreenshotDisclosure
 			state={disclosure}
 			cancelRef={cancelShot}
-			cancel={() => collapse(true, true)}
+			cancel={() => collapse()}
 			proceed={(scope) => void requestScreenshot(scope)}
 		/>
 	);
 	const isTop = snapshot.mode === "top";
 	const expanded = view !== "collapsed";
+	const mark = (
+		<button
+			className="entry-mark"
+			type="button"
+			disabled={!!busy.mark}
+			onClick={() => void perform("mark")}
+		>
+			<Glyph kind="mark" />
+			<span>{uncertain.mark ? "核对重点" : "重点"}</span>
+		</button>
+	);
 	const rabbitSize = 52;
 	const pendingComment = !!busy.comment || !!uncertain.comment;
 	const rabbit = (
 		<Rabbit
 			state={entryAppearance(snapshot)}
 			action={action}
-			visible={nativeVisible}
+			visible={enabled && nativeVisible && (!isTop || expanded)}
 		/>
 	);
 	return (
@@ -707,46 +718,18 @@ export function FloatingWidget() {
 			data-platform={desktopPlatform()}
 			className={`entry-root ${isTop ? "entry-top" : "entry-floating"}`}
 			data-menu-down={geometry.menu_y > 8}
+			data-rabbit-right={geometry.rabbit_x > geometry.width / 2}
 			data-detail={hasDetail}
 			data-disclosure={showingDisclosure}
 			style={
 				{
 					"--entry-band": `${geometry.band}px`,
-					...(isTop
-						? topRabbitMotion(
-								geometry.top_band,
-								geometry.top_shift,
-								hasFeedback,
-							)
-						: {
-								"--entry-rabbit-x": `${geometry.rabbit_x}px`,
-								"--entry-rabbit-y": `${geometry.rabbit_y}px`,
-								"--entry-menu-y": `${geometry.menu_y}px`,
-								"--entry-detail-x": `${geometry.rabbit_x < 34 ? geometry.width - 31 : 8}px`,
-								"--entry-detail-y": `${geometry.rabbit_y + 19}px`,
-							}),
+					"--entry-rabbit-size": "96px",
+					"--entry-rabbit-x": `${geometry.rabbit_x}px`,
+					"--entry-rabbit-y": `${geometry.rabbit_y}px`,
+					"--entry-menu-y": `${geometry.menu_y}px`,
 				} as React.CSSProperties & Record<`--${string}`, string>
 			}
-			onFocusCapture={() => {
-				focusInside.current = true;
-				openPanel(true);
-			}}
-			onBlurCapture={(event) => {
-				if (!event.currentTarget.contains(event.relatedTarget)) {
-					focusInside.current = false;
-					if (!pointerInside.current) leave();
-				}
-			}}
-			onKeyDown={(event) => {
-				if (
-					event.key === "Escape" &&
-					!composing.current &&
-					!event.nativeEvent.isComposing
-				) {
-					event.preventDefault();
-					collapse(true, true);
-				}
-			}}
 		>
 			{isTop ? (
 				<div className="notch-surface" data-ready={panelReady} data-view={view}>
@@ -787,6 +770,13 @@ export function FloatingWidget() {
 								<div className="notch-composer">
 									<input
 										ref={commentInput}
+										onPointerDown={() => {
+											if (!document.hasFocus())
+												void invoke<boolean>("entry_focus", {
+													epoch,
+													generation: generation.current,
+												}).catch(() => showFeedback("请再点一次输入框"));
+										}}
 										type="text"
 										aria-label="留下评论"
 										placeholder="留下一句话，回车保存…"
@@ -860,6 +850,7 @@ export function FloatingWidget() {
 					{disclosurePanel}
 					{!isTop && view === "panel" && !disclosure && (
 						<div className="rabbit-menu" role="toolbar" aria-label="快速操作">
+							{geometry.menu_y > 8 && mark}
 							{details}
 							<button
 								type="button"
@@ -881,17 +872,18 @@ export function FloatingWidget() {
 								<Glyph kind="screenshot" />
 								<span>{uncertain.screenshot ? "核对截图" : "截图"}</span>
 							</button>
+							{geometry.menu_y <= 8 && mark}
 						</div>
 					)}
 					<button
 						type="button"
 						className="entry-rabbit"
-						ref={rabbitButton}
+						aria-expanded={expanded}
 						style={{
 							width: rabbitSize,
 							height: rabbitSize,
 						}}
-						aria-label={isTop ? "loppi 快速操作" : "标记重点；拖动以移动兔子"}
+						aria-label="快速操作，拖动以移动兔子"
 						title={!isTop && snapshot.detail ? snapshot.detail : undefined}
 						onPointerDown={(event) => {
 							if (
@@ -905,42 +897,20 @@ export function FloatingWidget() {
 								.startDragging()
 								.catch((error) => showFeedback(userError(String(error))));
 						}}
-						onMouseEnter={() => {
-							pointerInside.current = true;
-							openPanel();
-						}}
 						onClick={(event) => {
-							// Windows' native drag owner emits one synthetic click when released
-							// without movement; keyboard activation also has detail === 0.
-							if (desktopPlatform() === "windows" && event.detail !== 0) return;
-							if (isTop) openPanel(true);
-							else if (!dragging.current) void perform("mark");
+							// Physical gestures are owned by AppKit / Win32.
+							if (event.detail === 0)
+								void invoke("entry_toggle").catch((error) =>
+									showFeedback(userError(error)),
+								);
 						}}
 					>
 						{rabbit}
 					</button>
 				</>
 			)}
-			{isTop && (
-				<button
-					key="top-rabbit"
-					type="button"
-					className="entry-rabbit notch-rabbit-control"
-					data-view={view}
-					data-ready={panelReady}
-					aria-label="loppi 快速操作"
-					hidden={!!disclosure}
-					tabIndex={expanded ? -1 : 0}
-					onMouseEnter={() => {
-						pointerInside.current = true;
-						openPanel();
-					}}
-					onClick={() => {
-						if (viewRef.current === "collapsed") openPanel(true);
-					}}
-				>
-					{rabbit}
-				</button>
+			{isTop && expanded && !disclosure && panelReady && (
+				<span className="entry-rabbit">{rabbit}</span>
 			)}
 			{hasFeedback && (
 				<div

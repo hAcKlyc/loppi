@@ -85,8 +85,8 @@
     },
     {
       "path": "DESIGN.md",
-      "bytes": 25803,
-      "sha256": "f16e0d2893f97703bf7f3082f36cf154cb19fef002d4e4c4a4611fbe89b0f09a"
+      "bytes": 27726,
+      "sha256": "0a9f8b934f90b88f056723eb08682decdec7cdd77d9de07e127ce97c0dbb1435"
     },
     {
       "path": "icons/app-1024.png",
@@ -205,8 +205,8 @@
     },
     {
       "path": "preview.html",
-      "bytes": 1881750,
-      "sha256": "5a8c61606500544b7b661ff9548e0466f561b341f5fd7201f1f46d72fed4eef2"
+      "bytes": 2040779,
+      "sha256": "49851f7f6cfc9e1734ef88d958cd91f468561781141b228d0221bb66a8a63202"
     },
     {
       "path": "rabbit/animations/listening.gif",
@@ -430,13 +430,13 @@
     },
     {
       "path": "tokens.css",
-      "bytes": 11447,
-      "sha256": "978eda2c44616b687026623d0076c17d126b7311925e8f595fb74a62678173fc"
+      "bytes": 11372,
+      "sha256": "93c831a08cc705731dcb2a77a29ed40e19979513d2907e6bf8bc8d77e302490c"
     },
     {
       "path": "tokens.json",
-      "bytes": 20824,
-      "sha256": "d59018dcccb5017e98c513bad439bf19b1f095713b2d8b5474427429f0d4878f"
+      "bytes": 20666,
+      "sha256": "7264c1e67860dcbe851c32893c22da5e9b30f18754cce2841ffc435870cd81bb"
     },
     {
       "path": "usage.png",

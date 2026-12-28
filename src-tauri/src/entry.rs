@@ -16,6 +16,29 @@ use std::{
 use tauri::{Emitter, Manager};
 use uuid::Uuid;
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn loppi_entry_hide_floating(window: *mut std::ffi::c_void);
+    fn loppi_entry_attach_menu(
+        floating: *mut std::ffi::c_void,
+        window: *mut std::ffi::c_void,
+        callback: extern "C" fn(i32, i32, u64),
+    );
+    fn loppi_entry_status(
+        window: *mut std::ffi::c_void,
+        icon: i32,
+        bytes: *const u8,
+        length: usize,
+        text: *const libc::c_char,
+    );
+}
+
+const SURFACES: &[&str] = &[
+    "float",
+    #[cfg(target_os = "macos")]
+    "menu",
+];
+
 static HOST: OnceLock<tauri::AppHandle> = OnceLock::new();
 #[cfg(windows)]
 unsafe extern "C" {
@@ -30,6 +53,7 @@ unsafe extern "C" {
 static LAST_ATTENTION: Mutex<[Option<Uuid>; 8]> = Mutex::new([None; 8]);
 
 unsafe extern "C" {
+    fn loppi_entry_begin(window: *mut std::ffi::c_void);
     fn loppi_entry_active() -> i32;
     fn loppi_entry_geometry(window: *mut std::ffi::c_void) -> Geometry;
     fn loppi_entry_install(window: *mut std::ffi::c_void, callback: extern "C" fn(i32, i32, u64));
@@ -132,6 +156,27 @@ pub struct Snapshot {
     pub detail: Option<String>,
     pub control: Option<String>,
     pub notice: Option<Notice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session: Option<Session>,
+}
+
+#[derive(Clone, Serialize)]
+struct Session {
+    epoch: u64,
+    enabled: bool,
+    opened_ms: Option<u64>,
+    pending: BTreeMap<String, (Uuid, bool)>,
+}
+
+#[derive(Default)]
+struct Presentation {
+    owner: Option<&'static str>,
+    // A screenshot is submitted after the initiating panel has collapsed.
+    source: Option<&'static str>,
+    epoch: u64,
+    opened_ms: u64,
+    generation: u64,
+    view: View,
 }
 #[derive(Clone)]
 struct Pending {
@@ -146,22 +191,96 @@ struct Inner {
     pending: BTreeMap<String, Pending>,
     observed: bool,
     armed: bool,
-    layout_generation: u64,
-    canceled_generation: u64,
-    view: View,
+    presentation: Presentation,
 }
 impl Inner {
-    fn focus_is_current(&self, generation: u64) -> bool {
-        generation <= self.layout_generation
-            && generation > self.canceled_generation
-            && (self.view == View::Disclosure
-                || (self.snapshot.mode == Mode::Top
-                    && matches!(self.view, View::Panel | View::Comment)))
+    fn surface(&self, label: &str) -> (Mode, bool) {
+        match label {
+            "menu" if cfg!(target_os = "macos") => (Mode::Top, true),
+            "float" if cfg!(target_os = "macos") => {
+                (Mode::Floating, self.snapshot.mode == Mode::Floating)
+            }
+            "float" => (self.snapshot.mode, true),
+            _ => (self.snapshot.mode, false),
+        }
     }
-    fn layout_is_current(&self, generation: u64, mode: Mode, view: View) -> bool {
-        generation == self.layout_generation
-            && mode == self.snapshot.mode
-            && (generation > self.canceled_generation || view == View::Collapsed)
+
+    fn project(&self, label: &str) -> Snapshot {
+        let mut snapshot = self.snapshot.clone();
+        if SURFACES.contains(&label) {
+            let (mode, enabled) = self.surface(label);
+            snapshot.mode = mode;
+            let p = &self.presentation;
+            if cfg!(target_os = "macos") && label != p.owner.unwrap_or("menu") {
+                snapshot.notice = None;
+            }
+            snapshot.session = Some(Session {
+                epoch: p.epoch,
+                enabled,
+                opened_ms: (p.owner == Some(label)).then_some(p.opened_ms),
+                pending: self
+                    .pending
+                    .iter()
+                    .filter(|(_, v)| v.response.is_none())
+                    .map(|(k, v)| (k.clone(), (v.id, v.in_flight)))
+                    .collect(),
+            });
+        }
+        snapshot
+    }
+
+    fn transition(&mut self, owner: Option<&'static str>) {
+        self.snapshot.sequence += 1;
+        self.snapshot.notice = None;
+        self.presentation = Presentation {
+            epoch: self.presentation.epoch + 1,
+            owner,
+            source: owner,
+            opened_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            ..Default::default()
+        };
+    }
+
+    fn layout(&mut self, label: &str, epoch: u64, generation: u64, view: View) -> Option<Mode> {
+        let (mode, enabled) = self.surface(label);
+        let p = &mut self.presentation;
+        if !enabled || epoch != p.epoch {
+            return None;
+        }
+        if p.owner != Some(label) {
+            return (view == View::Collapsed).then_some(mode);
+        }
+        if generation < p.generation {
+            return None;
+        }
+        p.generation = generation;
+        p.view = view;
+        if view == View::Collapsed {
+            p.owner = None;
+        }
+        Some(mode)
+    }
+
+    fn accepts_action(&self, label: &str, epoch: u64, kind: &ActionKind) -> bool {
+        if label == "main" {
+            return matches!(kind, ActionKind::Control);
+        }
+        self.presentation.epoch == epoch
+            && self.presentation.source == Some(label)
+            && self.surface(label).1
+    }
+
+    fn focus_is_current(&self, label: &str, epoch: u64, generation: u64) -> bool {
+        let p = &self.presentation;
+        p.owner == Some(label)
+            && p.epoch == epoch
+            && generation <= p.generation
+            && (p.view == View::Disclosure
+                || (self.surface(label).0 == Mode::Top
+                    && matches!(p.view, View::Panel | View::Comment)))
     }
     fn observe(&mut self, result: Result<ServiceState, String>) -> Snapshot {
         self.snapshot.sequence += 1;
@@ -420,14 +539,13 @@ impl EntryRuntime {
                     detail: None,
                     control: None,
                     notice: None,
+                    session: None,
                 },
                 prefs,
                 pending: BTreeMap::new(),
                 observed: false,
                 armed: true,
-                layout_generation: 0,
-                canceled_generation: 0,
-                view: View::Collapsed,
+                presentation: Presentation::default(),
             }),
             query: Mutex::new(()),
             wake: (Mutex::new(false), Condvar::new()),
@@ -541,14 +659,19 @@ impl EntryRuntime {
                 }
             });
         }
-        // Windows hides the tray WebView between openings. Keep its semantic
-        // state current without waking it for changing disk byte counts.
-        for (label, window) in app.webview_windows() {
-            if (label == "main" && window.is_visible().unwrap_or(false))
-                || (label == "float" && changed)
+        if changed {
+            publish(app, false);
+            #[cfg(target_os = "macos")]
             {
-                let _ = app.emit_to(&label, "loppi-entry-snapshot", &snapshot);
+                let host = app.clone();
+                let _ = app.run_on_main_thread(move || update_icon(&host));
             }
+        }
+        if app
+            .get_webview_window("main")
+            .is_some_and(|w| w.is_visible().unwrap_or(false))
+        {
+            let _ = app.emit_to("main", "loppi-entry-snapshot", &snapshot);
         }
     }
     pub fn start(self: &Arc<Self>, app: tauri::AppHandle) {
@@ -629,6 +752,7 @@ pub struct Geometry {
 
 async fn native<T: Send + 'static>(
     app: tauri::AppHandle,
+    label: String,
     operation: impl FnOnce(&tauri::WebviewWindow, *mut std::ffi::c_void) -> Result<T, String>
     + Send
     + 'static,
@@ -637,7 +761,7 @@ async fn native<T: Send + 'static>(
     let handle = app.clone();
     app.run_on_main_thread(move || {
         let result = handle
-            .get_webview_window("float")
+            .get_webview_window(&label)
             .ok_or("entry unavailable".into())
             .and_then(|w| {
                 w.native_window()
@@ -654,7 +778,140 @@ async fn native<T: Send + 'static>(
     .await
     .map_err(|e| e.to_string())?
 }
+// Never dispatch window operations with the state lock held. Native changes
+// can synchronously deliver activation, occlusion or resize notifications.
+fn publish(app: &tauri::AppHandle, include_main: bool) {
+    let runtime = app.state::<Arc<EntryRuntime>>();
+    for label in SURFACES
+        .iter()
+        .copied()
+        .chain(include_main.then_some("main"))
+    {
+        let snapshot = runtime.inner.lock().unwrap().project(label);
+        let _ = app.emit_to(label, "loppi-entry-snapshot", snapshot);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn update_icon(app: &tauri::AppHandle) {
+    let Some(n) = app
+        .get_webview_window("menu")
+        .and_then(|w| w.native_window().ok())
+    else {
+        return;
+    };
+    let snap = app.state::<Arc<EntryRuntime>>().snapshot();
+    let (index, pose, name): (i32, &[u8], &str) = match snap.appearance {
+        Appearance::Listening => (
+            0,
+            include_bytes!("../../src/assets/rabbit/poses/listening.png"),
+            "正在听",
+        ),
+        Appearance::Sleeping => (
+            1,
+            include_bytes!("../../src/assets/rabbit/poses/sleeping.png"),
+            "休息中",
+        ),
+        Appearance::Waiting => (
+            2,
+            include_bytes!("../../src/assets/rabbit/poses/waiting.png"),
+            "等待中",
+        ),
+        Appearance::Partial => (
+            3,
+            include_bytes!("../../src/assets/rabbit/poses/partial.png"),
+            "部分录制",
+        ),
+        Appearance::Interrupted => (
+            4,
+            include_bytes!("../../src/assets/rabbit/poses/waiting.png"),
+            "录制中断",
+        ),
+    };
+    let mut label = format!("loppi · {name}");
+    if let Some(detail) = snap.detail {
+        label.push_str(" · ");
+        label.push_str(&detail);
+    }
+    let label = CString::new(label).unwrap();
+    unsafe { loppi_entry_status(n, index, pose.as_ptr(), pose.len(), label.as_ptr()) };
+}
+
+fn retire(app: &tauri::AppHandle, label: &str, restore: bool) {
+    let Some(w) = app.get_webview_window(label) else {
+        return;
+    };
+    let Ok(n) = w.native_window() else { return };
+    let (mode, enabled) = app
+        .state::<Arc<EntryRuntime>>()
+        .inner
+        .lock()
+        .unwrap()
+        .surface(label);
+    unsafe {
+        loppi_entry_focus(n, 0, restore as i32, u64::MAX);
+    }
+    if enabled {
+        unsafe {
+            loppi_entry_layout(n, (mode == Mode::Floating) as i32, 0, 0, 0, 0, 0);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if !enabled {
+        unsafe {
+            loppi_entry_hide_floating(n);
+        }
+    }
+    let _ = w.set_focusable(unsafe { loppi_entry_active() != 0 });
+}
+
+// Only native gestures or explicit accessibility/keyboard activation may open
+// a session. A WebView can resize or relinquish its own session, never open one.
+fn gesture(app: &tauri::AppHandle, label: &'static str, kind: i32) {
+    let runtime = app.state::<Arc<EntryRuntime>>();
+    let (previous, next) = {
+        let mut inner = runtime.inner.lock().unwrap();
+        let previous = inner.presentation.owner;
+        let next = match kind {
+            10 | 16 if inner.surface(label).1 => {
+                if previous == Some(label) {
+                    if kind == 16 {
+                        return;
+                    }
+                    None
+                } else {
+                    Some(label)
+                }
+            }
+            2 if previous == Some(label) => None,
+            3 | 5 => None,
+            _ => return,
+        };
+        inner.transition(next);
+        (previous, next)
+    };
+    // Capture the original foreground before releasing the old editor.
+    // No layout or new focus request is published until retirement completes.
+    if let Some(n) = next
+        .and_then(|key| app.get_webview_window(key))
+        .and_then(|w| w.native_window().ok())
+    {
+        unsafe { loppi_entry_begin(n) };
+    }
+    if let Some(old) = previous {
+        retire(app, old, kind == 10 && next != Some("menu"));
+    }
+    publish(app, false);
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn menu_event(kind: i32, value: i32, generation: u64) {
+    on_native("menu", kind, value, generation)
+}
 extern "C" fn native_event(kind: i32, value: i32, generation: u64) {
+    on_native("float", kind, value, generation)
+}
+fn on_native(label: &'static str, kind: i32, value: i32, generation: u64) {
     let Some(app) = HOST.get() else { return };
     #[cfg(target_os = "macos")]
     if kind == 15 {
@@ -689,19 +946,19 @@ extern "C" fn native_event(kind: i32, value: i32, generation: u64) {
             return;
         }
     }
-    if kind == 2 || kind == 3 || (kind == 5 && value == 1) {
-        let runtime = app.state::<Arc<EntryRuntime>>();
-        let mut inner = runtime.inner.lock().unwrap();
-        inner.canceled_generation = inner.layout_generation;
-        inner.view = View::Collapsed;
+    if matches!(kind, 2 | 3 | 10 | 16) || (kind == 5 && value == 1) {
+        gesture(app, label, kind);
+        if kind != 3 && kind != 5 {
+            return;
+        }
     }
     if kind == 4 {
-        if let Some(w) = app.get_webview_window("float") {
+        if let Some(w) = app.get_webview_window(label) {
             let _ = w.set_focusable(value != 0);
         }
     }
     let geometry = if kind == 3 || kind == 5 || kind == 8 {
-        app.get_webview_window("float")
+        app.get_webview_window(label)
             .and_then(|w| w.native_window().ok())
             .map(|n| unsafe { loppi_entry_geometry(n) })
     } else {
@@ -715,7 +972,7 @@ extern "C" fn native_event(kind: i32, value: i32, generation: u64) {
         None
     };
     let _ = app.emit_to(
-        "float",
+        label,
         "loppi-entry-native",
         serde_json::json!({"kind":kind,"value":value,"generation":generation,"geometry":geometry,"error":error}),
     );
@@ -733,181 +990,167 @@ pub fn install(
     unsafe {
         loppi_entry_install(pointer, native_event);
     }
-    let inner = runtime.inner.lock().unwrap();
-    if let Some(p) = &inner.prefs.floating {
+    let prefs = runtime.inner.lock().unwrap().prefs.clone();
+    if let Some(p) = &prefs.floating {
         let uuid = CString::new(p.display_uuid.as_str()).map_err(|e| e.to_string())?;
         unsafe {
             loppi_entry_restore(pointer, uuid.as_ptr(), p.x, p.y);
         }
     }
-    unsafe {
-        loppi_entry_layout(
-            pointer,
-            if inner.prefs.mode == Mode::Top { 0 } else { 1 },
-            0,
-            0,
-            0,
-            0,
-            0,
-        );
+    #[cfg(target_os = "macos")]
+    {
+        let menu = app.get_webview_window("menu").ok_or("menu unavailable")?;
+        menu.set_focusable(false).map_err(|e| e.to_string())?;
+        unsafe {
+            loppi_entry_attach_menu(
+                pointer,
+                menu.native_window().map_err(|e| e.to_string())?,
+                menu_event,
+            );
+        }
+        update_icon(app);
     }
+    retire(app, "float", false);
     Ok(())
 }
 pub fn dispose(app: &tauri::AppHandle) {
-    if let Some(w) = app.get_webview_window("float") {
-        if let Ok(n) = w.native_window() {
+    for label in SURFACES {
+        if let Some(n) = app
+            .get_webview_window(label)
+            .and_then(|w| w.native_window().ok())
+        {
             unsafe {
                 loppi_entry_dispose(n);
             }
         }
     }
 }
-
 #[tauri::command]
-pub fn entry_snapshot(app: tauri::AppHandle, refresh: Option<bool>) -> Snapshot {
+pub fn entry_snapshot(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    refresh: Option<bool>,
+) -> Snapshot {
     let runtime = app.state::<Arc<EntryRuntime>>();
     if refresh == Some(true) {
         runtime.request_refresh();
     }
-    runtime.snapshot()
+    runtime.inner.lock().unwrap().project(window.label())
 }
 #[tauri::command]
-pub async fn entry_mode(app: tauri::AppHandle, mode: Mode) -> Result<(), String> {
+pub fn entry_toggle(app: tauri::AppHandle, window: tauri::WebviewWindow) {
+    if window.label() == "float" {
+        gesture(&app, "float", 10);
+    }
+}
+
+#[tauri::command]
+pub fn entry_feedback(app: tauri::AppHandle, window: tauri::WebviewWindow, text: String) {
+    let runtime = app.state::<Arc<EntryRuntime>>();
+    let inner = runtime.inner.lock().unwrap();
+    let target = if inner.surface(window.label()).1 {
+        window.label()
+    } else {
+        "menu"
+    };
+    drop(inner);
+    let _ = app.emit_to(target, "loppi-entry-feedback", text);
+}
+
+#[tauri::command]
+pub fn entry_mode(app: tauri::AppHandle, mode: Mode) -> Result<(), String> {
     let runtime = app.state::<Arc<EntryRuntime>>();
     {
         let mut inner = runtime.inner.lock().unwrap();
         runtime.update_preferences(&mut inner, |p| p.mode = mode)?;
         inner.snapshot.mode = mode;
-        inner.snapshot.sequence += 1;
-        inner.canceled_generation = inner.layout_generation;
-        inner.view = View::Collapsed;
+        if inner.presentation.owner != Some("menu") {
+            inner.transition(None);
+        } else {
+            inner.snapshot.sequence += 1;
+        }
     }
-    let mode_runtime = Arc::clone(&runtime);
-    native(app.clone(), move |w, n| {
-        if mode_runtime.inner.lock().unwrap().snapshot.mode != mode {
-            return Ok(());
-        }
-        unsafe {
-            loppi_entry_focus(n, 0, 1, 0);
-            loppi_entry_layout(n, if mode == Mode::Top { 0 } else { 1 }, 0, 0, 0, 0, 0);
-        }
-        w.set_focusable(unsafe { loppi_entry_active() != 0 })
-            .map_err(|e| e.to_string())
-    })
-    .await?;
-    app.emit("loppi-entry-snapshot", runtime.snapshot())
-        .map_err(|e| e.to_string())
+    retire(&app, "float", false);
+    publish(&app, true);
+    Ok(())
 }
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum View {
+    #[default]
     Collapsed,
     Panel,
     Comment,
     Disclosure,
 }
+
 #[tauri::command]
-pub async fn entry_layout(
+pub fn entry_layout(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     view: View,
     feedback: bool,
     detail: bool,
-    suppress: bool,
+    restore: bool,
+    epoch: u64,
     generation: u64,
 ) -> Result<Option<Geometry>, String> {
-    let runtime = Arc::clone(&app.state::<Arc<EntryRuntime>>());
-    let mode = {
-        let mut inner = runtime.inner.lock().unwrap();
-        if generation < inner.layout_generation
-            || (generation <= inner.canceled_generation && view != View::Collapsed)
-        {
-            return Ok(None);
-        }
-        inner.layout_generation = generation;
-        inner.view = view;
-        inner.snapshot.mode
+    let runtime = app.state::<Arc<EntryRuntime>>();
+    let Some(mode) = runtime
+        .inner
+        .lock()
+        .unwrap()
+        .layout(window.label(), epoch, generation, view)
+    else {
+        return Ok(None);
     };
-    native(app, move |w, n| {
-        let valid = {
-            let inner = runtime.inner.lock().unwrap();
-            inner.layout_is_current(generation, mode, view)
-        };
-        if !valid {
-            return Ok(None);
+    let n = window.native_window().map_err(|e| e.to_string())?;
+    if view == View::Collapsed || (mode == Mode::Floating && view != View::Disclosure) {
+        unsafe {
+            loppi_entry_focus(n, 0, restore as i32, generation);
         }
-        let geometry = unsafe {
-            loppi_entry_layout(
-                n,
-                if mode == Mode::Top { 0 } else { 1 },
-                match view {
-                    View::Collapsed => 0,
-                    View::Panel => 1,
-                    View::Comment => 2,
-                    View::Disclosure => 3,
-                },
-                feedback as i32,
-                detail as i32,
-                suppress as i32,
-                generation,
-            )
-        };
-        #[cfg(windows)]
-        if mode == Mode::Top && view == View::Collapsed && !feedback {
-            w.hide().map_err(|e| e.to_string())?;
-            return Ok(Some(geometry));
-        }
-        if !w.is_visible().map_err(|e| e.to_string())? {
-            w.show().map_err(|e| e.to_string())?;
-        }
-        Ok(Some(geometry))
-    })
-    .await
+        window
+            .set_focusable(unsafe { loppi_entry_active() != 0 })
+            .map_err(|e| e.to_string())?;
+    }
+    let geometry = unsafe {
+        loppi_entry_layout(
+            n,
+            (mode == Mode::Floating) as i32,
+            match view {
+                View::Collapsed => 0,
+                View::Panel => 1,
+                View::Comment => 2,
+                View::Disclosure => 3,
+            },
+            feedback as i32,
+            detail as i32,
+            0,
+            generation,
+        )
+    };
+    Ok(Some(geometry))
 }
 #[tauri::command]
-pub async fn entry_focus(
+pub fn entry_focus(
     app: tauri::AppHandle,
-    acquire: bool,
-    restore: bool,
+    window: tauri::WebviewWindow,
+    epoch: u64,
     generation: u64,
 ) -> Result<bool, String> {
-    let runtime = Arc::clone(&app.state::<Arc<EntryRuntime>>());
-    if !acquire {
-        let mut inner = runtime.inner.lock().unwrap();
-        if generation < inner.layout_generation {
-            return Ok(false);
-        }
-        inner.layout_generation = generation;
-        if inner.view == View::Disclosure
-            || (inner.snapshot.mode == Mode::Top
-                && matches!(inner.view, View::Panel | View::Comment))
-        {
-            inner.canceled_generation = generation;
-        }
-        inner.view = View::Collapsed;
+    let runtime = app.state::<Arc<EntryRuntime>>();
+    if !runtime
+        .inner
+        .lock()
+        .unwrap()
+        .focus_is_current(window.label(), epoch, generation)
+    {
+        return Ok(false);
     }
-    native(app, move |w, n| {
-        let valid = {
-            let inner = runtime.inner.lock().unwrap();
-            if acquire {
-                inner.focus_is_current(generation)
-            } else {
-                generation == inner.layout_generation
-            }
-        };
-        if !valid {
-            return Ok(false);
-        }
-        if acquire {
-            w.set_focusable(true).map_err(|e| e.to_string())?;
-        }
-        let okay = unsafe { loppi_entry_focus(n, acquire as i32, restore as i32, generation) };
-        if !acquire {
-            w.set_focusable(unsafe { loppi_entry_active() != 0 })
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(okay != 0)
-    })
-    .await
+    window.set_focusable(true).map_err(|e| e.to_string())?;
+    let n = window.native_window().map_err(|e| e.to_string())?;
+    Ok(unsafe { loppi_entry_focus(n, 1, 0, generation) != 0 })
 }
 fn save_entry_position(app: &tauri::AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("float").ok_or("entry unavailable")?;
@@ -945,6 +1188,7 @@ pub struct Action {
     screenshot_scope: Option<DesktopScreenshotScope>,
     screenshot_confirmation: Option<DesktopScreenshotScope>,
     control: Option<String>,
+    expected_revision: Option<i64>,
 }
 #[derive(Serialize)]
 pub struct ActionResult {
@@ -975,7 +1219,7 @@ impl Inner {
         &mut self,
         key: &str,
         action: &Action,
-        window_id: Option<u32>,
+        window_ids: Option<Vec<u32>>,
     ) -> Result<PreparedAction, String> {
         if let Some(p) = self.pending.get(key) {
             if p.in_flight || (p.id != action.id && p.response.is_none()) {
@@ -1011,7 +1255,7 @@ impl Inner {
                 },
                 ActionKind::Screenshot => Request::CaptureDesktopScreenshot {
                     scope: action.screenshot_scope.ok_or("尚未核对截图设置")?,
-                    excluded_window_ids: vec![window_id.ok_or("入口窗口不可用")?],
+                    excluded_window_ids: window_ids.ok_or("入口窗口不可用")?,
                     anchor_ms: Some(action.anchor_ms),
                 },
                 ActionKind::Control => {
@@ -1020,7 +1264,11 @@ impl Inner {
                         .state
                         .as_ref()
                         .ok_or("状态暂不可得，请稍后重试")?;
-                    if action.control.is_some() && action.control != self.snapshot.control {
+                    if (action.control.is_some() && action.control != self.snapshot.control)
+                        || action
+                            .expected_revision
+                            .is_some_and(|rev| rev != state.revision)
+                    {
                         return Err("录制状态已变化，请重新确认".into());
                     }
                     match self.snapshot.control.as_deref() {
@@ -1146,20 +1394,28 @@ impl Inner {
 
 #[tauri::command]
 pub fn entry_screenshot_result(app: tauri::AppHandle, id: Uuid) -> ActionResult {
-    app.state::<Arc<EntryRuntime>>()
-        .inner
-        .lock()
-        .unwrap()
-        .screenshot_result(id)
+    let runtime = app.state::<Arc<EntryRuntime>>();
+    let result = {
+        let mut inner = runtime.inner.lock().unwrap();
+        inner.snapshot.sequence += 1;
+        inner.screenshot_result(id)
+    };
+    publish(&app, false);
+    result
 }
 
 #[tauri::command]
-pub async fn entry_action(app: tauri::AppHandle, action: Action) -> Result<ActionResult, String> {
+pub async fn entry_action(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    action: Action,
+    epoch: u64,
+) -> Result<ActionResult, String> {
     let runtime = Arc::clone(&app.state::<Arc<EntryRuntime>>());
     let confirmed_scope = action.screenshot_confirmation.filter(|scope| {
         matches!(action.kind, ActionKind::Screenshot) && Some(*scope) == action.screenshot_scope
     });
-    let window_id = if matches!(action.kind, ActionKind::Screenshot) {
+    let window_ids = if matches!(action.kind, ActionKind::Screenshot) {
         if confirmed_scope.is_none()
             && !action
                 .screenshot_scope
@@ -1171,7 +1427,22 @@ pub async fn entry_action(app: tauri::AppHandle, action: Action) -> Result<Actio
                 response: None,
             });
         }
-        Some(native(app.clone(), |_, n| Ok(unsafe { loppi_entry_window_id(n) })).await?)
+        let mut ids = Vec::new();
+        for label in SURFACES {
+            let id = native(app.clone(), label.to_string(), |_, n| {
+                Ok(unsafe { loppi_entry_window_id(n) })
+            })
+            .await?;
+            if id == 0 || id == u32::MAX || ids.contains(&id) {
+                return Ok(ActionResult {
+                    outcome: "rejected",
+                    message: Some("无法排除快捷入口，未截图".into()),
+                    response: None,
+                });
+            }
+            ids.push(id);
+        }
+        Some(ids)
     } else {
         None
     };
@@ -1184,7 +1455,15 @@ pub async fn entry_action(app: tauri::AppHandle, action: Action) -> Result<Actio
     .to_owned();
     let (prepared, accepted) = {
         let mut inner = runtime.inner.lock().unwrap();
-        let prepared = inner.prepare(&key, &action, window_id);
+        if !inner.accepts_action(window.label(), epoch, &action.kind) {
+            return Ok(ActionResult {
+                outcome: "rejected",
+                message: Some("入口已切换，操作已取消".into()),
+                response: None,
+            });
+        }
+        let prepared = inner.prepare(&key, &action, window_ids);
+        inner.snapshot.sequence += 1;
         let accepted = inner.pending.get(&key).is_some_and(|p| p.id == action.id);
         (prepared, accepted)
     };
@@ -1193,6 +1472,7 @@ pub async fn entry_action(app: tauri::AppHandle, action: Action) -> Result<Actio
         // ID still in flight must remain uncertain so its client can confirm it.
         // Neither case may turn a confirmation into a fresh inverse control.
         Err(message) => {
+            runtime.request_refresh();
             return Ok(ActionResult {
                 outcome: if accepted { "uncertain" } else { "rejected" },
                 message: Some(message),
@@ -1202,6 +1482,7 @@ pub async fn entry_action(app: tauri::AppHandle, action: Action) -> Result<Actio
         Ok(PreparedAction::Known(response)) => return Ok(action_result(response)),
         Ok(PreparedAction::Send(request)) => request,
     };
+    publish(&app, false);
     let id = action.id;
     // All handling, including resetting the slot, belongs to this blocking job.
     // A disconnected WebView cannot leave an action permanently in flight.
@@ -1222,7 +1503,9 @@ pub async fn entry_action(app: tauri::AppHandle, action: Action) -> Result<Actio
                 p.in_flight = false;
                 p.response = response.as_ref().ok().cloned();
             }
+            inner.snapshot.sequence += 1;
         }
+        publish(&app, false);
         runtime.request_refresh();
         match response {
             Ok(response) => {
@@ -1439,46 +1722,47 @@ mod tests {
         serde_json::from_value(serde_json::json!({"revision":1,"enabled_intent":true,"paused_intent":false,"storage_paused":false,"microphone_enabled":true,"system_enabled":true,"capture_state":"recording","reason":null,"microphone_recording":true,"system_recording":true,"microphone_reason":null,"system_reason":null,"microphone_phase":"recording","system_phase":"recording","capture_blocker":"none"})).unwrap()
     }
     #[test]
-    fn mode_change_invalidates_even_an_old_collapsed_layout() {
-        let runtime = EntryRuntime::new(
-            std::env::temp_dir().join(format!("loppi-entry-{}.json", Uuid::new_v4())),
-        );
+    fn sessions_reject_delayed_layout_focus_and_passive_window_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = EntryRuntime::new(dir.path().join("prefs.json"));
         let mut inner = runtime.inner.lock().unwrap();
-        inner.layout_generation = 3;
-        assert!(inner.layout_is_current(3, Mode::Top, View::Collapsed));
+        let top = if cfg!(target_os = "macos") {
+            "menu"
+        } else {
+            "float"
+        };
+        inner.transition(Some(top));
+        assert!(inner.accepts_action("main", 0, &ActionKind::Control));
+        assert!(!inner.accepts_action("main", 0, &ActionKind::Screenshot));
+        assert!(inner.accepts_action(top, 1, &ActionKind::Mark));
+        assert_eq!(inner.layout(top, 1, 3, View::Panel), Some(Mode::Top));
+        assert!(inner.focus_is_current(top, 1, 2));
+        assert!(!inner.focus_is_current(top, 1, 4));
+        assert!(inner.layout(top, 1, 1, View::Collapsed).is_none());
         inner.snapshot.mode = Mode::Floating;
-        inner.canceled_generation = 3;
-        assert!(!inner.layout_is_current(3, Mode::Top, View::Collapsed));
-        assert!(!inner.layout_is_current(3, Mode::Floating, View::Comment));
-        inner.layout_generation = 4;
-        assert!(inner.layout_is_current(4, Mode::Floating, View::Comment));
-    }
-    #[test]
-    fn top_input_focus_intent_survives_layout_but_never_a_cancellation() {
-        let runtime = EntryRuntime::new(
-            std::env::temp_dir().join(format!("loppi-entry-{}.json", Uuid::new_v4())),
+        inner.transition(Some("float"));
+        assert!(!inner.accepts_action(top, 1, &ActionKind::Control));
+        assert!(inner.layout(top, 1, 8, View::Panel).is_none());
+        assert!(!inner.focus_is_current(top, 1, 2));
+        assert_eq!(
+            inner.layout("float", 2, 1, View::Panel),
+            Some(Mode::Floating)
         );
-        let mut inner = runtime.inner.lock().unwrap();
-        for view in [View::Panel, View::Comment] {
-            inner.snapshot.mode = Mode::Top;
-            inner.layout_generation = 4;
-            inner.canceled_generation = 0;
-            inner.view = view;
-            assert!(inner.focus_is_current(3));
-            assert!(!inner.focus_is_current(5));
-            inner.canceled_generation = 4;
-            // Even if a delayed background render has registered a newer layout,
-            // its original user-focus intent remains canceled.
-            inner.layout_generation = 5;
-            assert!(!inner.focus_is_current(3));
-            assert!(!inner.focus_is_current(4));
-            assert!(inner.focus_is_current(5));
-            inner.snapshot.mode = Mode::Floating;
-            assert!(!inner.focus_is_current(5));
-            inner.snapshot.mode = Mode::Top;
-            inner.view = View::Collapsed;
-            assert!(!inner.focus_is_current(5));
+        assert!(!inner.focus_is_current("float", 2, 1));
+        if cfg!(target_os = "macos") {
+            assert!(inner.layout("menu", 2, 82, View::Collapsed).is_some());
+            assert!(inner.layout("menu", 2, 83, View::Panel).is_none());
+            assert_eq!(inner.project("menu").mode, Mode::Top);
+            assert_eq!(inner.project("float").mode, Mode::Floating);
         }
+        assert!(inner.layout("float", 2, 2, View::Disclosure).is_some());
+        assert!(inner.focus_is_current("float", 2, 2));
+        assert!(inner.layout("float", 2, 3, View::Collapsed).is_some());
+        assert!(inner.accepts_action("float", 2, &ActionKind::Screenshot));
+        inner.transition(None);
+        assert!(!inner.accepts_action("float", 2, &ActionKind::Screenshot));
+        assert!(!inner.focus_is_current("float", 2, 2));
+        assert!(inner.layout("float", 2, 3, View::Disclosure).is_none());
     }
     #[test]
     fn disabled_missing_source_is_healthy_but_enabled_missing_is_partial() {
@@ -1510,6 +1794,7 @@ mod tests {
             screenshot_scope: None,
             screenshot_confirmation: None,
             control: None,
+            expected_revision: None,
             kind: ActionKind::Control,
             anchor_ms: 100,
             text: None,
@@ -1543,7 +1828,13 @@ mod tests {
         ));
         let next = Action {
             id: Uuid::new_v4(),
+            expected_revision: Some(1),
             ..action
+        };
+        assert!(inner.prepare("control", &next, None).is_err());
+        let next = Action {
+            expected_revision: Some(9),
+            ..next
         };
         assert!(matches!(
             inner.prepare("control", &next, None).unwrap(),
@@ -1564,6 +1855,7 @@ mod tests {
             screenshot_scope: None,
             screenshot_confirmation: None,
             control: None,
+            expected_revision: None,
             kind: ActionKind::Comment,
             anchor_ms: 100,
             text: Some("original".into()),
@@ -1575,6 +1867,7 @@ mod tests {
             screenshot_scope: None,
             screenshot_confirmation: None,
             control: None,
+            expected_revision: None,
             kind: ActionKind::Comment,
             anchor_ms: 200,
             text: Some("changed".into()),
@@ -1593,6 +1886,7 @@ mod tests {
             screenshot_scope: None,
             screenshot_confirmation: None,
             control: None,
+            expected_revision: None,
             kind: ActionKind::Control,
             anchor_ms: 200,
             text: None,

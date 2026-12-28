@@ -54,37 +54,22 @@ test('Enter submits only outside IME; Shift Enter remains a newline', () => {
  assert.equal(commentEnterSubmits({...key,shiftKey:true},false),false);
 });
 
-test('top rabbit follows native width continuously and avoids the physical notch', async () => {
-  const { topRabbitMotion } = await import('../src/entry-api.ts');
-  // Evaluate the generated CSS length expression at actual viewport widths.
-  const value = (css, width) => Function(`return ${css.replaceAll('100vw', String(width)).replaceAll('px', '').replaceAll('calc', '').replaceAll('max(', 'Math.max(').replaceAll('min(', 'Math.min(')}`)();
-  for (const feedback of [false, true]) for (const band of [0, 32, 40]) {
-    const compact = feedback ? 280 : 44;
-    const shift = (412 - compact) / 2 + (band ? 111.5 : 0);
-    const style = topRabbitMotion(band, shift, feedback);
-    let previous = null;
-    for (let i = 0; i <= 102; i++) {
-      const progress = i / 100;
-      const width = compact + (412 - compact) * progress;
-      const x = value(style['--entry-rabbit-x'], width);
-      const y = value(style['--entry-rabbit-y'], width);
-      const size = value(style['--entry-rabbit-size'], width);
-      const globalX = -shift * progress + x; // origin starts at zero
-      if (i === 0) {
-        assert.ok(Math.abs(x - (compact / 2 - 14)) < 1e-6);
-        assert.ok(Math.abs(size - 28) < 1e-6);
-      }
-      if (i === 100) {
-        assert.ok(Math.abs(x - 16) < 1e-6);
-        assert.ok(Math.abs(y - (Math.max(24, band) + 14)) < 1e-6);
-        assert.ok(Math.abs(size - 96) < 1e-6);
-      }
-      // The rabbit must first clear the notch vertically before moving left.
-      if (band && y < band) assert.ok(globalX >= compact / 2 - 14 - 1e-6);
-      if (previous) assert.ok(Math.abs(globalX - previous) < 10, 'no teleport at the trajectory join');
-      previous = globalX;
-    }
-  }
+test('a second surface checks the original host action, never a second capture', async () => {
+  const requests = new EntryRequests();
+  const pending={screenshot:['shared-id',true]};
+  requests.sync({epoch:2, pending});
+  await assert.rejects(requests.send('screenshot',1,null), /操作正在处理/);
+  pending.screenshot[1]=false;
+  requests.sync({epoch:3,pending});
+  mockIPC((cmd,args)=>{
+    assert.equal(cmd,'entry_screenshot_result');
+    assert.deepEqual(args,{id:'shared-id'});
+    return {outcome:'confirmed'};
+  });
+  await requests.send('screenshot',2,null);
+  requests.sync({epoch:3,pending:{}});
+  assert.equal(requests.isUncertain('screenshot'),false);
+  clearMocks();
 });
 
 // A visual-only radius change must not expose painted corners outside the host mask.
@@ -93,12 +78,44 @@ test('entry surface corner radii agree with the native pointer masks', async () 
  const native=await readFile(new URL('../src-tauri/native/entry.m',import.meta.url),'utf8');
  const tokens=await readFile(new URL('../src/tokens.css',import.meta.url),'utf8');
  const px=name=>Number(tokens.match(new RegExp('--'+name+':\\s*(\\d+)px;'))?.[1]);
- const top=css.match(/\.notch-surface \{[\s\S]*?border-radius:\s*0 0 var\(--entry-top-radius\) var\(--entry-top-radius\);/);
+ const top=css.match(/\.notch-surface \{[\s\S]*?border-radius:\s*var\(--entry-top-radius\);/);
  const menu=css.match(/\.rabbit-menu \{[\s\S]*?border-radius:\s*var\(--entry-menu-radius\);/);
- const topMask=native.match(/double radius=MIN\((\d+),g.width\/2\)/);
- const menuMask=native.match(/roundedRegion\(NSMakeRect\(8,g\.menu_y,g\.width-16,167\),(\d+),p\)/);
+ const topMask=native.match(/roundedRegion\(NSMakeRect\(0,0,g.width,g.height\),(\d+),p\)/);
+ const menuMask=native.match(/roundedRegion\(NSMakeRect\(8,g\.menu_y,g\.width-16,220\),(\d+),p\)/);
+ assert.equal(px('rabbit-menu-height'),220);
  assert(top&&menu&&topMask&&menuMask,'Native/CSS geometry declarations must remain inspectable');
  assert.equal(px('entry-top-radius'),Number(topMask[1]),'top bottom-left corner');
  assert.equal(px('entry-top-radius'),Number(topMask[1]),'top bottom-right corner');
  assert.equal(px('entry-menu-radius'),Number(menuMask[1]),'floating menu corners');
+});
+
+test('empty host projection does not acknowledge a lost WebView receipt', async () => {
+ for (const kind of ['comment','control','screenshot']) {
+  const requests=new EntryRequests();
+  const project=(epoch,pending)=>requests.sync({epoch,enabled:true,opened_ms:0,pending});
+  project(1,{});
+  let id;
+  mockIPC((cmd,args)=>{
+    if (!id) {
+      id=args.action.id;
+      project(1,{[kind]:[id,true]});
+      project(1,{});
+      throw Error('reply lost');
+    }
+    if(kind==='screenshot') {
+      assert.equal(cmd,'entry_screenshot_result');
+      assert.equal(args.id,id);
+    } else {
+      assert.equal(args.action.id,id);
+      assert.equal(args.action.anchor_ms,10);
+    }
+    return {outcome:'confirmed'};
+  });
+  await assert.rejects(requests.send(kind,10,'original'),/reply lost/);
+  project(2,{});
+  assert(requests.isUncertain(kind));
+  await requests.send(kind,20,'different');
+  assert(!requests.isUncertain(kind));
+  clearMocks();
+ }
 });

@@ -6,7 +6,8 @@ import App from "./App";
 import { DesktopLifecycle } from "./DesktopLifecycle";
 import { FloatingWidget } from "./FloatingWidget";
 
-const floating = isTauri() && getCurrentWindow().label === "float";
+const floating =
+	isTauri() && ["float", "menu"].includes(getCurrentWindow().label);
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
 	<React.StrictMode>

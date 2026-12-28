@@ -60,3 +60,17 @@ test('sleep loop and replies retain the approved lying pose; transitions never r
     for (const [frame] of manifest.clips[name].frames) assert.ok(!['waiting', 'partial'].includes(frame), `${name}: no legacy shape flash`);
   }
 });
+test('menu bar silhouettes remain distinct at status item size', async () => {
+  const poses=['listening','sleeping','waiting','partial'];
+  for(const size of [21,42]) {
+    const masks=[];
+    for(const pose of poses) {
+      const mask=await sharp(path.join(root,'poses',pose+'.png')).resize(size,size).extractChannel('alpha').raw().toBuffer();
+      for(const other of masks) {
+        const distinct=mask.filter((a,i)=>Math.abs(a-other[i])>64);
+        assert.ok(distinct.length>size/2,pose+' is distinguishable by shape');
+      }
+      masks.push(mask);
+    }
+  }
+});

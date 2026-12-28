@@ -12,9 +12,9 @@ So I built loppi to turn your computer into a real-time context collector. It us
 
 ![The loppi timeline, shown with synthetic example records.](docs/images/timeline.png)
 
-Use the notch panel or floating widget to take a screenshot, mark a highlight, or leave a comment whenever you need to. Let technology give you your attention back.
+Use the menu bar, system tray, or floating rabbit to take a screenshot, mark a highlight, or leave a comment whenever you need to. Let technology give you your attention back.
 
-![The loppi notch panel with screenshot, highlight, and comment controls.](docs/images/island.png)
+![The loppi quick panel with screenshot, highlight, and comment controls.](docs/images/island.png)
 
 ## Download and setup
 

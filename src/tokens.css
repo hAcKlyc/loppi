@@ -276,11 +276,9 @@
 	--floating-feedback-max-width: 118px;
 	--icon-button-max-width: 220px;
 	--notch-actions-button-height: 76px;
-	--notch-rabbit-control-height: 72px;
-	--notch-rabbit-control-width: 72px;
 	--onboarding-content-max-width: 760px;
 	--person-name-editor-input-width: min(260px, 100%);
-	--rabbit-menu-height: 167px;
+	--rabbit-menu-height: 220px;
 	--review-candidates-max-height: 290px;
 	--setting-value-action-input-width: 90px;
 	--settings-page-setting-row-min-height: 84px;

@@ -150,7 +150,7 @@ export function MomentList({
 				<li className="notes-empty">
 					<strong>还没有现场记录</strong>
 					<span>
-						用顶部兔子标记重点、截屏，
+						点开兔子菜单标记重点、截图，
 						<br />
 						也可以在下方写一条笔记。
 					</span>

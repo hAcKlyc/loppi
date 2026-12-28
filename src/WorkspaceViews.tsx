@@ -636,6 +636,7 @@ export function SettingsView({
 					setEntryError("");
 				}
 			},
+			{ target: "main" },
 		);
 		setEntryError("");
 		void getEntrySnapshot()
@@ -675,29 +676,49 @@ export function SettingsView({
 					ready={entryMode !== null}
 					error={entryError}
 					retry={() => setEntryReload((v) => v + 1)}
-					label="兔子的位置"
+					label={
+						desktopPlatform() === "windows" ? "兔子的位置" : "显示悬浮兔子"
+					}
 					rows={1}
 				>
-					<SettingRow
-						title="兔子的位置"
-						description="切换入口，保留当前倾听状态"
-						action={
-							<SegmentedOptions
-								label="常驻入口模式"
-								value={entryMode ?? "top"}
-								options={[
-									{
-										value: "top",
-										label:
-											desktopPlatform() === "windows" ? "系统托盘" : "顶部",
-									},
-									{ value: "floating", label: "悬浮兔子" },
-								]}
-								disabled={switchingEntry}
-								onChange={(mode) => void changeEntryMode(mode)}
-							/>
-						}
-					/>
+					{desktopPlatform() === "macos" ? (
+						<SettingRow
+							title="显示悬浮兔子"
+							description="在桌面额外显示可拖动的快捷入口"
+							action={
+								<Switch
+									label="显示悬浮兔子"
+									checked={entryMode === "floating"}
+									disabled={switchingEntry}
+									onChange={() =>
+										void changeEntryMode(
+											entryMode === "floating" ? "top" : "floating",
+										)
+									}
+								/>
+							}
+						/>
+					) : (
+						<SettingRow
+							title="兔子的位置"
+							description="切换入口，保留当前倾听状态"
+							action={
+								<SegmentedOptions
+									label="常驻入口模式"
+									value={entryMode ?? "top"}
+									options={[
+										{
+											value: "top",
+											label: "系统托盘",
+										},
+										{ value: "floating", label: "悬浮兔子" },
+									]}
+									disabled={switchingEntry}
+									onChange={(mode) => void changeEntryMode(mode)}
+								/>
+							}
+						/>
+					)}
 				</LoadBoundary>
 				<LoadBoundary
 					ready={loginStatus !== null}

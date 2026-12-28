@@ -741,6 +741,7 @@ function App() {
 			(event) => {
 				if (!disposed) acceptSnapshot(event.payload);
 			},
+			{ target: "main" },
 		);
 		void subscription
 			.then(() => getEntrySnapshot())

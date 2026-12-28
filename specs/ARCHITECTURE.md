@@ -25,7 +25,7 @@ flowchart LR
 
 | 组件 | 代码入口 | 职责与边界 |
 | --- | --- | --- |
-| GUI | [`src/App.tsx`](../src/App.tsx)、[`src-tauri/src/lib.rs`](../src-tauri/src/lib.rs) | 时间线、详情、队列、人物、设置、顶部/悬浮兔子入口；通过 Tauri command 调用核心，不直接改数据库。主窗口关闭可隐藏，悬浮窗同进程。 |
+| GUI | [`src/App.tsx`](../src/App.tsx)、[`src-tauri/src/lib.rs`](../src-tauri/src/lib.rs) | 时间线、详情、队列、人物、设置、菜单栏、托盘和悬浮兔子入口；通过 Tauri command 调用核心，不直接改数据库。主窗口关闭可隐藏，悬浮窗同进程。 |
 | CLI | [`crates/loppi-cli/src/main.rs`](../crates/loppi-cli/src/main.rs) | 查询、控制、修订、搜索、导出与清理的完整命令入口；与 GUI 共用请求协议。 |
 | 核心 | [`crates/loppi-core/src/main.rs`](../crates/loppi-core/src/main.rs) | 唯一 SQLite 写入者；持有采集监督、时间映射、媒体、两条云队列、声纹任务和权限/容量状态。登录项与按需服务争同一个 owner 锁。 |
 | 采集来源 | [`source_process.rs`](../crates/loppi-core/src/source_process.rs)、[`record.rs`](../crates/loppi-core/src/record.rs) | 每个来源以同一签名核心可执行文件的私有子命令运行；持有原生设备、有界缓冲及封块写入。只发布不可变媒体和 core 管理的 ingestion 日志，不访问业务库。 |
@@ -192,17 +192,19 @@ GUI 上下文刷新合并在途请求，仅前台聚焦时周期刷新。时间�
 
 应用更新由 GUI 原生宿主的 `updater` 模块负责，Core 不检查网络版本或管理安装。宿主维护启动、半小时检查和失败重试的到期时间，系统唤醒和窗口恢复复核同一个到期时间。后台和手动检查共用会话内串行操作、已验签匿名临时文件和状态快照，固定读取 GitHub Releases 的 latest.json。主窗口只订阅状态和发送显式操作；下载验签完成后仅在左下角侧边栏显示绿色重启更新按钮，点击时版本必须与已下载对象一致，不弹窗且不重新联网。Tauri 校验包签名和签名版本后，才调用既有 quit_gui_core 等待录音封存及 owner 退出，再安装并重启。更新失败由 resume_gui_core 重新打开会话屏障，下一次 IPC 重新核对 Core 身份，不建立第二个录音 owner。前端无 updater 插件安装权限，仅通过宿主命令操作。最终 App 公证并装订后生成 Mac 更新归档；Windows 使用已完成的 NSIS 安装包。三平台清单与仓库发布流程见[应用内更新](../docs/updates.md)。
 
-常驻入口复用同一个 `float` WebView / NSWindow。[`EntryRuntime`](../src-tauri/src/entry.rs)每 5 秒单飞查询 core 状态，主窗口和入口订阅同一快照；动作唤醒刷新，动画不查询核心。刷新锁只覆盖 IPC 与快照归并，必须在窗口可见性查询和事件发布前释放；退出在主线程排空该锁，不能与等待主线程的窗口调用形成互等。[结构化来源诊断](../crates/loppi-core/src/diagnostics.rs)从实际采集、意图、启动/停止和阻断条件推导，UI 不解析原因文本。异常全部停止只在会话内轻提醒一次，完整正常恢复后重新启用提醒。
+Mac 常驻入口由原生状态项、完整面板 `menu` 和独立的悬浮窗口 `float` 组成。Windows 保留原生托盘与一个 `float` 窗口。[`EntryRuntime`](../src-tauri/src/entry.rs)每 5 秒单飞查询 core 状态，主窗口和入口订阅同一快照；动作唤醒刷新，动画不查询核心。刷新锁只覆盖 IPC 与快照归并，必须在窗口可见性查询和事件发布前释放；退出在主线程排空该锁，不能与等待主线程的窗口调用形成互等。[结构化来源诊断](../crates/loppi-core/src/diagnostics.rs)从实际采集、意图、启动/停止和阻断条件推导，UI 不解析原因文本。异常全部停止只在会话内轻提醒一次，完整正常恢复后重新启用提醒。
 
 时间线日期右侧 [`CaptureStatus`](../src/CaptureStatus.tsx)复用该快照的 appearance/control 与 `EntryRequests`/`entry_action` 控制路径，不另建查询或录音 owner。App 保存完整快照，按 sequence 接受事件/初始读取/显式刷新；[`capture-status`](../src/capture-status.ts)仅映射文案与展示，不从错误文字推断原因。`useCaptureControl`仍在App会话中保存原请求/反馈，时间线切页卸载角色展示不丢待确认ID；真实启停由后续快照裁决。三处录音/暂停/等待/部分/中断都使用entryAppearance与同一个Rabbit，不再保留首页私有睡眠分支；本地桥接请求失败只显示错误，不伪造宿主快照。展示随页面卸载停动画，不测音量。控件不在其它页面显示。
 
-[`entry.m`](../src-tauri/native/entry.m)附着现有窗口，负责主屏安全区、顶部/悬浮几何、原生命中、评论焦点和屏幕/工作区通知，不替换类或 delegate。顶部展开黑色表面从屏幕顶边延伸，原兔子的 hover 点也在展开命中区域中；圆角和悬浮空白由系统点击穿透。[React 入口](../src/FloatingWidget.tsx)只管理展开、会话草稿、反馈和交互；宿主用 presentation generation 拒绝迟到的布局/焦点请求。评论的用户焦点 intent 固定为首次打开 token，背景重布局不生成新激活意图；应用切走/评论关闭/模式变更取消旧 token。模式变更递增共享快照序号，旧布局还须匹配当前模式。入口创建时隐藏，接受 GUI 模式快照并准备布局后才首次显示。只有评论获取并释放前台输入焦点。焦点成功以应用active和入口key window同时成立为准，延迟确认绑定原评论intent；macOS14+沿用系统协作激活。顶部展开由原生200ms小幅超调+100ms归位组成，收起140ms；同一layoutSerial取消整条原生动画链，完成通知与布局共享generation，取消后的旧完成不得揭示新面板。操作区在最终完成后淡入；兔子保持同一DOM节点，以实时viewport宽度及原生安全区/横移几何派生位置和尺寸，刘海屏先下移避开硬件再横移，不另启逐帧计时。收起立即释放焦点、移除操作区，原生命中以目标收起frame为准，视觉尾部不拦截原按钮区域。无刘海屏的32pt高度仅供收起兔子使用，展开和评论不保留硬件空白。模式与显示器归一化悬浮锚点保存到 GUI 配置，测试随 `LOPPI_DATA_DIR/gui` 隔离，业务库不保存这些偏好。
+[`entry.m`](../src-tauri/native/entry.m) 在主线程持有一个 NSStatusItem。静态姿势和辅助名称来自同一份快照。点击时记录按钮的屏幕坐标及前台目标，在该屏下展。收起时移出面板，旧屏幕顶部没有触发区。两个窗口只注册一组鼠标监听与一个退出协调入口。Windows 以原生选择事件唤起当前入口，保留托盘右键和通知路径。
 
-悬浮鼠标手势由同一 `LoppiEntry` 的现有本地/全局鼠标监听持有：按下记录事件坐标，超过 7pt 后移动原生锚点，释放时按显示器可用区域吸附最近四边。物理点击和拖动互斥；单击通过原有原生事件进入 React 的既有 mark 动作，键盘点击保持原路径。拖动开始取消旧展开布局，结束时 Rust 直接读取并保存该次落点，删除 WebView 的异步 startDragging/保存往返。原生几何提供角色和菜单坐标，顶部附近向下、左右边缘向内展开；位置配置格式不变，无每帧业务 IPC 或新增状态 owner。
+宿主将偏好与当前展开来源分开维护。Mac 的 v1 `top` 和 `floating` 分别表示关闭、开启额外的桌面兔子，Windows 沿用原义。位置、模式和截图确认仍由 GUI 串行更新，测试目录位于 `LOPPI_DATA_DIR/gui`。宿主按窗口标签投影快照，每次主动开合、切换或失去锚点都会使旧会话失效。[快捷面板](../src/FloatingWidget.tsx) 只调整本窗口的有效布局。评论自动聚焦依赖本次打开意图、布局就绪和系统键盘确认，失焦或切换后不回抢。评论草稿及初始锚点仅留在当前面板的内存中。
 
-入口动作各保留一个稳定 UUID 与原负载；宿主还保留该槽的最后已确认响应，直到新 UUID 替换，避免 WebView 丢失回复后用新修订重建控制请求。保存与暂停槽独立，草稿仅在真实确认后清空。截图由 core 的 ScreenCaptureKit 单次获取过滤当前 GUI 窗口，以 socket 同 UID 和实际 peer PID 校验排除目标；macOS 13 使用短 SCStream，14+ 使用 SCScreenshotManager。`anchor_ms` 保留触发时刻，CLI 默认为当前时刻且无窗口排除；PNG/OCR/回执仍走原 moments 路径。截图与同步 OCR 在调用栈持有的私有临时目录完成，之后才取得媒体屏障并发布到 screenshots；发布复用 ingestion 清理代次与 clear_ranges 判断计算期间是否发生相交的全部数据清理。临时目录不参与截图孤儿扫描，正常返回由原临时资源所有权释放。
+两个平台均由原生手势区分点击和拖动。Mac 累计位移达到 7 pt 后拖动，释放时吸附最近的工作区边缘。Windows 使用系统移动循环。拖动只保存落点，单击只切换紧凑菜单。标记由菜单中的「重点」单独触发。鼠标经过仅影响命中穿透，不发起动作。
 
-[`Rabbit`](../src/Rabbit.tsx)读取统一v2 atlas，以低频计时播放；96px清单格子由用户确认的双竖耳/趴睡生图素材及派生呼吸/眨眼/回应帧组成，主窗/notch/悬浮共用素材与clip。尺寸由清单定义，不硬编码旧48px裁切；隐藏/减少动态效果停计时，canvas 后备尺寸跟随显示大小与像素比，加载失败显示当前状态的静态素材。I4 方形源图与平台图标分别保存。生产代码已修改，真实系统验收尚未全部完成；证据见[安静兔子执行台账](prd/prd_0.1_quiet-rabbit-entry.md)。
+入口动作各保留一个稳定 UUID 与原负载；宿主还保留该槽的最后已确认响应，直到新 UUID 替换，避免 WebView 丢失回复后用新修订重建控制请求。保存与暂停槽独立，草稿仅在真实确认后清空。Mac 截图传入 menu 和 float 两个独立窗口的 ID，保留系统菜单栏图标。Core 使用 ScreenCaptureKit 一次排除两窗，以 socket 同 UID 和实际 peer PID 校验排除目标；macOS 13 使用短 SCStream，14+ 使用 SCScreenshotManager。`anchor_ms` 保留触发时刻，CLI 默认为当前时刻且无窗口排除；PNG/OCR/回执仍走原 moments 路径。截图与同步 OCR 在调用栈持有的私有临时目录完成，之后才取得媒体屏障并发布到 screenshots；发布复用 ingestion 清理代次与 clear_ranges 判断计算期间是否发生相交的全部数据清理。临时目录不参与截图孤儿扫描，正常返回由原临时资源所有权释放。
+
+[`Rabbit`](../src/Rabbit.tsx)读取统一v2 atlas，以低频计时播放；96px清单格子由用户确认的双竖耳/趴睡生图素材及派生呼吸/眨眼/回应帧组成，主窗、展开面板和悬浮兔子共用素材与 clip。尺寸由清单定义，不硬编码旧48px裁切；隐藏/减少动态效果停计时，canvas 后备尺寸跟随显示大小与像素比，加载失败显示当前状态的静态素材。I4 方形源图与平台图标分别保存。生产代码已修改，真实系统验收尚未全部完成；证据见[安静兔子执行台账](prd/prd_0.1_quiet-rabbit-entry.md)。
 
 
 前端是 React/TypeScript/Vite，Tauri 2 在 macOS 使用 WKWebView、Windows 使用 WebView2；主窗口与透明悬浮窗共用样式 token，产品视觉规则见 [DESIGN.md](DESIGN.md) 与 [`src/tokens.css`](../src/tokens.css)。`src-tauri/tauri.conf.json` 将签名登录项与 CLI 放入 `.app`；本机核心和推理 worker 不应因 GUI 关闭而丢失采集状态。[`build_macos.sh`](../scripts/build_macos.sh) 构建并签名各组件；[`package_macos.sh`](../scripts/package_macos.sh) 生成 `.dmg`、送公证、装订并检查 Gatekeeper。

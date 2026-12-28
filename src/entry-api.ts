@@ -7,7 +7,14 @@ export type RabbitState =
 	| "waiting"
 	| "partial"
 	| "interrupted";
+export interface EntrySession {
+	epoch: number;
+	enabled: boolean;
+	opened_ms: number | null;
+	pending: Partial<Record<EntryKind, [string, boolean]>>;
+}
 export interface EntrySnapshot {
+	session?: EntrySession;
 	sequence: number;
 	state: ServiceState | null;
 	error: string | null;
@@ -44,6 +51,7 @@ export interface EntryAction {
 	screenshot_scope?: ScreenshotScope;
 	screenshot_confirmation?: ScreenshotScope;
 	control?: EntrySnapshot["control"];
+	expected_revision?: number;
 }
 export interface EntryResult {
 	outcome: "confirmed" | "rejected" | "uncertain";
@@ -55,13 +63,38 @@ export const getEntrySnapshot = (refresh = false) =>
 
 // One immutable payload per unresolved operation, retained only for this GUI session.
 export class EntryRequests {
-	private slots = new Map<EntryKind, { action: EntryAction; busy: boolean }>();
+	private shared: EntrySession["pending"] = {};
+	private epoch = 0;
+	sync(session: EntrySession) {
+		this.shared = session.pending;
+		this.epoch = session.epoch;
+		for (const [kind, slot] of this.slots) {
+			// Another surface may have reconciled our uncertain action.
+			if (
+				!slot.busy &&
+				!slot.lostReply &&
+				slot.shared &&
+				!session.pending[kind]
+			)
+				this.slots.delete(kind);
+			if (session.pending[kind]?.[0] === slot.action.id) slot.shared = true;
+		}
+	}
+	private slots = new Map<
+		EntryKind,
+		{
+			action: EntryAction;
+			busy: boolean;
+			shared?: boolean;
+			lostReply?: boolean;
+		}
+	>();
 	isBusy(kind: EntryKind) {
-		return this.slots.get(kind)?.busy ?? false;
+		return !!this.slots.get(kind)?.busy || !!this.shared[kind]?.[1];
 	}
 	isUncertain(kind: EntryKind) {
 		const slot = this.slots.get(kind);
-		return !!slot && !slot.busy;
+		return !this.isBusy(kind) && (!!slot || !!this.shared[kind]);
 	}
 	async send(
 		kind: EntryKind,
@@ -69,22 +102,27 @@ export class EntryRequests {
 		text: string | null,
 		options?: Pick<
 			EntryAction,
-			"screenshot_scope" | "screenshot_confirmation" | "control"
+			| "screenshot_scope"
+			| "screenshot_confirmation"
+			| "control"
+			| "expected_revision"
 		>,
 	): Promise<EntryResult> {
 		let slot = this.slots.get(kind);
-		if (slot?.busy) throw new Error("操作正在处理，请稍候");
-		const checkScreenshot = !!slot && kind === "screenshot";
+		if (this.isBusy(kind)) throw new Error("操作正在处理，请稍候");
+		const pending = this.shared[kind];
+		const checkScreenshot = (!!slot || !!pending) && kind === "screenshot";
 		if (!slot) {
 			slot = {
 				action: {
-					id: crypto.randomUUID(),
+					id: pending?.[0] ?? crypto.randomUUID(),
 					kind,
 					anchor_ms: anchor,
 					text,
 					...options,
 				},
 				busy: false,
+				shared: !!pending,
 			};
 			this.slots.set(kind, slot);
 		}
@@ -96,9 +134,18 @@ export class EntryRequests {
 				? await invoke<EntryResult>("entry_screenshot_result", {
 						id: slot.action.id,
 					})
-				: await invoke<EntryResult>("entry_action", { action: slot.action });
+				: await invoke<EntryResult>("entry_action", {
+						action: slot.action,
+						epoch: this.epoch,
+					});
+			slot.lostReply = false;
 			if (result.outcome !== "uncertain") this.slots.delete(kind);
 			return result;
+		} catch (error) {
+			// An empty projection only says Core is no longer busy. It cannot
+			// replace a missing reply to this WebView, especially for a draft.
+			slot.lostReply = true;
+			throw error;
 		} finally {
 			slot.busy = false;
 		}
@@ -128,39 +175,4 @@ export function commentEnterSubmits(
 		!composing &&
 		event.keyCode !== 229
 	);
-}
-
-// Position is a function of the native viewport, not a second animation clock.
-// Both directions (and an interrupted reversal) therefore use the same path.
-export function topRabbitMotion(
-	topBand: number,
-	topShift: number,
-	feedback: boolean,
-) {
-	const compact = feedback ? 280 : 44;
-	const along = (from: number, to: number) =>
-		`calc(${from}px + ${(to - from) / (412 - compact)} * (100vw - ${compact}px))`;
-	const startX = compact / 2 - 14;
-	const endY = Math.max(24, topBand) + 14;
-	const startY = (Math.max(32, topBand) - 28) / 2;
-	// Hold the screen x until the rabbit clears the physical notch. Compensate
-	// for the native window's simultaneous translation, then join the endpoint.
-	// Clear vertically during the first part of the resize, leaving enough
-	// horizontal travel for the larger rabbit instead of rushing it at the end.
-	const clear = 0.55;
-	const span = 412 - compact;
-	const y =
-		topBand > 0
-			? `calc(${startY}px + ${(topBand + 4 - startY) / (clear * span)} * min(${clear * span}px, max(0px, calc(100vw - ${compact}px))) + ${(endY - topBand - 4) / ((1 - clear) * span)} * max(0px, calc(100vw - ${compact + clear * span}px)))`
-			: along(startY, endY);
-	const x =
-		topBand > 0
-			? `calc(${startX}px + ${topShift / (412 - compact)} * (100vw - ${compact}px) + ${(16 - startX - topShift) / ((1 - clear) * (412 - compact))} * max(0px, calc(100vw - ${compact + clear * (412 - compact)}px)))`
-			: along(startX, 16);
-	return {
-		"--entry-compact-width": `${compact}px`,
-		"--entry-rabbit-x": x,
-		"--entry-rabbit-y": y,
-		"--entry-rabbit-size": along(28, 96),
-	};
 }

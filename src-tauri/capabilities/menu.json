@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "menu",
+  "description": "Receive entry events in the macOS menu bar panel",
+  "platforms": ["macOS"],
+  "windows": ["menu"],
+  "permissions": ["core:event:default"]
+}
