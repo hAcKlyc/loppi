@@ -75,44 +75,12 @@
 	position: absolute;
 	top: 0;
 	bottom: 0;
-	/* The backdrop contracts to zero with the real viewport at the compact end. */
-	width: clamp(0px, calc((100vw - var(--entry-compact-width)) * 10), 100vw);
-	left: 50%;
-	transform: translateX(-50%);
+	width: 100%;
 	overflow: hidden;
 	background: var(--entry-surface);
-	/* Match the host hitRegion mask; these are native geometry, not panel tokens. */
-	border-radius: 0 0 var(--entry-top-radius) var(--entry-top-radius);
+	border-radius: var(--entry-top-radius);
 	display: flex;
 	align-items: flex-start;
-	padding: 0;
-}
-.entry-root[data-platform="windows"] .notch-surface {
-	border-radius: var(--entry-top-radius);
-}
-.notch-rabbit-control {
-	width: var(--notch-rabbit-control-width);
-	height: var(--notch-rabbit-control-height);
-	padding: 0;
-	position: relative;
-	background: transparent;
-	border-radius: var(--radius-lg);
-}
-.rabbit-control-overlay {
-	position: absolute;
-	inset: 0;
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	border-radius: var(--radius-lg);
-	background: var(--entry-control-overlay);
-	color: var(--entry-control-ink);
-	opacity: 0;
-	transition: opacity var(--motion-fast);
-}
-.notch-rabbit-control:hover .rabbit-control-overlay,
-.notch-rabbit-control:focus-visible .rabbit-control-overlay {
-	opacity: 1;
 }
 .notch-wordmark {
 	position: absolute;
@@ -303,16 +271,6 @@
 	width: var(--space-8);
 	height: var(--space-8);
 }
-.floating-detail {
-	position: absolute;
-	left: var(--entry-detail-x);
-	top: var(--entry-detail-y);
-	width: calc(var(--space-9) - var(--stroke-hairline));
-	height: calc(var(--space-9) - var(--stroke-hairline));
-	border-radius: var(--radius-sm);
-	background: var(--entry-warning-ink);
-	color: var(--entry-warning);
-}
 @media (prefers-reduced-motion: reduce) {
 	.entry-root.entry-root * {
 		transition: none;
@@ -338,10 +296,7 @@
 }
 
 .notch-surface[data-view="collapsed"] {
+	visibility: hidden;
 	pointer-events: none;
 	padding: 0;
-}
-.entry-top .entry-rabbit:not([data-view="panel"]) .rabbit-control-overlay,
-.entry-top .entry-rabbit[data-ready="false"] .rabbit-control-overlay {
-	visibility: hidden;
 }

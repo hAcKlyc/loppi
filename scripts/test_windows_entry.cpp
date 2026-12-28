@@ -19,6 +19,11 @@ int main(){
       assert(geometry.rabbit_x+52<=geometry.width&&geometry.rabbit_y+52<=geometry.height);
       HRGN region=CreateRectRgn(0,0,0,0);assert(GetWindowRgn(window,region)!=ERROR);
       double dpi=scale(window);assert(PtInRegion(region,int((geometry.rabbit_x+26)*dpi),int((geometry.rabbit_y+26)*dpi)));
+      if(view) {
+        assert(geometry.height==296);
+        for(int row=0;row<4;row++)
+          assert(PtInRegion(region,int(60*dpi),int((geometry.menu_y+30+row*53)*dpi)));
+      }
       if(view==3) {
         assert(geometry.width==320);
         assert(PtInRegion(region,int(275*dpi),int((geometry.menu_y+120)*dpi)));

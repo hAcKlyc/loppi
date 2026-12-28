@@ -25,7 +25,10 @@ struct Entry {
   Callback callback;
   Geometry geometry{};
   int mode = 0, view = 0;
-  bool hover = false, drag = false, tracking = false, menu_active = false;
+  HHOOK outside_monitor = nullptr;
+  WPARAM activation = 0;
+  bool drag = false, tracking = false, menu_active = false;
+  POINT pressed{};
   bool comment_focus = false, focus_confirmed = false;
   uint64_t generation = 0;
   uint64_t focus_generation = 0;
@@ -98,7 +101,39 @@ static bool hit(Entry *e, POINT p) {
     return e->view != 0 && rounded(x, y, g.width, g.height, 26);
   double cx = g.rabbit_x + 26, cy = g.rabbit_y + 26;
   bool rabbit = (x - cx) * (x - cx) + (y - cy) * (y - cy) <= 31 * 31;
-  return rabbit || (e->view != 0 && rounded(x - 8, y - g.menu_y, g.width - 16, 167, 20));
+  return rabbit || (e->view != 0 && rounded(x - 8, y - g.menu_y, g.width - 16, 220, 20));
+}
+// Win32 keeps a non-activating compact menu out of the focus chain. Observe
+// only button downs while that menu is open, including the first WebView
+// layout. Never consume mouse input or run IPC in the callback.
+static thread_local Entry *watching = nullptr;
+static constexpr UINT outside_click = WM_APP + 44;
+static LRESULT CALLBACK outside_press(int code, WPARAM wp, LPARAM lp) {
+  Entry *e = watching;
+  if (code == HC_ACTION && e && !e->tracking &&
+      (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN)) {
+    POINT point = reinterpret_cast<const MSLLHOOKSTRUCT *>(lp)->pt;
+    if (!hit(e, point))
+      PostMessageW(e->window, outside_click, e->activation, 0);
+  }
+  return CallNextHookEx(nullptr, code, wp, lp);
+}
+static void stop_watching(Entry *e) {
+  if (watching == e) watching = nullptr;
+  if (e->outside_monitor) UnhookWindowsHookEx(e->outside_monitor);
+  e->outside_monitor = nullptr;
+  ++e->activation;
+}
+extern "C" void loppi_entry_begin(void *value) {
+  Entry *e = entry(static_cast<HWND>(value));
+  if (!e) return;
+  stop_watching(e);
+  watching = e;
+  e->outside_monitor = SetWindowsHookExW(WH_MOUSE_LL, outside_press, GetModuleHandleW(nullptr), 0);
+  if (!e->outside_monitor) {
+    // No reliable outside dismissal is available. Leave no latent open.
+    PostMessageW(e->window, outside_click, e->activation, 0);
+  }
 }
 static LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp,
                                   UINT_PTR, DWORD_PTR) {
@@ -129,7 +164,7 @@ static LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp,
     if (event == WM_LBUTTONUP || event == NIN_SELECT ||
         event == NIN_KEYSELECT) {
       ShowWindow(w, SW_SHOWNOACTIVATE);
-      notify(e, 1, 1);
+      notify(e, 16, 1);
       return 0;
     }
     if (event == WM_CONTEXTMENU || event == WM_RBUTTONUP) {
@@ -158,17 +193,19 @@ static LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp,
       return 0;
     }
   }
-  if (msg == WM_TIMER && wp == 42) {
+  if (msg == outside_click) {
+    if (watching == e && wp == e->activation)
+      notify(e, 2, 1);
+    return 0;
+  }
+  // Remember crossing the threshold even when a drag ends at its origin.
+  if (msg == WM_MOVING && e->tracking && !e->drag) {
     POINT p;
     GetCursorPos(&p);
-    bool inside = IsWindowVisible(w) && hit(e, p);
-    if (inside != e->hover && !e->drag) {
-      e->hover = inside;
-      notify(e, 1, inside ? 1 : 0);
-      if (!inside)
-        notify(e, 7, 0);
+    if (std::abs(p.x - e->pressed.x) + std::abs(p.y - e->pressed.y) >= 4) {
+      e->drag = true;
+      notify(e, 5, 1);
     }
-    return 0;
   }
   if (msg == WM_NCHITTEST) {
     POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -183,37 +220,43 @@ static LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp,
       return HTCAPTION;
     return HTCLIENT;
   }
-  if (msg == WM_NCLBUTTONDBLCLK)
-    return 0;
+  if (msg == WM_NCLBUTTONDBLCLK && wp == HTCAPTION)
+    msg = WM_NCLBUTTONDOWN;
   if (msg == WM_NCLBUTTONDOWN && wp == HTCAPTION) {
     POINT before, after;
     GetCursorPos(&before);
     // A WebView collapse can update geometry while the OS move loop pumps
     // messages. Preserve the grabbed rabbit's offset for the release anchor.
-    const auto drag_geometry = e->geometry;
-    const double drag_scale = scale(w);
-    e->drag = true;
-    notify(e, 5, 1);
+    const double start_x = e->anchor_x, start_y = e->anchor_y;
+    e->pressed = before;
+    e->tracking = true;
     LRESULT result = DefSubclassProc(w, msg, wp, lp);
     GetCursorPos(&after);
+    e->tracking = false;
+    if (!e->drag) {
+      if (std::abs(after.x - before.x) + std::abs(after.y - before.y) < 4) {
+        if (hit(e, after))
+          notify(e, 10, 1);
+        return result;
+      }
+      notify(e, 5, 1);
+    }
     e->drag = false;
-    RECT r;
-    GetWindowRect(w, &r);
-    e->anchor_x = r.left + (drag_geometry.rabbit_x + 26) * drag_scale;
-    e->anchor_y = r.top + (drag_geometry.rabbit_y + 26) * drag_scale;
+    e->anchor_x = start_x + after.x - before.x;
+    e->anchor_y = start_y + after.y - before.y;
     // Reconcile the HWND with the collapsed geometry before publishing and
     // saving release; the OS move loop may have retained the expanded offset.
     loppi_entry_layout(w, e->mode, 0, 0, 0, 0, e->generation);
     notify(e, 5, 0);
-    if (std::abs(after.x - before.x) + std::abs(after.y - before.y) < 4)
-      notify(e, 10, 1);
+
     return result;
   }
-  if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED) {
+  if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED ||
+      (msg == WM_SETTINGCHANGE && wp == SPI_SETWORKAREA)) {
     notify(e, 3, 1);
   }
   if (msg == WM_ACTIVATE) {
-    if (LOWORD(wp) == WA_INACTIVE && (e->mode == 0 || e->view == 3) && e->view != 0) {
+    if (LOWORD(wp) == WA_INACTIVE && !e->tracking && e->view != 0) {
       release_focus(e, false);
       notify(e, 2, 1);
     } else if (LOWORD(wp) != WA_INACTIVE && e->comment_focus) {
@@ -241,7 +284,6 @@ extern "C" void loppi_entry_install(void *value, Callback callback) {
   if (!e->power_notifications)
     std::fprintf(stderr, "loppi: could not register power notifications (%lu)\n",
                  GetLastError());
-  SetTimer(w, 42, 40, nullptr);
   e->tray.cbSize = sizeof(e->tray);
   e->tray.hWnd = w;
   e->tray.uID = 42;
@@ -268,6 +310,7 @@ extern "C" Geometry loppi_entry_layout(void *value, int mode, int view,
   Entry *e = entry(w);
   if (!e)
     return {};
+  if (!view) stop_watching(e);
   e->mode = mode;
   e->view = view;
   e->generation = generation;
@@ -325,11 +368,11 @@ extern "C" Geometry loppi_entry_layout(void *value, int mode, int view,
         std::max(double(work.top) + 34 * dpi, double(work.bottom) - 34 * dpi));
     bool expanded = view || feedback;
     g.width = expanded ? (detail || view == 3 || feedback ? 320 : 132) : 68;
-    g.height = expanded ? 230 : 68;
+    g.height = expanded ? 296 : 68;
     bool right = e->anchor_x > (work.left + work.right) / 2;
-    bool down = e->anchor_y - 196 * dpi < work.top;
+    bool down = e->anchor_y - 262 * dpi < work.top;
     x = int(e->anchor_x - (expanded && right ? g.width - 34 : 34) * dpi);
-    y = int(e->anchor_y - (expanded && !down ? 196 : 34) * dpi);
+    y = int(e->anchor_y - (expanded && !down ? 262 : 34) * dpi);
     x = std::clamp(
         x, (int)work.left,
         std::max((int)work.left, (int)work.right - int(g.width * dpi)));
@@ -338,7 +381,7 @@ extern "C" Geometry loppi_entry_layout(void *value, int mode, int view,
         std::max((int)work.top, (int)work.bottom - int(g.height * dpi)));
     g.rabbit_x = (e->anchor_x - x) / dpi - 26;
     g.rabbit_y = (e->anchor_y - y) / dpi - 26;
-    g.menu_y = down ? 55 : 8;
+    g.menu_y = down ? 68 : 8;
   }
   e->geometry = g;
   SetWindowPos(w, HWND_TOPMOST, x, y, int(std::round(g.width * dpi)),
@@ -353,7 +396,7 @@ extern "C" Geometry loppi_entry_layout(void *value, int mode, int view,
                                               int((g.rabbit_y + 52) * dpi));
   if (mode == 1 && (view || feedback)) {
     HRGN menu = CreateRoundRectRgn(int(8 * dpi), int(g.menu_y * dpi),
-                                   int((g.width - 8) * dpi), int((g.menu_y + 167) * dpi),
+                                   int((g.width - 8) * dpi), int((g.menu_y + 220) * dpi),
                                    int(40 * dpi), int(40 * dpi));
     CombineRgn(region, region, menu, RGN_OR);
     DeleteObject(menu);
@@ -435,7 +478,7 @@ extern "C" void loppi_entry_dispose(void *value) {
   if (!e)
     return;
   release_focus(e, false);
-  KillTimer(w, 42);
+  stop_watching(e);
   Shell_NotifyIconW(NIM_DELETE, &e->tray);
   if (e->tray.hIcon)
     DestroyIcon(e->tray.hIcon);

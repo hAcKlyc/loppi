@@ -16,16 +16,15 @@ import '/src/App.css';
 try {
 window.isTauri=true;
 mockWindows('float');
-const physicalBand=Number(new URLSearchParams(location.search).get('band')??32);
-const band=Math.max(24,physicalBand);
+const band=24;
+const snapshot={sequence:1,state:null,error:null,mode:'top',appearance:'listening',control:'pause',detail:null,notice:null,
+ session:{epoch:1,enabled:true,opened_ms:Date.now(),pending:{}}};
 const actions=[];
 window.entryEvidence={actions};
 mockIPC(async(command,args)=>{
- if(command==='entry_snapshot')return {sequence:1,state:null,error:null,mode:'top',appearance:'listening',control:'pause',detail:null,notice:null};
- if(command==='entry_layout'){
-  if(args.view==='panel')await emit('loppi-entry-native',{kind:8,value:1,generation:args.generation});
-  return {width:args.view==='collapsed'?44:412,height:args.view==='collapsed'?32:band+144,band,top_band:physicalBand,top_shift:0,rabbit_x:8,rabbit_y:2,menu_y:8};
- }
+ if(command==='entry_snapshot')return snapshot;
+ if(command==='entry_feedback')return emit('loppi-entry-feedback',args.text);
+ if(command==='entry_layout')return {width:412,height:168,band,top_band:0,top_shift:0,rabbit_x:16,rabbit_y:38,menu_y:8};
  if(command==='entry_focus')return true;
  if(command==='entry_action'){actions.push(args.action);return {outcome:'confirmed',message:null,response:null};}
  if(command==='privacy_status')return {screen_and_system_audio:1};
@@ -35,6 +34,6 @@ document.getElementById('diagnostic').textContent='正在载入实际入口组�
 const {FloatingWidget}=await import('/src/FloatingWidget.tsx');
 createRoot(document.getElementById('root')).render(React.createElement(FloatingWidget));
 document.getElementById('diagnostic').textContent='隔离样例，无真实操作或数据写入';
-if(new URLSearchParams(location.search).has('auto'))setTimeout(()=>emit('loppi-entry-native',{kind:1,value:1}),100);
+
 } catch(error) {document.getElementById('diagnostic').textContent=String(error);}
 </script></html>

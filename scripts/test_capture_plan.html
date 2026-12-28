@@ -39,7 +39,8 @@ if(surface){
   let scenario='故障电脑声音',day=25,start=480,stop=1080,weekdays=127,enabled=true;
   window.clock=time(day,17,55);
   let state,appearance,control,detail;
-  const snapshot=()=>({state:structuredClone(state),sequence,mode,control,appearance,error:null,detail,notice:null});
+  let session={epoch:0,enabled:true,opened_ms:null,pending:{}};
+  const snapshot=()=>({session,state:structuredClone(state),sequence,mode,control,appearance,error:null,detail,notice:null});
   const log=()=>outputs.textContent=`仅合成数据 · ${new Date(clock).toLocaleString('zh-CN')} · ${scenario} · 暂停 ${pause} / 重试 ${retries} / 截图 ${shots} / 入队 ${queued} · ${scope==='local'?'本机':scope.endsWith('paused_v1')?'队列暂停':scope==='error'?'读取失败':'队列正常'} · ${confirmed?'已确认':'未确认'}`;
   const publish=()=>{
     ++sequence;
@@ -73,13 +74,15 @@ if(surface){
   window.invokeFixture=async(surface,command,args)=>{
     if(command==='entry_snapshot')return snapshot();
     if(command==='entry_focus')return true;
+    if(command==='entry_feedback')return entry.contentWindow.emitFixture('loppi-entry-feedback',args.text);
+    if(command==='entry_toggle')return open(mode);
     if(command==='entry_layout'){
       const open=args.view!=='collapsed',top=mode==='top',wide=args.detail||args.feedback||args.view==='disclosure';
       const width=top?(open?412:args.feedback?280:44):(open||args.feedback?wide?320:132:68);
-      const height=top?(open?176+(args.detail?40:0):args.feedback?80:32):open||args.feedback?230:68;
+      const height=top?(open?168+(args.detail?40:0):args.feedback?80:32):open||args.feedback?296:68;
       entry.width=width;entry.height=height;
-      if(open&&top) await entry.contentWindow.emitFixture('loppi-entry-native',{kind:8,value:1,generation:args.generation});
-      return {width,height,band:top?32:0,top_band:top?32:0,top_shift:0,rabbit_x:8,rabbit_y:8,menu_y:55};
+      if(!open)session={...session,opened_ms:null};
+      return {width,height,band:top?24:0,top_band:0,top_shift:0,rabbit_x:top?16:8,rabbit_y:top?38:8,menu_y:68};
     }
     if(command==='entry_screenshot_status'){
       await wait(100);
@@ -135,12 +138,11 @@ if(surface){
   button('到点开录',()=>{clock=state.recording_schedule.next_start_ms;scene('双路正常')});
   toolbar.append(document.createElement('br'));
   const open=async(target)=>{
-    mode=target;publish();await wait(50);
-    const send=entry.contentWindow.emitFixture;
-    await send('loppi-entry-native',{kind:7,value:0});
-    await send('loppi-entry-native',{kind:1,value:1});
+    const close=mode===target && session.opened_ms!==null;
+    mode=target;session={...session,epoch:session.epoch+1,opened_ms:close?null:clock};
+    publish();
   };
-  button('顶部入口',()=>open('top'));button('悬浮菜单',()=>open('floating'));
+  button('菜单栏入口',()=>open('top'));button('悬浮菜单',()=>open('floating'));
   for(const [name,s] of [['未配置','local'],['正常队列','deepseek_original_v1'],['暂停队列','deepseek_original_paused_v1'],['读取失败','error']])button(name,()=>{scope=s;log()});
   button('重置确认',()=>{confirmed=false;log()});
   button('模拟通知',()=>main.contentWindow.emitFixture('loppi-attention-open','system_audio'));

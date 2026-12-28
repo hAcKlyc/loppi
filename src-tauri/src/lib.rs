@@ -634,20 +634,26 @@ pub fn run() {
             );
             app.manage(Arc::clone(&runtime));
             lifecycle::listen(app.handle());
-            let window = tauri::WebviewWindowBuilder::new(
-                app,
-                "float",
-                tauri::WebviewUrl::App("index.html".into()),
-            )
-            .title("loppi · 快速操作")
-            .inner_size(68.0, 68.0)
-            .decorations(false)
-            .resizable(false)
-            .transparent(true)
-            .shadow(false)
-            .focused(false)
-            .visible(false)
-            .build()?;
+            let build_entry = |label: &str| {
+                tauri::WebviewWindowBuilder::new(
+                    app,
+                    label,
+                    tauri::WebviewUrl::App("index.html".into()),
+                )
+                .title("loppi · 快速操作")
+                .inner_size(68.0, 68.0)
+                .decorations(false)
+                .resizable(false)
+                .transparent(true)
+                .shadow(false)
+                .accept_first_mouse(true)
+                .focused(false)
+                .visible(false)
+                .build()
+            };
+            let window = build_entry("float")?;
+            #[cfg(target_os = "macos")]
+            build_entry("menu")?;
             entry::install(app.handle(), &window, &runtime)?;
             runtime.start(app.handle().clone());
             updater::start(app.handle().clone());
@@ -694,6 +700,8 @@ pub fn run() {
             request_screenshot_permission,
             entry_snapshot,
             entry_mode,
+            entry::entry_toggle,
+            entry::entry_feedback,
             entry_layout,
             entry_focus,
             entry_action,

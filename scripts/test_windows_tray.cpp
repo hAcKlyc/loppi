@@ -109,15 +109,26 @@ int main() {
   selected = 1;
   SendMessageW(window, WM_APP + 42, 42, MAKELPARAM(WM_RBUTTONUP, 42));
   assert(popup_count == 3 && observed_kind == 11);
-  // Leaving the rabbit rearms the existing UI suppression; a drag must not.
-  entry(window)->hover = true;
-  entry(window)->drag = true;
+  for (int selection : {int(NIN_SELECT), int(NIN_KEYSELECT), int(WM_LBUTTONUP)}) {
+    observed_kind = 0;
+    SendMessageW(window, WM_APP + 42, 42, MAKELPARAM(selection, 42));
+    assert(observed_kind == 16);
+  }
   observed_kind = 0;
   SendMessageW(window, WM_TIMER, 42, 0);
-  assert(observed_kind == 0);
-  entry(window)->drag = false;
-  SendMessageW(window, WM_TIMER, 42, 0);
-  assert(!entry(window)->hover && observed_kind == 7);
+  assert(observed_kind == 0); // pointer motion never opens the menu
+  // A queued outside down belongs only to the activation that observed it.
+  Entry *e=entry(window);
+  watching=e;
+  const auto old=e->activation;
+  stop_watching(e);
+  watching=e;
+  SendMessageW(window, outside_click, old, 0);
+  assert(observed_kind==0);
+  SendMessageW(window, outside_click, e->activation, 0);
+  assert(observed_kind==2);
+  stop_watching(e);
+  dismissed=0;
   test_focus(window);
   loppi_entry_dispose(window);
   DestroyWindow(window);

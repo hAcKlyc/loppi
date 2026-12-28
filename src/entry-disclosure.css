@@ -1,8 +1,5 @@
 /* Contact, schedule and screenshot consent share the native entry window. */
-.entry-top .entry-rabbit[hidden] {
-	display: none;
-}
-.entry-top .entry-rabbit[data-ready="true"] {
+.entry-top .entry-rabbit {
 	pointer-events: none;
 }
 .entry-record-control,
@@ -50,14 +47,33 @@
 }
 .entry-floating .rabbit-menu:has(.entry-message) {
 	display: grid;
-	grid-template-columns: repeat(3, 1fr);
-	grid-template-rows: 1fr 1fr;
+	grid-template-columns: repeat(2, 1fr);
+	grid-template-rows: 1fr auto auto;
 	padding: var(--space-6);
 	align-items: center;
+}
+.entry-floating[data-menu-down="true"] .rabbit-menu:has(.entry-message) {
+	grid-template-rows: auto auto 1fr;
+}
+/* Keep the highlight in the corner adjacent to the anchored rabbit. */
+.entry-floating[data-menu-down="true"][data-rabbit-right="true"]
+	.rabbit-menu:has(.entry-message)
+	> .entry-mark {
+	grid-column: 2;
+	grid-row: 1;
+}
+.entry-floating[data-menu-down="false"][data-rabbit-right="false"]
+	.rabbit-menu:has(.entry-message)
+	> .entry-mark {
+	grid-column: 1;
+	grid-row: 3;
 }
 .entry-floating .entry-message {
 	grid-column: 1 / -1;
 	flex-wrap: wrap;
+}
+.entry-floating[data-menu-down="true"] .entry-message {
+	order: 1;
 }
 .entry-floating .entry-message button {
 	padding: var(--space-2) var(--space-3);
