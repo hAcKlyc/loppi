@@ -8,7 +8,14 @@ import {
 	type Sources,
 	userError,
 } from "./api";
-import { Button, Modal } from "./Controls";
+import {
+	Button,
+	ChoiceInput,
+	DisclosureSummary,
+	Modal,
+	Select,
+	TextInput,
+} from "./Controls";
 import {
 	type CleanupObserver,
 	type CleanupSelection,
@@ -94,7 +101,9 @@ function ReviewDetails({ p }: { p: Review }) {
 				{tasks && <p>{tasks}将无法继续。</p>}
 				{!!i.people.length && (
 					<details>
-						<summary>人物与选区外绑定 · {i.people.length} 位</summary>
+						<DisclosureSummary>
+							人物与选区外绑定 · {i.people.length} 位
+						</DisclosureSummary>
 						{i.people.map((person) => (
 							<div className="data-item" key={person.id}>
 								<strong>
@@ -112,11 +121,11 @@ function ReviewDetails({ p }: { p: Review }) {
 				)}
 				{!!i.events.length && (
 					<details>
-						<summary>
+						<DisclosureSummary>
 							{i.events.length} 个相关事件
 							{labels ? ` · ${labels} 个标签重置` : ""}
 							{summaries ? ` · ${summaries} 份摘要失效` : ""}
-						</summary>
+						</DisclosureSummary>
 						{i.events.map((e) => (
 							<div className="data-item" key={e.id}>
 								<strong>{e.title || "未命名事件"}</strong>
@@ -141,10 +150,10 @@ function ReviewDetails({ p }: { p: Review }) {
 				)}
 				{!!i.runs.length && (
 					<details>
-						<summary>
+						<DisclosureSummary>
 							{i.runs.filter((r) => r.completed).length} 份生成结果 ·{" "}
 							{i.runs.length} 条运行记录
-						</summary>
+						</DisclosureSummary>
 						{i.runs.map((r) => (
 							<div className="data-item" key={r.id}>
 								<strong>
@@ -167,7 +176,9 @@ function ReviewDetails({ p }: { p: Review }) {
 				)}
 				{!!i.boundaries.length && (
 					<details>
-						<summary>{i.boundaries.length} 句跨界转写将整句移除</summary>
+						<DisclosureSummary>
+							{i.boundaries.length} 句跨界转写将整句移除
+						</DisclosureSummary>
 						{i.boundaries.map((s) => (
 							<div className="data-item" key={`${s.precise}-${s.id}`}>
 								<strong>
@@ -470,7 +481,7 @@ export function DataDialog({
 							<div className="data-grid">
 								<label>
 									范围
-									<select
+									<Select
 										value={scope}
 										data-control="scope"
 										onChange={(e) => setScope(e.target.value as Scope)}
@@ -482,11 +493,11 @@ export function DataDialog({
 										)}
 										<option value="custom">自定时间</option>
 										<option value="all">全部历史</option>
-									</select>
+									</Select>
 								</label>
 								<label>
 									声源
-									<select
+									<Select
 										disabled={scope === "all" || scope === "selection"}
 										data-control="sources"
 										value={chosen.sources}
@@ -495,14 +506,14 @@ export function DataDialog({
 										<option value="both">双路声音</option>
 										<option value="microphone">仅麦克风</option>
 										<option value="system">仅电脑声音</option>
-									</select>
+									</Select>
 								</label>
 							</div>
 							{scope === "custom" && (
 								<div className="data-grid">
 									<label>
 										开始时间
-										<input
+										<TextInput
 											type="datetime-local"
 											step="0.001"
 											data-control="from"
@@ -512,7 +523,7 @@ export function DataDialog({
 									</label>
 									<label>
 										结束时间
-										<input
+										<TextInput
 											type="datetime-local"
 											step="0.001"
 											data-control="to"
@@ -553,7 +564,7 @@ export function DataDialog({
 											key={value}
 											className={mode === value ? "selected" : ""}
 										>
-											<input
+											<ChoiceInput
 												type="radio"
 												name="cleanup-mode"
 												data-control={value}
@@ -576,7 +587,7 @@ export function DataDialog({
 									<label>
 										保存位置
 										<div className="export-picker">
-											<input
+											<TextInput
 												readOnly
 												value={exportPath}
 												placeholder="选择保存位置"
@@ -591,7 +602,7 @@ export function DataDialog({
 										</div>
 									</label>
 									<label className="check-line">
-										<input
+										<ChoiceInput
 											type="checkbox"
 											checked={exportAudio}
 											onChange={(e) => setExportAudio(e.target.checked)}
@@ -599,7 +610,7 @@ export function DataDialog({
 										包含原始音频
 									</label>
 									<label className="check-line">
-										<input
+										<ChoiceInput
 											type="checkbox"
 											checked={exportScreenshots}
 											onChange={(e) => setExportScreenshots(e.target.checked)}

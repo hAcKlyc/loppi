@@ -120,7 +120,7 @@
 	text-decoration: underline;
 	text-underline-offset: var(--space-2);
 }
-.capture-actions .quiet-button:hover {
+.capture-actions .quiet-button:enabled:hover {
 	background: var(--capture-wash);
 }
 .capture-banner {
@@ -138,7 +138,7 @@
 .capture-banner .capture-status-feedback {
 	grid-column: 1 / -1;
 }
-.capture-banner .capture-actions .quiet-button:hover {
+.capture-banner .capture-actions .quiet-button:enabled:hover {
 	background: var(--color-control-hover);
 }
 @media (max-width: 960px) {

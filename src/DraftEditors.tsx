@@ -1,5 +1,6 @@
 import { type KeyboardEvent, useLayoutEffect, useRef, useState } from "react";
 import type { PreciseSegment, TimelineItem } from "./api";
+import { Button, SurfaceButton, TextArea } from "./Controls";
 import {
 	contains,
 	type DetailDraft,
@@ -144,8 +145,8 @@ export function NoteComposer({
 	}
 	if (collapsed && draft)
 		return (
-			<button
-				type="button"
+			<SurfaceButton
+				variant="row"
 				className="draft-resume"
 				ref={resume}
 				onClick={() => {
@@ -154,12 +155,12 @@ export function NoteComposer({
 				}}
 			>
 				继续写笔记 · {format(draft.at)}
-			</button>
+			</SurfaceButton>
 		);
 	const time = draft?.at ?? current;
 	return (
 		<div className="note-composer">
-			<textarea
+			<TextArea
 				ref={editor}
 				aria-label="写一条笔记"
 				placeholder="写一条笔记…"
@@ -198,9 +199,14 @@ export function NoteComposer({
 						? `笔记时间已固定 ${format(time)}`
 						: `在 ${format(time)} 写笔记${!selected ? " · 本段起点" : ""}`}
 				</span>
-				<button type="button" disabled={!canSave} onClick={() => void save()}>
+				<Button
+					size="compact"
+					tone="primary"
+					disabled={!canSave}
+					onClick={() => void save()}
+				>
 					{draft?.submission?.uncertain ? "确认上次提交" : "保存笔记"}
-				</button>
+				</Button>
 			</div>
 			{draft?.submission?.uncertain && (
 				<span className="draft-status" role="status">
@@ -211,13 +217,13 @@ export function NoteComposer({
 				<div className="draft-time-links">
 					{moved && <span>原时刻已移出本段</span>}
 					{moved && onLocate && (
-						<button type="button" onClick={() => onLocate(draft)}>
+						<SurfaceButton variant="text" onClick={() => onLocate(draft)}>
 							回到原时刻
-						</button>
+						</SurfaceButton>
 					)}
 					{(moved || format(current) !== format(draft.at)) && (
-						<button
-							type="button"
+						<SurfaceButton
+							variant="text"
 							onPointerDown={() => {
 								pressed.current = current;
 							}}
@@ -236,11 +242,11 @@ export function NoteComposer({
 							}}
 						>
 							{moved ? "改用当前位置" : `改到 ${format(current)}`}
-						</button>
+						</SurfaceButton>
 					)}
 					{draft.previousAt != null && (
-						<button
-							type="button"
+						<SurfaceButton
+							variant="text"
 							onClick={() =>
 								putDraft({
 									...draft,
@@ -250,17 +256,17 @@ export function NoteComposer({
 							}
 						>
 							撤销改时
-						</button>
+						</SurfaceButton>
 					)}
-					<button
-						type="button"
+					<SurfaceButton
+						variant="text"
 						onClick={() => {
 							forgetDraft(draft);
 							setInput(null);
 						}}
 					>
 						放弃修改
-					</button>
+					</SurfaceButton>
 				</div>
 			)}
 		</div>
@@ -305,7 +311,11 @@ export function CorrectionEditor({
 	};
 	return (
 		<div className="inline-editor">
-			{conflict && <p role="alert">原文已更新，请对照后确认修改。</p>}
+			{conflict && (
+				<p role="alert" className="warning-text">
+					原文已更新，请对照后确认修改。
+				</p>
+			)}
 			<section className={conflict ? "draft-conflict" : ""}>
 				{conflict && (
 					<p>
@@ -314,7 +324,7 @@ export function CorrectionEditor({
 						{segment.text}
 					</p>
 				)}
-				<textarea
+				<TextArea
 					ref={ref}
 					aria-label="修正这句文字"
 					value={draft?.value ?? segment.text}
@@ -349,8 +359,8 @@ export function CorrectionEditor({
 			</section>
 			<div>
 				{draft && !draft.submission && (
-					<button
-						type="button"
+					<Button
+						size="compact"
 						disabled={busy}
 						onClick={() => {
 							forgetDraft(draft);
@@ -358,18 +368,18 @@ export function CorrectionEditor({
 						}}
 					>
 						放弃修改
-					</button>
+					</Button>
 				)}
-				<button type="button" disabled={busy} onClick={collapse}>
+				<Button size="compact" disabled={busy} onClick={collapse}>
 					收起
-				</button>
-				<button type="button" disabled={blocked} onClick={save}>
+				</Button>
+				<Button size="compact" tone="primary" disabled={blocked} onClick={save}>
 					{draft?.submission?.uncertain
 						? "确认上次提交"
 						: conflict
 							? "确认使用草稿"
 							: "保存"}
-				</button>
+				</Button>
 			</div>
 		</div>
 	);

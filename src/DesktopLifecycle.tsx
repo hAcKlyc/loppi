@@ -1,7 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
-import { Dialog } from "./Controls";
+import { Button, Dialog } from "./Controls";
 
 type View = {
 	sequence: number;
@@ -55,13 +55,9 @@ export function DesktopLifecycle() {
 						: view.message || "后台连接已断开"}
 				</span>
 				{view.phase === "disconnected" && (
-					<button
-						type="button"
-						className="secondary-button"
-						onClick={() => act("retry")}
-					>
+					<Button tone="secondary" onClick={() => act("retry")}>
 						重新连接
-					</button>
+					</Button>
 				)}
 				{error && <span>{error}</span>}
 			</aside>
@@ -86,30 +82,22 @@ export function DesktopLifecycle() {
 						? "正在恢复连接…"
 						: view.message || "正在等待进行中的任务结束并保存数据。"}
 			</p>
-			{error && <p role="alert">{error}</p>}
+			{error && (
+				<p role="alert" className="form-error">
+					{error}
+				</p>
+			)}
 			{view.phase === "unconfirmed" && (
 				<div className="modal-actions">
-					<button
-						type="button"
-						className="secondary-button"
-						onClick={() => act("check")}
-					>
+					<Button tone="secondary" onClick={() => act("check")}>
 						核查状态
-					</button>
-					<button
-						type="button"
-						className="secondary-button"
-						onClick={() => act("continue")}
-					>
+					</Button>
+					<Button tone="secondary" onClick={() => act("continue")}>
 						继续使用
-					</button>
-					<button
-						type="button"
-						className="primary-button"
-						onClick={() => act("quit")}
-					>
+					</Button>
+					<Button tone="primary" onClick={() => act("quit")}>
 						重试退出
-					</button>
+					</Button>
 				</div>
 			)}
 		</Dialog>

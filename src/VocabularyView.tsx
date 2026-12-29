@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { core, userError } from "./api";
-import { Button, Field, Icon, Modal, SettingRow, Switch } from "./Controls";
+import {
+	Button,
+	Field,
+	Icon,
+	Modal,
+	Select,
+	SettingRow,
+	SurfaceButton,
+	Switch,
+	TextArea,
+	TextInput,
+} from "./Controls";
 import { LoadBoundary } from "./LoadingState";
 
 type Entry = {
@@ -170,6 +181,7 @@ export function VocabularyView() {
 								<span>{data.entries.length} / 100</span>
 							</div>
 							<Button
+								tone="primary"
 								className="button-with-icon"
 								disabled={busy || data.entries.length >= 100}
 								onClick={() => {
@@ -188,8 +200,9 @@ export function VocabularyView() {
 								</div>
 							)}
 							{data.entries.map((entry) => (
-								<button
-									type="button"
+								<SurfaceButton
+									variant="row"
+									focusOnPress
 									className="vocabulary-row"
 									key={entry.entity_id}
 									disabled={busy}
@@ -211,7 +224,7 @@ export function VocabularyView() {
 										<span className="vocabulary-disabled">已停用</span>
 									)}
 									<Icon name="next" />
-								</button>
+								</SurfaceButton>
 							))}
 						</div>
 					</>
@@ -394,7 +407,7 @@ function EntryEditor({
 				>
 					<Field label="规范名称" description="希望转录与摘要使用的正确写法。">
 						{(attributes) => (
-							<input
+							<TextInput
 								{...attributes}
 								value={name}
 								disabled={busy}
@@ -408,7 +421,7 @@ function EntryEditor({
 					</Field>
 					<Field label="类型">
 						{(attributes) => (
-							<select
+							<Select
 								{...attributes}
 								value={kind}
 								disabled={busy}
@@ -425,7 +438,7 @@ function EntryEditor({
 										{item.label}
 									</option>
 								))}
-							</select>
+							</Select>
 						)}
 					</Field>
 					<Field
@@ -433,7 +446,7 @@ function EntryEditor({
 						description="可选，每行一个，最多 20 个。例如「开山」。"
 					>
 						{(attributes) => (
-							<textarea
+							<TextArea
 								{...attributes}
 								rows={3}
 								value={aliases}

@@ -1,6 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Button, SegmentedOptions, Tabs } from "./Controls";
+import { Button, SegmentedOptions, TabPanel, Tabs } from "./Controls";
 import { desktopPlatform } from "./platform";
 import "./AgentAccess.css";
 
@@ -130,77 +130,93 @@ export function AgentAccess() {
 						setFeedback("");
 					}}
 				/>
-				<div
-					role="tabpanel"
-					id={`agent-method-panel-${mode}`}
-					aria-labelledby={`agent-method-tab-${mode}`}
-					className="agent-method-panel"
-				>
-					{error ? (
-						<div className="agent-inline-error" role="alert">
-							{error}
-						</div>
-					) : !connection ? (
-						<p className="agent-muted">正在准备接入信息…</p>
-					) : !available ? (
-						<p className="agent-inline-error">
-							未找到随 App 安装的命令行工具。请使用完整的 loppi 安装包。
-						</p>
-					) : mode === "mcp" ? (
-						<>
-							<div className="agent-method-intro">
-								<p>把 loppi 加入 Agent 的 MCP 配置，即可检索与读取记录。</p>
-								<SegmentedOptions
-									label="配置格式"
-									value={target}
-									options={[
-										{ value: "generic", label: "通用 JSON" },
-										{ value: "codex", label: "Codex" },
-									]}
-									onChange={(value) => {
-										setTarget(value);
-										setFeedback("");
-									}}
-								/>
-							</div>
-							<pre className="agent-code">
-								<code>{configuration}</code>
-							</pre>
-							<div className="agent-actions">
-								<Button tone="primary" onClick={() => void copy(configuration)}>
-									复制配置
-								</Button>
-								<span>
-									{target === "codex"
-										? desktopPlatform() === "windows"
-											? "添加到 Codex 配置文件后重连。"
-											: "添加到 ~/.codex/config.toml 后重连。"
-										: "合并到 Agent 的 MCP 配置后重连。"}
-								</span>
-							</div>
-						</>
-					) : (
-						<>
-							<p className="agent-method-description">
-								复制以下提示词发给你的 Agent，将 Skill 安装到当前工作区。
-							</p>
-							<pre className="agent-code">
-								<code>{connection.skill_prompt}</code>
-							</pre>
-							<div className="agent-actions">
-								<Button
-									tone="primary"
-									onClick={() => void copy(connection.skill_prompt)}
+				{(["mcp", "cli"] as const).map((method) => (
+					<TabPanel
+						tabsId="agent-method"
+						value={method}
+						selected={mode}
+						key={method}
+						className="agent-method-panel"
+					>
+						{method === mode && (
+							<>
+								{error ? (
+									<div className="agent-inline-error" role="alert">
+										{error}
+									</div>
+								) : !connection ? (
+									<p className="agent-muted">正在准备接入信息…</p>
+								) : !available ? (
+									<p className="agent-inline-error">
+										未找到随 App 安装的命令行工具。请使用完整的 loppi 安装包。
+									</p>
+								) : mode === "mcp" ? (
+									<>
+										<div className="agent-method-intro">
+											<p>
+												把 loppi 加入 Agent 的 MCP 配置，即可检索与读取记录。
+											</p>
+											<SegmentedOptions
+												label="配置格式"
+												value={target}
+												options={[
+													{ value: "generic", label: "通用 JSON" },
+													{ value: "codex", label: "Codex" },
+												]}
+												onChange={(value) => {
+													setTarget(value);
+													setFeedback("");
+												}}
+											/>
+										</div>
+										<pre className="agent-code">
+											<code>{configuration}</code>
+										</pre>
+										<div className="agent-actions">
+											<Button
+												tone="primary"
+												onClick={() => void copy(configuration)}
+											>
+												复制配置
+											</Button>
+											<span>
+												{target === "codex"
+													? desktopPlatform() === "windows"
+														? "添加到 Codex 配置文件后重连。"
+														: "添加到 ~/.codex/config.toml 后重连。"
+													: "合并到 Agent 的 MCP 配置后重连。"}
+											</span>
+										</div>
+									</>
+								) : (
+									<>
+										<p className="agent-method-description">
+											复制以下提示词发给你的 Agent，将 Skill 安装到当前工作区。
+										</p>
+										<pre className="agent-code">
+											<code>{connection.skill_prompt}</code>
+										</pre>
+										<div className="agent-actions">
+											<Button
+												tone="primary"
+												onClick={() => void copy(connection.skill_prompt)}
+											>
+												复制安装提示词
+											</Button>
+										</div>
+									</>
+								)}
+								<div
+									className="agent-copy-feedback"
+									role="status"
+									aria-live="polite"
 								>
-									复制安装提示词
-								</Button>
-							</div>
-						</>
-					)}
-					<div className="agent-copy-feedback" role="status" aria-live="polite">
-						{feedback}
-					</div>
-				</div>
+									{feedback}
+								</div>
+							</>
+						)}
+					</TabPanel>
+				))}
 				{connection && !online && !error && (
 					<p className="agent-connection-notice">
 						{incompatible

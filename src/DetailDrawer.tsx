@@ -28,11 +28,18 @@ import {
 import {
 	Button,
 	Dialog,
+	DisclosureSummary,
+	EmbeddedInput,
 	Icon,
 	IconButton,
 	Modal,
+	Select,
+	Slider,
+	SurfaceButton,
 	TabPanel,
 	Tabs,
+	TextArea,
+	TextInput,
 } from "./Controls";
 import { CorrectionEditor, NoteComposer } from "./DraftEditors";
 import {
@@ -1348,7 +1355,6 @@ function ActiveDetail({
 		async (segment: PreciseSegment, action: SpeakerAction) => {
 			setBusy(true);
 			try {
-				let creationMessage: string | null = null;
 				if (action.kind === "sample") {
 					await speakerMutation.current.submit({
 						type: "add_voice_sample",
@@ -1380,22 +1386,13 @@ function ActiveDetail({
 							target_revision: target.revision,
 							...scope,
 						});
-					} else if (action.choice.kind === "create") {
-						const response = await speakerMutation.current.submit<{
-							type: "person_changed";
-							id: string;
-							sample_count: number;
-							person_id: string;
-						}>({
+					} else if (action.choice.kind === "create")
+						await speakerMutation.current.submit({
 							type: "create_and_bind_speaker",
 							display_name: action.choice.name,
 							...scope,
 						});
-						creationMessage =
-							response.sample_count > 0
-								? "人物与声纹已保存"
-								: "人物归属已保存 · 正在学习声纹";
-					} else
+					else
 						await speakerMutation.current.submit({
 							type: "bind_speaker",
 							person_id: action.choice.personId,
@@ -1405,12 +1402,11 @@ function ActiveDetail({
 				await load(offset.current);
 				onChanged();
 				report(
-					creationMessage ??
-						(action.kind === "sample"
-							? "已提交声纹筛选"
-							: action.kind === "unbind"
-								? "已取消人物归属"
-								: "说话人已更新"),
+					action.kind === "sample"
+						? "已提交声纹筛选"
+						: action.kind === "unbind"
+							? "已取消人物归属"
+							: "说话人已更新",
 				);
 				setAssigning(null);
 			} catch (error) {
@@ -1650,8 +1646,7 @@ function ActiveDetail({
 						<div className="transcript-meta">
 							<div className="transcript-identity">
 								{precise ? (
-									<button
-										type="button"
+									<SurfaceButton
 										className="speaker-chip"
 										aria-haspopup="dialog"
 										aria-expanded={assigning === segment.id}
@@ -1670,8 +1665,11 @@ function ActiveDetail({
 											);
 										}}
 									>
-										{speakerName(precise, labels)}⌄
-									</button>
+										<span title={speakerName(precise, labels)}>
+											{speakerName(precise, labels)}
+										</span>
+										<Icon name="next" />
+									</SurfaceButton>
 								) : (
 									<span className="speaker-chip static">
 										粗转 · {segment.source === "system" ? "电脑声音" : "麦克风"}
@@ -1692,8 +1690,8 @@ function ActiveDetail({
 								)}
 							</div>
 							{precise && (
-								<button
-									type="button"
+								<SurfaceButton
+									variant="text"
 									className="text-action"
 									disabled={busy || Boolean(pending)}
 									onClick={() => setEditing(segment.id)}
@@ -1701,7 +1699,7 @@ function ActiveDetail({
 									{!pending && correction && editing !== segment.id
 										? "有草稿 · 继续编辑"
 										: "修正"}
-								</button>
+								</SurfaceButton>
 							)}
 						</div>
 						{editing === segment.id && precise ? (
@@ -1718,10 +1716,10 @@ function ActiveDetail({
 						)}
 						{precise?.corrected && precise.original_text && (
 							<details className="original-text">
-								<summary>查看原识别文字</summary>
+								<DisclosureSummary>查看原识别文字</DisclosureSummary>
 								<p>{precise.original_text}</p>
-								<button
-									type="button"
+								<SurfaceButton
+									variant="text"
 									disabled={busy}
 									onClick={() =>
 										void mutate(
@@ -1735,7 +1733,7 @@ function ActiveDetail({
 									}
 								>
 									撤销修正
-								</button>
+								</SurfaceButton>
 							</details>
 						)}
 						{assigning === segment.id && precise && speakerAnchor.current && (
@@ -1931,9 +1929,9 @@ function ActiveDetail({
 							{detail.id && detail.workflow && (
 								<div className="detail-tags">
 									{tags.map((tag) => (
-										<button
+										<SurfaceButton
+											focusOnPress
 											key={tag.id}
-											type="button"
 											className="detail-tag"
 											aria-label={`编辑标签 · ${tag.name}`}
 											title={tag.name}
@@ -1941,15 +1939,16 @@ function ActiveDetail({
 											onClick={() => setTagEditor(true)}
 										>
 											{tag.name}
-										</button>
+										</SurfaceButton>
 									))}
 								</div>
 							)}
 							<div className="detail-status" role="status">
 								{detail.completed_ms != null && <span>已确认结束 · </span>}
 								{canConfirmCompletion ? (
-									<button
-										type="button"
+									<SurfaceButton
+										variant="text"
+										focusOnPress
 										className="event-completion-trigger"
 										disabled={busy || !detailReady}
 										title="点击确认事件已结束"
@@ -1960,12 +1959,12 @@ function ActiveDetail({
 									>
 										{detail.id ? "确认事件结束" : "确定成事件"}{" "}
 										<span aria-hidden="true">›</span>
-									</button>
+									</SurfaceButton>
 								) : completionProcessing ||
 									completionFailed ||
 									queueRelevant ? (
-									<button
-										type="button"
+									<SurfaceButton
+										variant="text"
 										className="detail-status-link"
 										disabled={busy}
 										title={busy ? undefined : "查看处理进度"}
@@ -1975,7 +1974,7 @@ function ActiveDetail({
 										}}
 									>
 										{statusText} <span aria-hidden="true">›</span>
-									</button>
+									</SurfaceButton>
 								) : (
 									!(
 										cleared && detail.processing_state === "audio_unavailable"
@@ -1996,7 +1995,7 @@ function ActiveDetail({
 							aria-label={titleText}
 						>
 							{titleDraft ? (
-								<input
+								<EmbeddedInput
 									ref={titleInput}
 									className="detail-title-input"
 									aria-label="事件标题"
@@ -2021,9 +2020,8 @@ function ActiveDetail({
 									}}
 								/>
 							) : detail.id && detail.revision != null ? (
-								<button
+								<SurfaceButton
 									ref={titleButton}
-									type="button"
 									className="detail-title-trigger"
 									aria-label={`修改标题 · ${titleText}`}
 									title="点击修改标题"
@@ -2033,7 +2031,7 @@ function ActiveDetail({
 									}
 								>
 									{titleText}
-								</button>
+								</SurfaceButton>
 							) : (
 								titleText
 							)}
@@ -2063,9 +2061,9 @@ function ActiveDetail({
 									currentTarget.open = false;
 							}}
 						>
-							<summary aria-label="更多事件操作">
+							<DisclosureSummary aria-label="更多事件操作">
 								<Icon name="more" />
-							</summary>
+							</DisclosureSummary>
 							<div className="detail-menu-items">
 								{detail.manual_range_id && !detail.id && (
 									<Button
@@ -2160,8 +2158,8 @@ function ActiveDetail({
 					<div className="detail-main">
 						{hasAudio ? (
 							<div className="audio-player">
-								<button
-									type="button"
+								<SurfaceButton
+									variant="media"
 									className="play-button"
 									aria-label={playing ? "暂停播放" : "播放录音"}
 									onClick={() =>
@@ -2175,14 +2173,13 @@ function ActiveDetail({
 									}
 								>
 									<Icon name={playing ? "pause" : "play"} />
-								</button>
+								</SurfaceButton>
 								<div className="player-timeline">
-									<input
+									<Slider
 										className="player-track"
 										style={{
 											background: `linear-gradient(to right, var(--color-live) ${playbackProgress}%, var(--color-border) ${playbackProgress}%)`,
 										}}
-										type="range"
 										min={detail.started_ms}
 										max={detail.ended_ms}
 										value={Math.min(playhead, detail.ended_ms)}
@@ -2218,7 +2215,8 @@ function ActiveDetail({
 										{wallClock(detail.ended_ms, true, crossesDay)}
 									</span>
 								</div>
-								<select
+								<Select
+									compact
 									aria-label="播放来源"
 									value={playSource}
 									onChange={(event) => {
@@ -2231,7 +2229,7 @@ function ActiveDetail({
 									<option value="both">混合</option>
 									<option value="microphone">麦克风</option>
 									<option value="system">电脑声音</option>
-								</select>
+								</Select>
 							</div>
 						) : (
 							<div className="audio-missing">
@@ -2401,7 +2399,7 @@ function ActiveDetail({
 							{correctionMissing && draftForEdit && (
 								<div className="draft-status">
 									原句已变化。请复制草稿后重新核对。
-									<textarea
+									<TextArea
 										readOnly
 										aria-label="原句已变化的修正草稿"
 										value={draftForEdit.value}
@@ -2462,8 +2460,7 @@ function ActiveDetail({
 										}
 										key={segment.id}
 									>
-										<button
-											type="button"
+										<SurfaceButton
 											className="transcript-time"
 											title={
 												!hasAudio
@@ -2477,7 +2474,7 @@ function ActiveDetail({
 											onClick={() => playFrom(segment.started_ms)}
 										>
 											{wallClock(segment.started_ms, true, crossesDay)}
-										</button>
+										</SurfaceButton>
 										{rowContents[index]}
 									</div>
 								);
@@ -2611,7 +2608,7 @@ function ActiveDetail({
 								<div className="asr-range-form">
 									<label>
 										开始时间
-										<input
+										<TextInput
 											type="datetime-local"
 											step="1"
 											value={asrFrom}
@@ -2620,7 +2617,7 @@ function ActiveDetail({
 									</label>
 									<label>
 										结束时间
-										<input
+										<TextInput
 											type="datetime-local"
 											step="1"
 											value={asrTo}
@@ -2630,7 +2627,7 @@ function ActiveDetail({
 									{detail.sources === "both" && (
 										<label>
 											声音来源
-											<select
+											<Select
 												value={asrSources}
 												onChange={(event) =>
 													setAsrSources(event.target.value as Sources)
@@ -2639,7 +2636,7 @@ function ActiveDetail({
 												<option value="both">双路声音</option>
 												<option value="microphone">麦克风</option>
 												<option value="system">电脑声音</option>
-											</select>
+											</Select>
 										</label>
 									)}
 								</div>
@@ -2759,13 +2756,12 @@ function ActiveDetail({
 					surfaceDismiss
 					onClose={() => setShownImage(null)}
 				>
-					<button
+					<Button
 						className="image-preview-close"
-						type="button"
 						onClick={() => setShownImage(null)}
 					>
 						关闭
-					</button>
+					</Button>
 					<img src={shownImage} alt="主动截取的屏幕画面" />
 				</Dialog>
 			)}
@@ -2843,7 +2839,7 @@ function ActiveDetail({
 					<div className="field-grid">
 						<label>
 							开始时间
-							<input
+							<TextInput
 								type="datetime-local"
 								step="1"
 								value={completion.from}
@@ -2855,7 +2851,7 @@ function ActiveDetail({
 						</label>
 						<label>
 							结束时间
-							<input
+							<TextInput
 								type="datetime-local"
 								step="1"
 								value={completion.to}
@@ -2869,7 +2865,7 @@ function ActiveDetail({
 					{!completion.item.id && detail.sources === "both" && (
 						<label>
 							声音来源{" "}
-							<select
+							<Select
 								value={completion.item.sources}
 								disabled={busy || completionUncertain}
 								onChange={(event) =>
@@ -2885,7 +2881,7 @@ function ActiveDetail({
 								<option value="both">双路声音</option>
 								<option value="microphone">麦克风</option>
 								<option value="system">电脑声音</option>
-							</select>
+							</Select>
 						</label>
 					)}
 					<div className="modal-actions">

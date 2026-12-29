@@ -1,4 +1,111 @@
 /* Shared controls own appearance and native interaction geometry. */
+:where(button, input, textarea, select) {
+	font: inherit;
+}
+button,
+.disclosure-summary {
+	cursor: pointer;
+}
+button:focus-visible,
+.disclosure-summary:focus-visible,
+[role="tabpanel"]:focus-visible {
+	outline: var(--space-1) solid var(--color-focus);
+	outline-offset: var(--space-1);
+}
+[role="tabpanel"]:focus-visible {
+	border-radius: var(--radius-sm);
+}
+button[data-pointer-focus-return]:focus-visible {
+	outline: none;
+}
+button:disabled {
+	opacity: var(--opacity-disabled);
+	cursor: not-allowed;
+}
+
+/* Low-specificity defaults leave the geometry of maps, lists and compact
+   surfaces to their owners. They all keep the same native button behavior. */
+:where(.surface-button, .embedded-input) {
+	appearance: none;
+	margin: 0;
+	padding: 0;
+	border: 0;
+	color: inherit;
+	background: transparent;
+}
+:where(.surface-button) {
+	border-radius: var(--radius-sm);
+}
+/* Rows can contain stacked headings, a grid, or a horizontal list. */
+:where(.surface-row) {
+	width: 100%;
+	min-width: 0;
+	text-align: start;
+	border-radius: var(--radius-md);
+	color: var(--color-text);
+}
+:where(.surface-row:enabled:hover) {
+	background-color: var(--color-surface-card-hover);
+}
+button.surface-row:focus-visible,
+.detail-status button:focus-visible,
+.detail-tag:focus-visible,
+.detail-tabs button:focus-visible {
+	outline-offset: calc(-1 * var(--space-1));
+}
+:where(.surface-text) {
+	min-height: var(--control-height-compact);
+	color: var(--color-text-secondary);
+	font-size: var(--type-caption);
+	text-underline-offset: var(--space-1);
+}
+:where(.surface-text:enabled:hover:not([aria-disabled="true"])) {
+	color: var(--color-brand);
+	text-decoration: underline;
+}
+:where(.surface-media) {
+	display: grid;
+	place-items: center;
+	flex: none;
+	width: var(--space-11);
+	aspect-ratio: 1;
+	border-radius: var(--radius-circle);
+	background: var(--color-brand);
+	color: var(--color-on-brand);
+}
+:where(.surface-media:enabled:hover) {
+	background: var(--color-brand-hover);
+}
+:where(.embedded-input) {
+	min-width: 0;
+}
+.embedded-input[type="search"]::-webkit-search-cancel-button,
+.embedded-input[type="search"]::-webkit-search-decoration {
+	appearance: none;
+}
+.disclosure-summary {
+	border-radius: var(--radius-xs);
+	list-style: none;
+}
+.disclosure-summary::-webkit-details-marker {
+	display: none;
+}
+.disclosure-summary::before {
+	content: "";
+	display: inline-block;
+	width: var(--space-3);
+	height: var(--space-3);
+	margin-inline: var(--space-1) var(--space-4);
+	border-right: var(--space-1) solid currentColor;
+	border-bottom: var(--space-1) solid currentColor;
+	transform: translateY(calc(-1 * var(--stroke-hairline))) rotate(-45deg);
+}
+details[open] > .disclosure-summary::before {
+	transform: translateY(calc(-1 * var(--space-1))) rotate(45deg);
+}
+.disclosure-summary:hover {
+	color: var(--color-brand);
+}
 .dialog-surface {
 	border: 0;
 	padding: 0;
@@ -10,11 +117,6 @@
    Interactive controls keep their visible focus indicator. */
 .dialog-surface [data-dialog-title]:focus {
 	outline: none;
-}
-.dialog-surface summary:focus-visible {
-	outline: var(--space-1) solid var(--color-focus);
-	outline-offset: var(--space-1);
-	border-radius: var(--radius-xs);
 }
 .dialog-surface::backdrop {
 	background: var(--color-overlay);
@@ -75,31 +177,31 @@
 .quiet-button.active {
 	background: var(--color-surface-selected);
 }
-.quiet-button:hover {
+.quiet-button:hover:where(:not(:disabled, [aria-disabled="true"])) {
 	background: var(--color-control-hover);
 }
-.quiet-button.active:hover {
+.quiet-button.active:hover:where(:not(:disabled, [aria-disabled="true"])) {
 	background: var(--color-surface-selected-hover);
 }
 .primary-button {
 	background: var(--color-brand);
 	color: var(--color-on-brand);
 }
-.primary-button:hover {
+.primary-button:hover:where(:not(:disabled, [aria-disabled="true"])) {
 	background: var(--color-brand-hover);
 }
 .secondary-button {
 	background: var(--color-surface-selected);
 	color: var(--color-brand);
 }
-.secondary-button:hover {
+.secondary-button:hover:where(:not(:disabled, [aria-disabled="true"])) {
 	background: var(--color-surface-selected-hover);
 }
 .danger-button {
 	background: var(--color-danger);
 	color: var(--color-on-brand);
 }
-.danger-button:hover {
+.danger-button:hover:where(:not(:disabled, [aria-disabled="true"])) {
 	background: var(--color-danger-hover);
 }
 .detail-tabs {
@@ -116,6 +218,10 @@
 	color: var(--color-text-muted);
 	font-size: var(--type-body);
 	font-weight: var(--weight-strong);
+}
+.detail-tabs button:where(:enabled:not(.active)):hover {
+	color: var(--color-brand);
+	border-bottom-color: var(--color-border-strong);
 }
 .detail-tabs button.active {
 	color: var(--color-brand);
@@ -151,12 +257,27 @@
 	min-width: 0;
 	overflow-wrap: anywhere;
 }
+/* Labels may wrap an input or be linked by Field. Keep this below the
+   specificity of the layout rules for choices, date rows and segments. */
+:where(.modal) label,
+.cloud-provider-key {
+	display: grid;
+	min-width: 0;
+	gap: var(--space-4);
+}
+:where(.modal) label,
+.cloud-provider-key,
+.form-field > label {
+	color: var(--color-text-secondary);
+	font-size: var(--type-caption);
+	font-weight: var(--weight-semibold);
+}
 .modal > label {
 	margin: var(--space-7) 0;
 }
 .field-grid {
 	display: grid;
-	grid-template-columns: 1fr 1fr;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
 	gap: var(--space-6);
 	margin: var(--space-7) 0;
 }
@@ -206,7 +327,15 @@
 	align-items: center;
 	gap: var(--space-4);
 }
-.modal > p.warning-text {
+.modal .form-field + .setting-row {
+	padding-block: var(--space-4) var(--space-7);
+}
+.modal .schedule-note {
+	margin-block: var(--space-4) var(--space-7);
+}
+p.warning-text,
+.setting-row p.warning-text,
+.modal p.warning-text {
 	color: var(--color-warning-text);
 }
 
@@ -227,7 +356,7 @@
 .button-labels > [aria-hidden="true"] {
 	visibility: hidden;
 }
-.control-button:active:not(:disabled) {
+.control-button:active:not(:disabled, [aria-disabled="true"]) {
 	box-shadow: inset 0 0 0 var(--stroke-hairline) currentColor;
 }
 .control-compact {
@@ -244,7 +373,7 @@
 	padding: var(--space-3);
 	background: transparent;
 }
-.icon-button:hover {
+.icon-button:hover:where(:not(:disabled, [aria-disabled="true"])) {
 	background: var(--color-surface-hover);
 }
 .icon-button[data-tooltip]::after {
@@ -273,10 +402,112 @@
 	margin-block: var(--space-7);
 	min-width: 0;
 }
-.form-field > label {
+.field-control {
+	display: block;
+	width: 100%;
+	min-width: 0;
+	height: var(--control-height-comfortable);
+	margin: 0;
+	border: var(--stroke-hairline) solid transparent;
+	border-radius: var(--radius-control);
+	padding: 0 var(--space-6);
+	background-color: var(--color-surface-subtle);
+	color: var(--color-text-strong);
+	font-size: var(--type-control);
+	font-weight: var(--weight-regular);
+}
+.field-control:is([type="time"], [type="datetime-local"]) {
+	width: auto;
+	max-width: 100%;
+	font-variant-numeric: tabular-nums;
+	/* WebKit lays out native date segments from the content's top edge. */
+	padding: var(--space-3) var(--space-4);
+}
+textarea.field-control {
+	appearance: none;
+	height: auto;
+	resize: none;
+	padding-block: var(--space-4);
+	line-height: var(--leading-body);
+	overflow: auto;
+}
+.field-select {
+	position: relative;
+	display: block;
+	min-width: 0;
+}
+.field-select select {
+	appearance: none;
+	padding-inline-end: var(--space-11);
+	text-overflow: ellipsis;
+	cursor: pointer;
+}
+.field-select > .control-icon {
+	position: absolute;
+	inset-inline-end: var(--space-5);
+	top: 50%;
+	transform: translateY(-50%);
 	color: var(--color-text-secondary);
+	pointer-events: none;
+}
+.field-select-compact select {
+	height: var(--control-height-compact);
+	padding-inline: var(--space-4) var(--space-10);
 	font-size: var(--type-caption);
-	font-weight: var(--weight-semibold);
+	background-color: var(--color-surface);
+}
+.field-select-compact > .control-icon {
+	inset-inline-end: var(--space-3);
+}
+.field-select select:enabled:hover {
+	background-color: var(--color-control-hover);
+}
+.field-control:focus {
+	outline: none;
+	border-color: var(--color-focus);
+	box-shadow: var(--ring-focus);
+}
+.field-control[aria-invalid="true"] {
+	border-color: var(--color-danger);
+}
+.field-choice {
+	flex: none;
+	width: var(--space-7);
+	height: var(--space-7);
+	margin: 0;
+	accent-color: var(--color-brand);
+	cursor: pointer;
+}
+.field-choice:focus-visible {
+	outline: var(--space-1) solid var(--color-focus);
+	outline-offset: var(--space-1);
+}
+.field-control:disabled,
+.field-select:has(:disabled) > .control-icon,
+.field-choice:disabled {
+	opacity: var(--opacity-disabled);
+	cursor: not-allowed;
+}
+@media (forced-colors: active) {
+	.field-control:focus {
+		outline: var(--space-1) solid Highlight;
+		outline-offset: var(--stroke-hairline);
+	}
+}
+@media (max-height: 600px) {
+	.modal {
+		padding-block: var(--space-7);
+	}
+	.modal-title {
+		margin-bottom: var(--space-6);
+	}
+	.form-field {
+		margin-block: var(--space-6);
+		gap: var(--space-3);
+	}
+	.modal-actions {
+		margin-top: var(--space-7);
+	}
 }
 .field-description {
 	margin: 0;
@@ -311,5 +542,171 @@ textarea::placeholder {
 	.app-dialog[open] {
 		transition: none;
 		animation: none;
+	}
+}
+
+.switch {
+	height: var(--control-height-compact);
+	width: calc(var(--space-12) - var(--space-1));
+	padding: var(--space-1);
+	background-clip: content-box;
+	border: 0;
+	background-color: var(--color-switch-off);
+	border-radius: var(--radius-xl);
+	position: relative;
+	flex: none;
+}
+.switch:after {
+	content: "";
+	position: absolute;
+	top: calc(var(--space-2) + var(--stroke-hairline));
+	left: calc(var(--space-2) + var(--stroke-hairline));
+	width: calc(var(--space-7) + var(--space-1));
+	height: calc(var(--space-7) + var(--space-1));
+	border-radius: var(--radius-circle);
+	background: var(--color-surface);
+	box-shadow: var(--shadow-control);
+	transition: transform var(--motion-standard) var(--ease-standard);
+}
+.switch.on {
+	background-color: var(--color-switch-on);
+}
+.switch.on:after {
+	transform: translateX(calc(var(--space-7) + var(--space-1)));
+}
+.segmented-options {
+	display: inline-flex;
+	width: fit-content;
+	min-width: 0;
+	gap: var(--space-1);
+	padding: var(--space-1);
+	border: 0;
+	margin: 0;
+	border-radius: var(--radius-control);
+	background: var(--color-surface-subtle);
+}
+.segmented-options label {
+	position: relative;
+	cursor: pointer;
+	display: block;
+	font-size: var(--type-meta);
+	font-weight: var(--weight-semibold);
+}
+.segmented-options input {
+	position: absolute;
+	opacity: 0;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	margin: 0;
+	cursor: pointer;
+}
+.segmented-options span {
+	display: block;
+	padding: var(--space-4) var(--space-6);
+	border-radius: var(--radius-sm);
+	color: var(--color-text-secondary);
+	white-space: nowrap;
+	transition:
+		background var(--motion-fast),
+		color var(--motion-fast);
+}
+.segmented-options input:checked + span {
+	background: var(--color-surface);
+	color: var(--color-brand);
+	box-shadow: var(--shadow-control);
+	font-weight: var(--weight-semibold);
+}
+.segmented-options input:focus-visible + span {
+	outline: var(--space-1) solid var(--color-focus);
+	outline-offset: var(--space-1);
+}
+.segmented-options:disabled {
+	opacity: 0.55;
+}
+.control-slider {
+	appearance: none;
+	-webkit-appearance: none;
+	width: 100%;
+	height: var(--space-2);
+	margin: 0;
+	background: var(--color-border);
+	border: 0;
+	border-radius: var(--radius-pill);
+	cursor: pointer;
+}
+.control-slider::-webkit-slider-runnable-track {
+	height: var(--space-2);
+	border: 0;
+	border-radius: var(--radius-pill);
+	background: transparent;
+}
+.control-slider::-webkit-slider-thumb {
+	appearance: none;
+	-webkit-appearance: none;
+	width: var(--space-6);
+	height: var(--space-6);
+	margin-top: calc(-1 * var(--space-2));
+	border: 0;
+	border-radius: var(--radius-circle);
+	background: var(--color-live-text);
+}
+.control-slider::-moz-range-track {
+	height: var(--space-2);
+	border: 0;
+	border-radius: var(--radius-pill);
+	background: transparent;
+}
+.control-slider::-moz-range-thumb {
+	width: var(--space-6);
+	height: var(--space-6);
+	border: 0;
+	border-radius: var(--radius-circle);
+	background: var(--color-live-text);
+}
+
+/* Compact groups and full-width tabs retain their distinct selection cues. */
+.surface-segment {
+	min-height: var(--control-height-default);
+	padding: var(--space-3) var(--space-7);
+	font-size: var(--type-meta);
+	font-weight: var(--weight-semibold);
+	color: var(--color-text-secondary);
+}
+.surface-segment:enabled:not([aria-pressed="true"]):hover,
+.segmented-options input:enabled:not(:checked):hover + span {
+	background-color: var(--color-control-hover);
+	color: var(--color-text);
+}
+.surface-segment[aria-pressed="true"] {
+	background: var(--color-surface);
+	color: var(--color-brand);
+	box-shadow: var(--shadow-control);
+}
+.segmented-options input:disabled {
+	cursor: not-allowed;
+}
+.switch:enabled:hover::after {
+	box-shadow: var(--shadow-control), var(--ring-focus);
+}
+.switch:enabled:active::after {
+	box-shadow: var(--ring-focus);
+}
+.control-slider:focus-visible {
+	outline: var(--space-1) solid var(--color-focus);
+	outline-offset: var(--space-2);
+}
+@media (prefers-reduced-motion: reduce) {
+	.segmented-options span,
+	.switch::after {
+		transition: none;
+	}
+}
+@media (forced-colors: active) {
+	.surface-segment[aria-pressed="true"],
+	.segmented-options input:checked + span,
+	.switch[aria-checked="true"] {
+		outline: var(--stroke-hairline) solid Highlight;
+		outline-offset: calc(-1 * var(--stroke-hairline));
 	}
 }

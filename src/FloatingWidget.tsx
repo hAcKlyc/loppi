@@ -4,6 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { userError } from "./api";
 import wordmarkReversed from "./assets/brand/wordmark-reversed.svg";
+import { EmbeddedInput, SurfaceButton } from "./Controls";
 import { type CaptureTarget, captureStatusView } from "./capture-status";
 import {
 	commentCanSubmit,
@@ -631,8 +632,7 @@ export function FloatingWidget() {
 						)}
 					</span>
 					{status.plan.check && (
-						<button
-							type="button"
+						<SurfaceButton
 							onClick={() =>
 								void getEntrySnapshot(true).catch(() =>
 									showFeedback("请稍后重试"),
@@ -640,14 +640,13 @@ export function FloatingWidget() {
 							}
 						>
 							重新检查
-						</button>
+						</SurfaceButton>
 					)}
 				</>
 			) : status.action === "retry" ? (
 				<>
 					<span>{status.label}</span>
-					<button
-						type="button"
+					<SurfaceButton
 						onClick={() =>
 							void getEntrySnapshot(true).catch(() =>
 								showFeedback("请稍后重试"),
@@ -655,7 +654,7 @@ export function FloatingWidget() {
 						}
 					>
 						重新检查
-					</button>
+					</SurfaceButton>
 				</>
 			) : status.issues?.length ? (
 				<>
@@ -665,19 +664,18 @@ export function FloatingWidget() {
 							` · ${status.subtitle}`}
 					</span>
 					{status.issues.map((source) => (
-						<button
+						<SurfaceButton
 							key={source}
-							type="button"
 							onClick={() => void openSettings(source)}
 						>
 							检查{source === "system" ? "电脑声音" : "麦克风"}
-						</button>
+						</SurfaceButton>
 					))}
 				</>
 			) : (
-				<button type="button" onClick={() => void openSettings()}>
+				<SurfaceButton onClick={() => void openSettings()}>
 					{snapshot.detail} ↗
-				</button>
+				</SurfaceButton>
 			)}
 		</div>
 	);
@@ -692,15 +690,14 @@ export function FloatingWidget() {
 	const isTop = snapshot.mode === "top";
 	const expanded = view !== "collapsed";
 	const mark = (
-		<button
+		<SurfaceButton
 			className="entry-mark"
-			type="button"
 			disabled={!!busy.mark}
 			onClick={() => void perform("mark")}
 		>
 			<Glyph kind="mark" />
 			<span>{uncertain.mark ? "核对重点" : "重点"}</span>
-		</button>
+		</SurfaceButton>
 	);
 	const rabbitSize = 52;
 	const pendingComment = !!busy.comment || !!uncertain.comment;
@@ -748,27 +745,25 @@ export function FloatingWidget() {
 									role="toolbar"
 									aria-label="快速操作"
 								>
-									<button
-										type="button"
+									<SurfaceButton
 										disabled={!!busy.screenshot}
 										onClick={() => void requestScreenshot()}
 										title={uncertain.screenshot ? "确认原截屏结果" : undefined}
 									>
 										<Glyph kind="screenshot" />
 										<span>{uncertain.screenshot ? "核对截图" : "截图"}</span>
-									</button>
-									<button
-										type="button"
+									</SurfaceButton>
+									<SurfaceButton
 										disabled={!!busy.mark}
 										onClick={() => void perform("mark")}
 										title={uncertain.mark ? "确认原重点结果" : undefined}
 									>
 										<Glyph kind="mark" />
 										<span>重点</span>
-									</button>
+									</SurfaceButton>
 								</div>
 								<div className="notch-composer">
-									<input
+									<EmbeddedInput
 										ref={commentInput}
 										onPointerDown={() => {
 											if (!document.hasFocus())
@@ -810,9 +805,8 @@ export function FloatingWidget() {
 											}
 										}}
 									/>
-									<button
+									<SurfaceButton
 										className="comment-send"
-										type="button"
 										aria-label={
 											uncertain.comment ? "确认原评论结果" : "保存评论"
 										}
@@ -828,18 +822,17 @@ export function FloatingWidget() {
 										) : (
 											<span aria-hidden="true">↵</span>
 										)}
-									</button>
+									</SurfaceButton>
 								</div>
 							</div>
 							{(control || uncertain.control) && (
-								<button
-									type="button"
+								<SurfaceButton
 									className="entry-record-control"
 									disabled={!!busy.control}
 									onClick={() => void perform("control")}
 								>
 									{controlLabel}
-								</button>
+								</SurfaceButton>
 							)}
 							{details}
 						</>
@@ -852,31 +845,28 @@ export function FloatingWidget() {
 						<div className="rabbit-menu" role="toolbar" aria-label="快速操作">
 							{geometry.menu_y > 8 && mark}
 							{details}
-							<button
-								type="button"
+							<SurfaceButton
 								disabled={!control || !!busy.control}
 								onClick={() => void perform("control")}
 							>
 								<Glyph kind={control ?? "resume"} />
 								<span>{controlLabel}</span>
-							</button>
-							<button type="button" onClick={() => void openComment()}>
+							</SurfaceButton>
+							<SurfaceButton onClick={() => void openComment()}>
 								<Glyph kind="comment" />
 								<span>评论</span>
-							</button>
-							<button
-								type="button"
+							</SurfaceButton>
+							<SurfaceButton
 								disabled={!!busy.screenshot}
 								onClick={() => void requestScreenshot()}
 							>
 								<Glyph kind="screenshot" />
 								<span>{uncertain.screenshot ? "核对截图" : "截图"}</span>
-							</button>
+							</SurfaceButton>
 							{geometry.menu_y <= 8 && mark}
 						</div>
 					)}
-					<button
-						type="button"
+					<SurfaceButton
 						className="entry-rabbit"
 						aria-expanded={expanded}
 						style={{
@@ -906,7 +896,7 @@ export function FloatingWidget() {
 						}}
 					>
 						{rabbit}
-					</button>
+					</SurfaceButton>
 				</>
 			)}
 			{isTop && expanded && !disclosure && panelReady && (

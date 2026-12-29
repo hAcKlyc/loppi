@@ -561,23 +561,47 @@ fn ready_precise(db: &Connection, scope: &Scope) -> Result<bool, String> {
 
 fn transcript(db: &Connection, scope: &Scope, input: Input) -> Result<String, String> {
     const MAX_SEGMENTS: i64 = 16_000;
+    // Names and stable speaker IDs stay local. Only transcript-local aliases go out.
+    let mut aliases = std::collections::HashMap::new();
     let rows: Vec<_> = match input {
-        Input::Coarse => coarse_for(db, scope.start, scope.end, scope.mask, MAX_SEGMENTS+1, 0)?
+        Input::Coarse => coarse_for(db, scope.start, scope.end, scope.mask, MAX_SEGMENTS + 1, 0)?
             .into_iter()
             .filter(|segment| segment.started_ms >= scope.start && segment.ended_ms <= scope.end)
-            .map(|segment| json!({"start_ms":segment.started_ms,"end_ms":segment.ended_ms,
-                "source":segment.source,"text":segment.text}))
+            .map(|segment| {
+                json!({"start_ms":segment.started_ms,"end_ms":segment.ended_ms,
+                "source":segment.source,"text":segment.text})
+            })
             .collect(),
-        Input::Precise => precise_for(db, scope.kind, &scope.id, &scope.version(),
-            scope.start, scope.end, MAX_SEGMENTS+1, 0)?
-            .into_iter()
-            .filter(|segment| !segment.text.trim().is_empty() && segment.started_ms>=scope.start
-            && segment.ended_ms<=scope.end
-            && source_bit(match segment.source {AudioSource::Microphone=>"microphone",AudioSource::System=>"system"}) & scope.mask!=0)
-            .map(|segment| json!({"start_ms":segment.started_ms,"end_ms":segment.ended_ms,
-                "source":segment.source,"speaker":segment.person_name.as_ref().or(segment.speaker.as_ref()),
-                "text":segment.text}))
-            .collect(),
+        Input::Precise => precise_for(
+            db,
+            scope.kind,
+            &scope.id,
+            &scope.version(),
+            scope.start,
+            scope.end,
+            MAX_SEGMENTS + 1,
+            0,
+        )?
+        .into_iter()
+        .filter(|segment| {
+            !segment.text.trim().is_empty()
+                && segment.started_ms >= scope.start
+                && segment.ended_ms <= scope.end
+                && source_bit(match segment.source {
+                    AudioSource::Microphone => "microphone",
+                    AudioSource::System => "system",
+                }) & scope.mask
+                    != 0
+        })
+        .map(|segment| {
+            json!({"start_ms":segment.started_ms,"end_ms":segment.ended_ms,
+                "source":segment.source,"speaker":segment.speaker.map(|group| {
+                    let next = aliases.len() + 1;
+                    *aliases.entry(group).or_insert(next)
+                }),
+                "text":segment.text})
+        })
+        .collect(),
     };
     if rows.is_empty() {
         return Err("input_unavailable".into());
@@ -606,6 +630,25 @@ fn dispatch(
         params![id, digest, coverage],
     )
     .map_err(|e| e.to_string())?;
+    // Replacing a precise input (including an old speaker format) is still the
+    // same run. Snapshot before insert_task can revive a previously used hash.
+    // An unattempted claim has only a lease, not a provider retry delay.
+    let budget: Option<(i64, i64, i64, i64, i64)> = if input == Input::Precise {
+        tx.query_row(
+            "SELECT sum(possible_charges),sum(submit_attempts),sum(attempts),sum(retry_failures),
+                    max(CASE WHEN attempts>0 OR submit_attempts>0 OR possible_charges>0
+                             THEN next_attempt_ms ELSE 0 END)
+             FROM cloud_tasks WHERE provider='llm' AND target_kind='workflow' AND target_id=?1
+               AND state='superseded' AND error_code IS NOT 'workflow_budget_transferred'
+             HAVING count(*)>0",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+    } else {
+        None
+    };
     insert_task(
         tx,
         "llm",
@@ -618,7 +661,42 @@ fn dispatch(
         !automatic,
         now,
         PROCESSOR,
-    )
+    )?;
+    if let Some((charges, submissions, attempts, failures, next)) = budget {
+        // Consume each superseded version once, including across an explicit
+        // user retry, which resets the budget on the current task only.
+        tx.execute(
+            "UPDATE cloud_tasks SET error_code='workflow_budget_transferred'
+             WHERE provider='llm' AND target_kind='workflow' AND target_id=?1
+               AND state='superseded' AND error_code IS NOT 'workflow_budget_transferred'",
+            [id],
+        )
+        .map_err(|e| e.to_string())?;
+        let restored = tx
+            .execute(
+                "UPDATE cloud_tasks SET possible_charges=?3,submit_attempts=?4,attempts=?5,
+                    retry_failures=?6,next_attempt_ms=max(next_attempt_ms,?7),active_request=NULL,
+                    state=CASE WHEN ?3>=3 THEN 'failed' ELSE 'pending' END,
+                    error_code=CASE WHEN ?3>=3 THEN 'paid_retry_exhausted' END
+                 WHERE provider='llm' AND target_kind='workflow' AND target_id=?1
+                   AND target_version=?2 AND processor_version=?8 AND state='pending'",
+                params![
+                    id,
+                    digest,
+                    charges,
+                    submissions,
+                    attempts,
+                    failures,
+                    next,
+                    PROCESSOR
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        if restored != 1 {
+            return Err("workflow_retry_budget_unavailable".into());
+        }
+    }
+    Ok(())
 }
 
 fn dispatch_available(

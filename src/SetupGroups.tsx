@@ -1,7 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useRef, useState } from "react";
 import { core, type ServiceState, userError } from "./api";
-import { Button, Switch } from "./Controls";
+import {
+	Button,
+	ChoiceInput,
+	DisclosureSummary,
+	Icon,
+	SurfaceButton,
+	Switch,
+} from "./Controls";
 import { sourceStatus } from "./capture-status";
 import { LoadBoundary } from "./LoadingState";
 import { audioPermissionHelp, desktopPlatform } from "./platform";
@@ -62,9 +69,7 @@ export function ModelPreparation({
 					{models?.phase === "ready" ? (
 						<span className="setup-ready" role="status">
 							已就绪
-							<span className="setup-success-check" aria-hidden="true">
-								✓
-							</span>
+							<Icon name="check" />
 						</span>
 					) : (
 						<Button
@@ -91,24 +96,24 @@ export function ModelPreparation({
 					{failure && (
 						<p className="error" role="alert">
 							{failure}{" "}
-							<button
+							<SurfaceButton
+								variant="text"
 								className="setup-text-button"
-								type="button"
 								onClick={() => void onRefresh()}
 							>
 								刷新状态
-							</button>
+							</SurfaceButton>
 						</p>
 					)}
 					{models?.phase === "ready" && models.speaker_phase !== "ready" && (
 						<details className="setup-help">
-							<summary>
+							<DisclosureSummary>
 								{models.speaker_phase === "failed"
 									? "人物识别待重试"
 									: models.speaker_phase === "missing"
 										? "人物识别文件缺失"
 										: "人物识别准备中"}
-							</summary>
+							</DisclosureSummary>
 							<p>
 								{modelLabels[models.speaker_phase]} · 不影响完成设置
 								{models.speaker_error
@@ -278,11 +283,9 @@ export function SourcePreparation({
 							return (
 								<div className="setup-permission-item" key={source}>
 									{ready && !unavailable ? (
-										<span className="setup-permission-ready" role="status">
+										<span className="setup-ready" role="status">
 											{label} · {readyLabel}
-											<span className="setup-success-check" aria-hidden="true">
-												✓
-											</span>
+											<Icon name="check" />
 										</span>
 									) : (
 										<Button
@@ -407,15 +410,16 @@ export function SourcePreparation({
 					})}
 				</div>
 				{compact && (
-					<button
+					<SurfaceButton
+						variant="text"
 						className="setup-text-button setup-source-options-toggle"
-						type="button"
 						aria-label="选择声音来源与授权帮助"
 						aria-expanded={sourceOptionsOpen}
 						onClick={() => setSourceOptionsOpen(!sourceOptionsOpen)}
 					>
 						调整
-					</button>
+						<Icon name="down" />
+					</SurfaceButton>
 				)}
 			</div>
 			{!compact && sourceMutation.busy && (
@@ -447,7 +451,7 @@ export function SourcePreparation({
 								: state?.system_enabled;
 						return (
 							<label className="setup-source" key={source}>
-								<input
+								<ChoiceInput
 									type="checkbox"
 									checked={enabled ?? false}
 									disabled={!!busy || !state}
@@ -458,9 +462,9 @@ export function SourcePreparation({
 						);
 					})}
 					<div className="setup-source-recovery">
-						<button
+						<SurfaceButton
+							variant="text"
 							className="setup-text-button"
-							type="button"
 							disabled={!!busy}
 							onClick={() =>
 								void perform("system", () =>
@@ -469,11 +473,11 @@ export function SourcePreparation({
 							}
 						>
 							系统设置 ↗
-						</button>
+						</SurfaceButton>
 						{state?.system_enabled && (
-							<button
+							<SurfaceButton
+								variant="text"
 								className="setup-text-button"
-								type="button"
 								disabled={!!busy}
 								onClick={() =>
 									void perform("system", () =>
@@ -484,7 +488,7 @@ export function SourcePreparation({
 								}
 							>
 								重新检查电脑声音
-							</button>
+							</SurfaceButton>
 						)}
 					</div>
 					<p>{audioPermissionHelp()}</p>
@@ -512,7 +516,7 @@ export function SourcePreparation({
 			)}
 			{!compact && (
 				<details className="setup-help">
-					<summary>授权遇到问题</summary>
+					<DisclosureSummary>授权遇到问题</DisclosureSummary>
 					<p>
 						{audioPermissionHelp()}
 						电脑声音可点击重新验证。授权检查不保存或上传声音。

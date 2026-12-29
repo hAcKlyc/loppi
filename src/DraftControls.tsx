@@ -2,7 +2,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
 import { core, dayBounds, type TimelineItem } from "./api";
-import { Button, Modal } from "./Controls";
+import { Button, Modal, SurfaceButton, TextArea } from "./Controls";
 import {
 	contains,
 	type DetailDraft,
@@ -164,7 +164,7 @@ export function DraftDialogs({
 				description="没有找到原时刻的记录。可复制草稿后重新核对。"
 				onClose={close}
 			>
-				<textarea
+				<TextArea
 					className="lost-draft"
 					readOnly
 					aria-label="保留的草稿"
@@ -201,8 +201,8 @@ export function DraftDialogs({
 							正在核对清理结果
 						</div>
 					) : (
-						<button
-							type="button"
+						<SurfaceButton
+							variant="row"
 							className="draft-link"
 							key={d.key}
 							disabled={checking}
@@ -214,7 +214,7 @@ export function DraftDialogs({
 								{d.sentence ? "文字修正" : "笔记"}
 								{d.submission ? " · 保存结果待确认" : ""}
 							</span>
-						</button>
+						</SurfaceButton>
 					),
 				)}
 			</div>

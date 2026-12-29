@@ -53,7 +53,11 @@ let submitted, scope, staleDay, nextDay, staleMoments;
 let dayMode='normal';
 const oldNote={id:'old-note',kind:'comment',anchor_ms:day,text:'old note'};
 const manual={id:null,manual_range_id:'actual-run',started_ms:day,ended_ms:day+30000,sources:'microphone'};
-const person=(name)=>({id:'synthetic',display_name:name,sample_count:0,created_ms:0,revision:generation+1,enrollment_pending:false});
+const samples=[
+  {id:'historical',person_id:'synthetic',source:'system',started_ms:day,ended_ms:day+4000,revision:14,audio_available:true},
+  {id:'current',person_id:'synthetic',source:'microphone',started_ms:day+5000,ended_ms:day+9000,revision:17,audio_available:false},
+];
+const person=(name)=>({id:'synthetic',display_name:name,sample_count:samples.length,created_ms:0,revision:generation+1,enrollment_pending:false});
 mockIPC((command,args)=>{
   if (command==='onboarding_status')return {completed:true};
   if (command==='entry_snapshot')return {sequence:++sequence,state:{...state,cleanup_generation:generation},error:null,mode:'top',appearance:'sleeping',control:'resume',detail:null,notice:null};
@@ -61,6 +65,12 @@ mockIPC((command,args)=>{
   if (command==='login_item_status')return 1;
   if (command!=='core_request')return null;
   const type=args.request.type;
+  if(type==='voice_samples')return {type,samples:[...samples]};
+  if(type==='remove_voice_sample'){
+    submitted=args.request;
+    samples.shift();
+    return {type:'ok'};
+  }
   if(type==='rename_person'){
     submitted=args.request;
     return {type:'error',code:'revision_conflict',message:'simulated'};
@@ -151,6 +161,21 @@ try {
   });
   mode='editor';await open('人物库');
   await settle(()=>q('.people-list-row').click());
+  assert.match(q('.person-profile').textContent,/2 个声纹样例/);
+  const sampleRows=()=>[...document.querySelectorAll('.voice-sample-row')];
+  assert.equal(sampleRows().length,2);
+  assert.doesNotMatch(sampleRows()[0].textContent,/未用于识别/);
+  assert.doesNotMatch(sampleRows()[1].textContent,/未用于识别/);
+  assert.equal(q('[aria-label="播放样例 1"]').disabled,false);
+  assert.equal(q('[aria-label="播放样例 2"]').disabled,true);
+  assert(!q('.people-page input[type=checkbox],.people-page [role=switch]'));
+  await settle(()=>q('[aria-label="删除样例 1"]').click());
+  const confirmDelete=()=>[...document.querySelectorAll('dialog button')].find(el=>el.textContent==='确认删除');
+  assert.match(q('dialog').textContent,/不再用于识别/);
+  await settle(()=>confirmDelete().click());
+  assert.deepEqual(submitted,{type:'remove_voice_sample',sample_id:'historical',expected_revision:14});
+  assert.equal(sampleRows().length,1);
+  assert.doesNotMatch(sampleRows()[0].textContent,/未用于识别/);
   await settle(()=>q('.person-name-button').click());
   await input(q('.person-name-editor input'),'preserve me');
   const expectedRevision=generation+1;
@@ -209,5 +234,5 @@ try {
   assert(!q('.day-map-moment'),'a successful timeline cannot revive old notes');
   dayMode='empty';generation++;await settle(focus);
   await settle(staleMoments);assertRevoked();
-  console.log('PASS: People demand, 600 s idle, retry, stale state, phase change, coalescing, cleanup and unmount');
+  console.log('PASS: People demand, 600 s idle, mixed sample list and deletion, retry, stale state, phase change, coalescing, cleanup and unmount');
 } finally { await settle(()=>root.unmount());clearMocks();dom.window.close();Date.now=nativeNow; }

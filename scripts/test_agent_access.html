@@ -30,12 +30,22 @@ document.getElementById('run').onclick=async()=>{
  const output=document.getElementById('result');output.textContent='检查中…';
  try{
   await waitFor(()=>button('复制配置'));
+  const checkPanels=()=>{
+   const tabs=document.querySelectorAll('[role=tab]');
+   assert(tabs.length===2 && document.querySelectorAll('[role=tabpanel]:not([hidden])').length===1,'接入页签面板数量错误');
+   for(const item of tabs){
+    const panel=document.getElementById(item.getAttribute('aria-controls'));
+    assert(panel?.getAttribute('aria-labelledby')===item.id && panel.tabIndex===0 && panel.hidden===(item.getAttribute('aria-selected')!=='true'),'面板与页签未配对');
+   }
+  };
+  checkPanels();
   button('复制配置').click();await waitFor(()=>copied.includes('mcpServers'));
   document.querySelector('input[value=codex]')?.click();await wait(30);
   assert(document.querySelector('.agent-code').textContent.includes('[mcp_servers.loppi]'),'MCP配置名不正确');
   const tab=document.querySelector('[role=tab][aria-selected=true]');tab.focus();tab.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));
   assert(document.activeElement?.textContent==='CLI + Skill','键盘焦点错误');document.activeElement.click();
   await waitFor(()=>button('复制安装提示词'));
+  checkPanels();
   button('复制安装提示词').click();await waitFor(()=>copied===prompt);
   assert(!document.querySelector('details')&&!document.querySelector('footer'),'冗余区域仍存在');
   copyFails=true;button('复制安装提示词').click();await waitFor(()=>document.querySelector('.agent-copy-feedback').textContent.includes('复制失败'));copyFails=false;

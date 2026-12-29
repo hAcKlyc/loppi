@@ -2,12 +2,17 @@ import { useEffect, useRef, useState } from "react";
 import { userError } from "./api";
 import {
 	Button,
+	ChoiceInput,
+	DisclosureSummary,
 	Field,
 	Icon,
 	IconButton,
 	Modal,
 	SegmentedOptions,
+	Select,
 	TabPanel,
+	TextArea,
+	TextInput,
 } from "./Controls";
 import {
 	inputLabel,
@@ -62,7 +67,7 @@ function TagChoices({
 		<div className="workflow-tag-options">
 			{tags.map((tag) => (
 				<label key={tag.id}>
-					<input
+					<ChoiceInput
 						type="checkbox"
 						checked={ids.includes(tag.id)}
 						disabled={disabled}
@@ -583,7 +588,7 @@ export function WorkflowSettings({
 									{!editorValid && <small>至少选择一个触发标签。</small>}
 								</div>
 								<details className="workflow-config-disclosure">
-									<summary>音频发送</summary>
+									<DisclosureSummary>音频发送</DisclosureSummary>
 									<p>
 										设置适用于后续处理。补转时会把符合条件的音频发送给精转服务，已有稿件会优先复用。
 									</p>
@@ -593,7 +598,7 @@ export function WorkflowSettings({
 							<>
 								<Field label={editor.kind === "tag" ? "标签名称" : "策略名称"}>
 									{(attributes) => (
-										<input
+										<TextInput
 											{...attributes}
 											disabled={locked}
 											value={editor.value.name}
@@ -614,7 +619,7 @@ export function WorkflowSettings({
 								{editor.kind === "tag" ? (
 									<Field label="判断标准">
 										{(attributes) => (
-											<textarea
+											<TextArea
 												{...attributes}
 												disabled={locked}
 												rows={4}
@@ -639,7 +644,7 @@ export function WorkflowSettings({
 											description="所选转录稿会发送给已配置的生成服务。"
 										>
 											{(attributes) => (
-												<select
+												<Select
 													{...attributes}
 													disabled={locked}
 													value={editor.value.input}
@@ -658,12 +663,12 @@ export function WorkflowSettings({
 												>
 													<option value="coarse">粗转录</option>
 													<option value="precise">精转录</option>
-												</select>
+												</Select>
 											)}
 										</Field>
 										<Field label="生成指令">
 											{(attributes) => (
-												<textarea
+												<TextArea
 													{...attributes}
 													disabled={locked}
 													rows={6}

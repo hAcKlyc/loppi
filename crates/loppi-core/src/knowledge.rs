@@ -1,3 +1,6 @@
+mod history;
+mod identification;
+pub use identification::extraction_pending;
 pub(crate) mod enrollment;
 pub use enrollment::{VoiceQuality, enrollment_quality, prepare_enrollment, publish_enrollment};
 
@@ -96,6 +99,8 @@ pub fn init(db: &Connection) -> Result<(), String> {
            ON speaker_bindings(current_segment_id,state);
          CREATE UNIQUE INDEX IF NOT EXISTS speaker_bindings_one_active
            ON speaker_bindings(current_segment_id) WHERE state='active';
+         CREATE TABLE IF NOT EXISTS voice_historical_bindings(
+           binding_id TEXT PRIMARY KEY,person_id TEXT NOT NULL);
          DROP VIEW IF EXISTS precise_identity_projection;
          DROP VIEW IF EXISTS precise_speaker_projection;
          DROP VIEW IF EXISTS precise_group_membership;
@@ -123,15 +128,15 @@ pub fn init(db: &Connection) -> Result<(), String> {
              AND g.speaker_label=p.speaker_label;
          CREATE VIEW precise_identity_projection AS
            SELECT projection.segment_id,projection.speaker,
-             CASE WHEN b.origin='automatic' AND projection.speaker IS NULL
-                  THEN NULL ELSE b.person_id END AS person_id,
-             CASE WHEN b.origin='automatic' AND projection.speaker IS NULL
-                  THEN NULL ELSE person.display_name END AS person_name,
-             CASE WHEN b.origin='automatic' AND projection.speaker IS NULL
-                  THEN NULL ELSE b.origin END AS person_origin
+             b.person_id, person.display_name AS person_name, b.origin AS person_origin
            FROM precise_speaker_projection projection
            LEFT JOIN speaker_bindings b ON b.current_segment_id=projection.segment_id
-              AND b.state='active'
+              AND b.state='active' AND (b.origin='manual' OR EXISTS(SELECT 1 FROM voice_historical_bindings h
+                WHERE h.binding_id=b.id) OR (
+                b.origin='automatic'
+                AND EXISTS(SELECT 1 FROM voice_observations o JOIN identity_state i ON i.id=1
+                  WHERE o.segment_id=b.current_segment_id AND o.state='ready'
+                  AND o.matched_generation=i.generation)))
            LEFT JOIN people person ON person.id=b.person_id;
          CREATE TABLE IF NOT EXISTS denied_matches (
            segment_id TEXT NOT NULL,
@@ -278,6 +283,14 @@ pub fn init(db: &Connection) -> Result<(), String> {
         )
         .map_err(|error| error.to_string())?;
     }
+    crate::storage::migrate(db,"voice_retry_v1","ALTER TABLE voice_observations ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE voice_observations ADD COLUMN available_ms INTEGER NOT NULL DEFAULT 0;
+      CREATE INDEX voice_observations_retry ON voice_observations(available_ms,updated_ms,segment_id) WHERE state='pending';
+      CREATE INDEX voice_samples_model_page ON voice_samples(model_version,id) WHERE revoked_ms IS NULL;
+      CREATE INDEX voice_observations_unmatched ON voice_observations(matched_generation,updated_ms,segment_id) WHERE state='ready';")?;
+    db.execute_batch("CREATE INDEX IF NOT EXISTS voice_samples_segment_revision ON voice_samples(segment_id,id) WHERE revoked_ms IS NULL;").map_err(|e|e.to_string())?;
+    enrollment::init(db)?;
+    enrollment::migrate_samples(db)?;
     // The matcher already replays ready observations after a generation
     // change. Previous automatic names spread one matching utterance to its
     // entire cloud speaker group. Cloud labels can contain different people,
@@ -298,14 +311,15 @@ pub fn init(db: &Connection) -> Result<(), String> {
         [],
     )
     .map_err(|error| error.to_string())?;
-    crate::storage::migrate(db,"voice_retry_v1","ALTER TABLE voice_observations ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
-      ALTER TABLE voice_observations ADD COLUMN available_ms INTEGER NOT NULL DEFAULT 0;
-      CREATE INDEX voice_observations_retry ON voice_observations(available_ms,updated_ms,segment_id) WHERE state='pending';
-      CREATE INDEX voice_samples_model_page ON voice_samples(model_version,id) WHERE revoked_ms IS NULL;
-      CREATE INDEX voice_observations_unmatched ON voice_observations(matched_generation,updated_ms,segment_id) WHERE state='ready';")?;
-    db.execute_batch("CREATE INDEX IF NOT EXISTS voice_samples_segment_revision ON voice_samples(segment_id,id) WHERE revoked_ms IS NULL;").map_err(|e|e.to_string())?;
-    enrollment::init(db)?;
-    Ok(())
+
+    db.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS observation_quality_cleanup
+        AFTER DELETE ON voice_observations BEGIN
+          DELETE FROM voice_observation_quality WHERE segment_id=old.segment_id;
+        END;",
+    )
+    .map_err(|e| e.to_string())?;
+    history::init(db)
 }
 
 fn visible_segment(
@@ -381,7 +395,7 @@ fn legacy_segment_revision_part(
         "SELECT id||':'||state||':'||revision||':'||text FROM text_corrections
          WHERE current_segment_id=?1 ORDER BY id",
         "SELECT id||':'||person_id||':'||origin||':'||apply_scope||':'||state
-         FROM speaker_bindings WHERE current_segment_id=?1 ORDER BY id",
+         FROM speaker_bindings b WHERE current_segment_id=?1 ORDER BY id",
         "SELECT id||':'||person_id FROM voice_samples
          WHERE (segment_id=?1 OR id IN(SELECT sample_id FROM voice_sample_parts WHERE segment_id=?1))
            AND revoked_ms IS NULL ORDER BY id",
@@ -401,6 +415,7 @@ fn legacy_segment_revision_part(
 // Parts retain the exact historical digest encoding for already-open clients.
 struct RevisionParts {
     group: String,
+    owners: Vec<String>,
     parts: Vec<String>,
 }
 fn revision_parts(
@@ -410,7 +425,8 @@ fn revision_parts(
     let ids = serde_json::to_string(ids).map_err(|e| e.to_string())?;
     let mut output = std::collections::HashMap::new();
     let mut stmt = db.prepare("SELECT p.id,p.source,p.started_ms,p.ended_ms,p.text,p.speaker_scope,
-      coalesce(p.speaker_label,''),coalesce(a.group_id,g.group_id,'') FROM precise_segments p
+      coalesce(p.speaker_label,''),coalesce(a.group_id,g.group_id,''),
+      json_array(t.target_kind,t.target_id,t.target_version) FROM precise_segments p
       JOIN transcript_tasks t ON t.id=p.task_id AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
       LEFT JOIN local_speaker_assignments a ON a.segment_id=p.id
       LEFT JOIN speaker_groups g ON g.speaker_scope=p.speaker_scope AND g.speaker_label=p.speaker_label
@@ -432,22 +448,30 @@ fn revision_parts(
                     r.get::<_, String>(6)?,
                     r.get::<_, String>(7)?,
                 ),
+                r.get::<_, String>(8)?,
             ))
         })
         .map_err(|e| e.to_string())?
     {
-        let (id, row) = row.map_err(|e| e.to_string())?;
-        output.insert(
-            id.clone(),
-            RevisionParts {
+        let (id, row, owner) = row.map_err(|e| e.to_string())?;
+        output
+            .entry(id.clone())
+            .or_insert_with(|| RevisionParts {
                 group: row.6.clone(),
+                owners: Vec::new(),
                 parts: vec![format!("{id}:{row:?}")],
-            },
-        );
+            })
+            .owners
+            .push(owner);
+    }
+    // A split/merge may move an unchanged utterance across the boundary of
+    // "all in this event". Include each current target in group revisions only.
+    for part in output.values_mut() {
+        part.owners.sort_unstable();
     }
     for sql in [
         "SELECT current_segment_id,id||':'||state||':'||revision||':'||text FROM text_corrections WHERE current_segment_id IN(SELECT value FROM json_each(?1)) ORDER BY current_segment_id,id",
-        "SELECT current_segment_id,id||':'||person_id||':'||origin||':'||apply_scope||':'||state FROM speaker_bindings WHERE current_segment_id IN(SELECT value FROM json_each(?1)) ORDER BY current_segment_id,id",
+        "SELECT current_segment_id,id||':'||person_id||':'||origin||':'||apply_scope||':'||state FROM speaker_bindings b WHERE current_segment_id IN(SELECT value FROM json_each(?1)) ORDER BY current_segment_id,id",
         "SELECT p.segment_id,s.id||':'||s.person_id FROM voice_samples s JOIN
           (SELECT id AS sample_id,segment_id FROM voice_samples WHERE segment_id IN(SELECT value FROM json_each(?1))
            UNION SELECT sample_id,segment_id FROM voice_sample_parts WHERE segment_id IN(SELECT value FROM json_each(?1))) p
@@ -492,6 +516,9 @@ fn group_revision(db: &Connection, group: &str) -> Result<i64, String> {
         for id in &ids {
             if let Some(part) = parts.get(id) {
                 append_revision(&mut hash, part);
+                for owner in &part.owners {
+                    revision_part(&mut hash, owner);
+                }
             }
         }
         after = ids.last().unwrap().clone();
@@ -666,7 +693,8 @@ pub fn people(db: &Connection) -> Result<Vec<PersonView>, String> {
     let mut stmt = db
         .prepare(
             "SELECT p.id,p.display_name,p.created_ms,count(s.id)
-         FROM people p LEFT JOIN voice_samples s ON s.person_id=p.id AND s.revoked_ms IS NULL
+         FROM people p LEFT JOIN voice_samples s ON s.person_id=p.id
+           AND s.revoked_ms IS NULL
          GROUP BY p.id ORDER BY lower(p.display_name),p.created_ms,p.id",
         )
         .map_err(|error| error.to_string())?;
@@ -688,8 +716,7 @@ pub fn people(db: &Connection) -> Result<Vec<PersonView>, String> {
     for person in &mut people {
         person.enrollment_pending = db.query_row("SELECT EXISTS(SELECT 1 FROM voice_enrollment_requests WHERE person_id=?1
           UNION ALL SELECT 1 FROM voice_enrollments WHERE person_id=?1 AND state IN ('pending','processing')
-          UNION ALL SELECT 1 FROM voice_observations o JOIN speaker_bindings b ON b.current_segment_id=o.segment_id
-            WHERE b.person_id=?1 AND b.state='active' AND b.origin='manual' AND o.state IN ('pending','processing'))",
+)",
           [person.id.to_string()],|r|r.get(0)).map_err(|e|e.to_string())?;
         person.revision = object_revision(db, "person", person.id)?;
     }
@@ -1222,7 +1249,9 @@ pub(crate) fn search_empty_reason_for_sources(
 ) -> Result<String, String> {
     if person_id.is_some() {
         let pending:i64=db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM voice_observations WHERE state IN ('pending','processing')
+            "SELECT EXISTS(SELECT 1 FROM voice_observations WHERE
+             (state IN ('pending','processing') OR (state='ready' AND
+              matched_generation<(SELECT generation FROM identity_state WHERE id=1)))
              AND started_ms<?2 AND ended_ms>?1 AND (?3=3 OR source='microphone' AND ?3&1!=0 OR source='system' AND ?3&2!=0))",params![start,end,sources],|r|r.get(0)
         ).map_err(|error|error.to_string())?;
         if pending != 0 {
@@ -1314,7 +1343,7 @@ pub fn rename_person(tx: &Transaction<'_>, id: Uuid, name: &str, now: i64) -> Re
     let name = validate_name(name)?;
     let updated = tx
         .execute(
-            "UPDATE people SET display_name=?2,updated_ms=?3 WHERE id=?1",
+            "UPDATE people SET display_name=?2,updated_ms=max(updated_ms+1,?3) WHERE id=?1",
             params![id.to_string(), name, now],
         )
         .map_err(|error| error.to_string())?;
@@ -1326,8 +1355,16 @@ pub fn rename_person(tx: &Transaction<'_>, id: Uuid, name: &str, now: i64) -> Re
 
 pub fn delete_person(tx: &Transaction<'_>, id: Uuid) -> Result<(), String> {
     let id = id.to_string();
-    tx.execute("DELETE FROM voice_samples WHERE person_id=?1", params![id])
-        .map_err(|error| error.to_string())?;
+    tx.execute(
+        "DELETE FROM voice_observations WHERE segment_id IN (
+      SELECT current_segment_id FROM speaker_bindings WHERE person_id=?1 AND state='active'
+      UNION SELECT original_segment_id FROM speaker_bindings WHERE person_id=?1
+       AND state IN ('active','pending_review'))",
+        [&id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM voice_samples WHERE person_id=?1", [&id])
+        .map_err(|e| e.to_string())?;
     tx.execute(
         "DELETE FROM speaker_bindings WHERE person_id=?1",
         params![id],
@@ -1366,21 +1403,30 @@ fn current_scope_segments(
             |r| r.get(0),
         )
         .map_err(|_| "speaker is unknown".to_owned())?;
-    // Check current task membership in the same read as group membership.
-    // Shared ASR tasks can appear in multiple events. EXISTS keeps one row per
-    // segment even when several current references contain it.
+    // Splitting events can leave one physical ASR task referenced by both
+    // halves. Group IDs alone no longer establish the user's selection.
+    // If a seed has multiple current owners, restrict selection to their
+    // intersection so an ambiguous reference cannot expand the selected scope.
     let mut stmt = db
         .prepare(&format!(
-            "SELECT p.id,p.source,p.started_ms,p.ended_ms FROM precise_group_membership g
+            "WITH seed AS MATERIALIZED (
+               SELECT t.target_kind,t.target_id,t.target_version FROM precise_segments s
+               JOIN transcript_tasks t ON t.id=s.task_id AND s.started_ms>=t.started_ms
+                 AND s.ended_ms<=t.ended_ms WHERE s.id=?2 AND {PRECISE_VISIBLE}
+             )
+             SELECT p.id,p.source,p.started_ms,p.ended_ms FROM precise_group_membership g
              CROSS JOIN precise_segments p ON p.id=g.segment_id
-             WHERE g.group_id=?1 AND EXISTS (
-               SELECT 1 FROM transcript_tasks t WHERE t.id=p.task_id
-               AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms AND {PRECISE_VISIBLE}
-             ) ORDER BY p.started_ms,p.id"
+             WHERE g.group_id=?1 AND EXISTS(SELECT 1 FROM seed)
+             AND NOT EXISTS (SELECT 1 FROM seed s WHERE NOT EXISTS (
+               SELECT 1 FROM transcript_tasks t WHERE t.id=p.task_id AND t.state='complete'
+               AND t.target_kind=s.target_kind AND t.target_id=s.target_id
+               AND t.target_version=s.target_version
+               AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
+             )) ORDER BY p.started_ms,p.id"
         ))
         .map_err(|e| e.to_string())?;
     let selected = stmt
-        .query_map(params![group], |r| {
+        .query_map(params![group, segment_id.to_string()], |r| {
             let id: String = r.get(0)?;
             Ok((
                 Uuid::parse_str(&id).map_err(|_| rusqlite::Error::InvalidQuery)?,
@@ -1529,7 +1575,7 @@ pub fn bind_speaker(
     let person = person_id.to_string();
     let mut previous_binding = tx
         .prepare_cached(
-            "SELECT person_id FROM speaker_bindings WHERE current_segment_id=?1
+            "SELECT person_id,origin='manual' FROM speaker_bindings WHERE current_segment_id=?1
          AND state='active'",
         )
         .map_err(|error| error.to_string())?;
@@ -1555,11 +1601,19 @@ pub fn bind_speaker(
         .map_err(|error| error.to_string())?;
     for (id, source, start, end) in selected {
         let id = id.to_string();
-        let previous: Option<String> = previous_binding
-            .query_row([&id], |r| r.get(0))
+        let previous: Option<(String, bool)> = previous_binding
+            .query_row([&id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
             .map_err(|error| error.to_string())?;
-        if let Some(old) = previous {
+        if let Some((old, manual)) = previous {
+            // Reconfirming the same manual identity must not invalidate its sample provenance.
+            if manual && old == person {
+                continue;
+            }
+            if !manual {
+                tx.execute("DELETE FROM voice_observations WHERE segment_id=?1", [&id])
+                    .map_err(|e| e.to_string())?;
+            }
             if old != person {
                 tx.execute(
                     "INSERT OR IGNORE INTO denied_matches VALUES (?1,?2,?3)",
@@ -1615,7 +1669,7 @@ pub fn bind_speaker(
                 .map_err(|e| e.to_string())?;
         }
     }
-    enrollment::request(tx, &selected_ids, person_id, now)?;
+    // A transcript correction never enrolls a voice.
     rebuild_for_segment(tx, segment_id, now)?;
     Ok(())
 }
@@ -1639,6 +1693,12 @@ pub fn unbind_speaker(
             .map_err(|error| error.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
+        // Explicitly keeping a turn anonymous also invalidates work in flight.
+        tx.execute(
+            "DELETE FROM voice_observations WHERE segment_id=?1",
+            [id.to_string()],
+        )
+        .map_err(|e| e.to_string())?;
         for person in former {
             tx.execute(
                 "INSERT OR IGNORE INTO denied_matches VALUES (?1,?2,?3)",
@@ -1672,16 +1732,12 @@ pub fn unbind_speaker(
     Ok(())
 }
 
-fn maybe_add_sample(
+pub fn add_voice_sample(
     tx: &Transaction<'_>,
     segment_id: Uuid,
-    person_id: Uuid,
+    entire: bool,
     now: i64,
-) -> Result<bool, String> {
-    enrollment::add_single(tx, segment_id, person_id, now)
-}
-
-pub fn add_voice_sample(tx: &Transaction<'_>, segment_id: Uuid, now: i64) -> Result<(), String> {
+) -> Result<(), String> {
     if visible_segment(tx, segment_id)?.is_none() {
         return Err("segment is no longer current".into());
     }
@@ -1696,15 +1752,15 @@ pub fn add_voice_sample(tx: &Transaction<'_>, segment_id: Uuid, now: i64) -> Res
         .optional()
         .map_err(|error| error.to_string())?;
     let person = person.ok_or_else(|| "confirm this speaker's person first".to_owned())?;
-    if !maybe_add_sample(
-        tx,
-        segment_id,
-        Uuid::parse_str(&person).map_err(|e| e.to_string())?,
-        now,
-    )? {
-        return Err("no eligible clean speaker sample".to_owned());
+    let person = Uuid::parse_str(&person).map_err(|error| error.to_string())?;
+    if entire {
+        let members = current_scope_segments(tx, segment_id, true)?;
+        let ids: Vec<_> = members.into_iter().map(|part| part.0).collect();
+        // request verifies that every current member is manually bound to this person.
+        enrollment::request(tx, &ids, person, now)
+    } else {
+        enrollment::add_explicit(tx, segment_id, person, now)
     }
-    Ok(())
 }
 
 pub fn remove_voice_sample(
@@ -1732,17 +1788,11 @@ pub fn remove_voice_sample(
         [],
     )
     .map_err(|error| error.to_string())?;
-    tx.execute(
-        "UPDATE speaker_bindings SET state='pending_review',current_segment_id=NULL,
-      updated_ms=?2 WHERE person_id=?1 AND state='active' AND origin='automatic'",
-        params![person, now],
-    )
-    .map_err(|error| error.to_string())?;
-    rebuild_for_segment(
-        tx,
-        Uuid::parse_str(&segment).map_err(|error| error.to_string())?,
-        now,
-    )?;
+    // A retained template can outlive its transcript.
+    let source = Uuid::parse_str(&segment).map_err(|error| error.to_string())?;
+    if visible_segment(tx, source)?.is_some() {
+        rebuild_for_segment(tx, source, now)?;
+    }
     Uuid::parse_str(&person).map_err(|error| error.to_string())
 }
 
@@ -1756,6 +1806,23 @@ pub struct VoiceWork {
 }
 
 impl VoiceWork {
+    /// Inspect all overlapping blocks and build the actual manifest under the
+    /// same store lock. New capture may have arrived since enrollment was queued.
+    pub fn manifests(
+        &self,
+        db: &Connection,
+    ) -> Result<Vec<(crate::events::CloudTask, Vec<crate::events::AudioPart>)>, String> {
+        if self.enrollment.is_some()
+            && !crate::events::contiguous_enrollment_audio(db, &self.source, self.start, self.end)?
+        {
+            return Err("speaker audio unavailable".into());
+        }
+        self.audio_ranges()
+            .into_iter()
+            .map(|(start, end)| crate::events::voice_manifest(db, &self.source, start, end))
+            .collect()
+    }
+
     pub fn audio_ranges(&self) -> Vec<(i64, i64)> {
         match &self.enrollment {
             Some(work) => work.parts.iter().map(|p| (p.start, p.end)).collect(),
@@ -1765,6 +1832,16 @@ impl VoiceWork {
 }
 
 pub fn recover_voice(db: &Connection) -> Result<(), String> {
+    // Re-extract an interrupted unknown query from retained media, never archive
+    // an unassigned vector just because the process stopped before publication.
+    db.execute(
+        "UPDATE voice_observations SET state='pending', vector=NULL, model_version=NULL
+        WHERE state='ready' AND matched_generation=0 AND NOT EXISTS (
+        SELECT 1 FROM speaker_bindings WHERE current_segment_id=voice_observations.segment_id
+        AND origin='automatic' AND state='active')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
     db.execute(
         "UPDATE voice_enrollments SET state='pending' WHERE state='processing'",
         [],
@@ -1954,23 +2031,7 @@ pub fn publish_voice(
         ],
     )
     .map_err(|e| e.to_string())?;
-    let manual: Option<String> = tx
-        .query_row(
-            "SELECT person_id FROM speaker_bindings
-      WHERE current_segment_id=?1 AND state='active' AND origin='manual'",
-            params![work.segment_id.to_string()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?;
-    if let Some(person) = manual {
-        maybe_add_sample(
-            &tx,
-            work.segment_id,
-            Uuid::parse_str(&person).map_err(|error| error.to_string())?,
-            now,
-        )?;
-    }
+    // Only explicit enrollment work can create a sample.
     tx.commit().map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -2077,7 +2138,7 @@ fn safe_session_merge(
                 continue;
             }
             same_request = true;
-            let scores = own_evidence
+            let mut scores = own_evidence
                 .iter()
                 .filter(|(scope, label, _)| scope == own_scope && label == own_label)
                 .flat_map(|(_, _, left)| {
@@ -2090,9 +2151,16 @@ fn safe_session_merge(
                             left.iter().zip(right).map(|(a, b)| a * b).sum::<f32>()
                         })
                 })
-                .collect::<Vec<_>>();
-            if !scores.iter().any(|score| *score >= SAME_REQUEST_MATCH_MIN)
-                || scores.iter().filter(|score| **score >= 0.70).count() < 2
+                .filter(|score| *score >= 0.70);
+            // We only need two qualifying pairs, at least one above the stricter floor.
+            let first = scores.next();
+            let second = scores.next();
+            if second.is_none()
+                || !first
+                    .into_iter()
+                    .chain(second)
+                    .chain(scores)
+                    .any(|score| score >= SAME_REQUEST_MATCH_MIN)
             {
                 return Ok((false, true));
             }
@@ -2106,31 +2174,24 @@ fn plan_session_merge(
     segment_id: Uuid,
     vector: &[u8],
 ) -> Result<Option<(String, String)>, String> {
-    let seed: (String, String, String, String, String, String) = tx
+    // Historical local assignments can exist without a cloud group. There
+    // is nothing to merge then, but the match queue must still advance.
+    let Some((seed, own_group)) = tx
         .query_row(
             "SELECT p.speaker_scope,p.speaker_label,p.source,t.target_kind,t.target_id,
-           t.target_version FROM precise_segments p
+           t.target_version,g.group_id FROM precise_segments p
+           JOIN speaker_groups g ON g.speaker_scope=p.speaker_scope AND g.speaker_label=p.speaker_label
            JOIN transcript_tasks t ON t.id=p.task_id AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms WHERE p.id=?1",
             params![segment_id.to_string()],
             |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
+                let seed = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?);
+                Ok((seed, r.get::<_, String>(6)?))
             },
         )
-        .map_err(|error| error.to_string())?;
-    let own_group: String = tx
-        .query_row(
-            "SELECT group_id FROM speaker_groups WHERE speaker_scope=?1 AND speaker_label=?2",
-            params![seed.0, seed.1],
-            |r| r.get(0),
-        )
-        .map_err(|error| error.to_string())?;
+        .optional()
+        .map_err(|error| error.to_string())? else {
+            return Ok(None);
+        };
     let mut stmt=tx.prepare(
         "SELECT DISTINCT g.group_id,o.vector,p.speaker_scope FROM voice_observations o
          JOIN precise_segments p ON p.id=o.segment_id
@@ -2325,7 +2386,7 @@ pub fn rebuild_speaker_groups(
     target_kind: &str,
     target_id: &str,
     target_version: &str,
-    now: i64,
+    _now: i64,
 ) -> Result<(), String> {
     let target = (target_kind, target_id, target_version);
     tx.execute(
@@ -2336,14 +2397,9 @@ pub fn rebuild_speaker_groups(
         params![target.0, target.1, target.2],
     )
     .map_err(|error| error.to_string())?;
-    tx.execute(
-        "UPDATE speaker_bindings SET state='revoked',current_segment_id=NULL,updated_ms=?4
-         WHERE state='active' AND origin='automatic' AND current_segment_id IN
-         (SELECT p.id FROM precise_segments p JOIN transcript_tasks t ON t.id=p.task_id AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
-          WHERE t.target_kind=?1 AND t.target_id=?2 AND t.target_version=?3)",
-        params![target.0, target.1, target.2, now],
-    )
-    .map_err(|error| error.to_string())?;
+    // Leave an existing automatic binding attached while revalidating it.
+    // The projection hides it until its generation is current. This preserves
+    // its revocation link and distinguishes it from unassigned work on restart.
     tx.execute(
         "UPDATE voice_observations SET matched_generation=0 WHERE segment_id IN
          (SELECT p.id FROM precise_segments p JOIN transcript_tasks t ON t.id=p.task_id AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
@@ -2404,7 +2460,15 @@ pub struct MatchInput {
     model: String,
     denied: std::collections::HashSet<String>,
 }
+#[cfg(test)]
 pub fn prepare_match(db: &Connection) -> Result<Option<MatchInput>, String> {
+    prepare_next_match(db, false)
+}
+
+pub fn prepare_next_match(
+    db: &Connection,
+    history_first: bool,
+) -> Result<Option<MatchInput>, String> {
     let generation: i64 = db
         .query_row(
             "SELECT generation FROM identity_state WHERE id=1",
@@ -2412,15 +2476,31 @@ pub fn prepare_match(db: &Connection) -> Result<Option<MatchInput>, String> {
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
-    let row: Option<(String, Vec<u8>, String)> = db
-        .query_row(
+    // With no table statistics SQLite otherwise prefers the state index and
+    // sorts the entire backlog on every single dequeue.
+    let mut stmt = db
+        .prepare_cached(
             "SELECT segment_id,vector,model_version FROM voice_observations
-      WHERE state='ready' AND matched_generation<?1 ORDER BY matched_generation,updated_ms,segment_id LIMIT 1",
-            [generation],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+         INDEXED BY voice_observations_unmatched
+         WHERE state='ready' AND matched_generation>=?2 AND matched_generation<?1
+         ORDER BY matched_generation,updated_ms,segment_id LIMIT 1",
         )
-        .optional()
         .map_err(|e| e.to_string())?;
+    let mut next = |minimum: i64| {
+        stmt.query_row(params![generation, minimum], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .optional()
+        .map_err(|e| e.to_string())
+    };
+    let mut row = next(i64::from(history_first))?;
+    if history_first && row.is_none() {
+        row = next(0)?;
+    }
     let Some((id, bytes, model)) = row else {
         return Ok(None);
     };
@@ -2449,7 +2529,7 @@ pub fn match_sample_page(
     input: &MatchInput,
     after: &str,
 ) -> Result<Vec<SampleRow>, String> {
-    db.prepare("SELECT id,person_id,vector FROM voice_samples WHERE revoked_ms IS NULL AND model_version=?1 AND id>?2 ORDER BY id LIMIT 256").map_err(|e|e.to_string())?
+    db.prepare("SELECT id,person_id,vector FROM voice_samples s WHERE revoked_ms IS NULL AND model_version=?1 AND id>?2 ORDER BY id LIMIT 256").map_err(|e|e.to_string())?
       .query_map(params![input.model,after],|r|Ok(SampleRow{id:r.get(0)?,person:r.get(1)?,bytes:r.get(2)?})).map_err(|e|e.to_string())?.collect::<Result<_,_>>().map_err(|e|e.to_string())
 }
 #[derive(Default)]
@@ -2465,21 +2545,23 @@ impl VoiceMatcher {
     }
     /// At most 4096 decoded samples are cached (about 3 MiB of vectors).
     /// Larger libraries are scored in bounded pages, never truncated.
-    pub fn select(
+    fn contender(
         &mut self,
         input: &MatchInput,
         page: impl FnMut(&str) -> Result<Vec<SampleRow>, String>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<(String, Option<f32>)>, String> {
         let ranking = self.rank(input, page)?;
         Ok(ranking
             .first()
-            .filter(|(_, value)| {
-                *value >= PERSON_MATCH_MIN
+            .filter(|(person, value)| {
+                // A negative correction must not promote the runner-up.
+                !input.denied.contains(person)
+                    && *value >= PERSON_MATCH_MIN
                     && ranking
                         .get(1)
                         .is_none_or(|(_, other)| *value - *other >= PERSON_MATCH_MARGIN)
             })
-            .map(|(person, _)| person.clone()))
+            .map(|(person, _)| (person.clone(), ranking.get(1).map(|(_, score)| *score))))
     }
     pub fn allows_enrollment(
         &mut self,
@@ -2504,9 +2586,6 @@ impl VoiceMatcher {
         let query = decode_vector(&input.bytes)?;
         let mut ranking: Vec<(String, f32)> = Vec::with_capacity(3);
         let mut score = |person: &str, sample: &[f32]| {
-            if input.denied.contains(person) {
-                return;
-            }
             let value = query.iter().zip(sample).map(|(a, b)| a * b).sum::<f32>();
             if let Some(prior) = ranking.iter_mut().find(|(id, _)| id == person) {
                 prior.1 = prior.1.max(value);
@@ -2568,24 +2647,41 @@ pub fn publish_match(
     let id = &input.id;
     let generation = input.generation;
     let segment = Uuid::parse_str(&id).map_err(|error| error.to_string())?;
-    // A generation changes when samples or denials change. Re-evaluate the
-    // old automatic answer within this transaction, including the case where
-    // no person now meets the threshold.
-    tx.execute(
-        "UPDATE speaker_bindings SET state='revoked',current_segment_id=NULL,updated_ms=?2
-         WHERE current_segment_id=?1 AND state='active' AND origin='automatic'",
-        params![id, now],
-    )
-    .map_err(|error| error.to_string())?;
-    if let Some(person) = selected {
-        // Only the utterance with matching local evidence receives a name.
-        apply_automatic_match(&tx, segment, &person, now)?;
+    // A library update may replay old observations that predate query
+    // quality scoring. Only new predictions are subject to the new policy.
+    let historical: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM speaker_bindings b JOIN voice_historical_bindings h
+           ON h.binding_id=b.id WHERE b.current_segment_id=?1 AND b.state='active')",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !historical {
+        tx.execute(
+            "UPDATE speaker_bindings SET state='revoked',current_segment_id=NULL,updated_ms=?2
+             WHERE current_segment_id=?1 AND state='active' AND origin='automatic'",
+            params![id, now],
+        )
+        .map_err(|error| error.to_string())?;
+        if let Some(person) = selected {
+            apply_automatic_match(&tx, segment, &person, now)?;
+        }
     }
     tx.execute(
         "UPDATE voice_observations SET matched_generation=?2 WHERE segment_id=?1",
         params![id, generation],
     )
     .map_err(|error| error.to_string())?;
+    // A rejected query has no future purpose. Do not retain its embedding for
+    // later library changes, even if a manual correction won the publication race.
+    tx.execute(
+        "DELETE FROM voice_observations WHERE segment_id=?1 AND NOT EXISTS(
+         SELECT 1 FROM speaker_bindings WHERE current_segment_id=?1
+           AND origin='automatic' AND state='active')",
+        [id],
+    )
+    .map_err(|e| e.to_string())?;
     tx.commit().map_err(|error| error.to_string())?;
     Ok(true)
 }
@@ -2613,8 +2709,7 @@ pub fn match_one_ready(db: &mut Connection, now: i64) -> Result<bool, String> {
     let Some(input) = prepare_match(db)? else {
         return Ok(false);
     };
-    let selected =
-        VoiceMatcher::default().select(&input, |after| match_sample_page(db, &input, after))?;
+    let selected = VoiceMatcher::default().identify(db, &input)?;
     publish_match(db, &input, selected, now)
 }
 
@@ -2889,7 +2984,9 @@ mod tests {
             }),
             now,
         )?;
-        group_ready_for_test(db, work.segment_id, vector)?;
+        if work.enrollment.is_none() {
+            group_ready_for_test(db, work.segment_id, vector)?;
+        }
         enrollment::drain_enrollment(db, now)
     }
 
@@ -3202,7 +3299,7 @@ mod tests {
         let mut matcher = VoiceMatcher::default();
         let mut calls = 0;
         let result = matcher
-            .select(&input, |after| {
+            .contender(&input, |after| {
                 calls += 1;
                 let start = if after.is_empty() {
                     0
@@ -3222,7 +3319,7 @@ mod tests {
                     .collect())
             })
             .unwrap();
-        assert_eq!(result, Some("winner".into()));
+        assert_eq!(result, Some(("winner".into(), Some(0.))));
         assert!(calls > 16);
         assert!(matcher.samples.len() <= 4096);
         assert!(matcher.key.is_none());
@@ -3234,12 +3331,12 @@ mod tests {
                 bytes: input.bytes.clone(),
             }])
         };
-        matcher.select(&input, page).unwrap();
+        matcher.contender(&input, page).unwrap();
         assert_eq!(
             matcher
-                .select(&input, |_| panic!("cache should be reused"))
+                .contender(&input, |_| panic!("cache should be reused"))
                 .unwrap(),
-            Some("winner".into())
+            Some(("winner".into(), None))
         );
     }
     #[test]
@@ -3732,6 +3829,389 @@ mod tests {
         (db, event, segments)
     }
 
+    // Independent synthetic enrollment without borrowing the query recording.
+    fn reference(db: &Connection, person: Uuid, scene: &str, start: i64, v: &[f32]) {
+        let id = Uuid::new_v4().to_string();
+        db.execute(
+            "INSERT INTO voice_samples VALUES(?1,?2,?3,'microphone',?4,?5,?6,?7,?4,NULL)",
+            params![
+                id,
+                person.to_string(),
+                Uuid::new_v4().to_string(),
+                start,
+                start + 3000,
+                encode_vector(v).unwrap(),
+                VOICE_MODEL_VERSION
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO precise_segments SELECT segment_id,?2,source,started_ms,ended_ms,
+                'synthetic',?2,NULL FROM voice_samples WHERE id=?1",
+            params![id, scene],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO voice_sample_parts SELECT id,segment_id,'synthetic' FROM voice_samples WHERE id=?1",
+            [&id],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO voice_sample_quality VALUES(?1,?2,3000)",
+            params![id, serde_json::to_string(&("event", scene, "1")).unwrap()],
+        )
+        .unwrap();
+        db.execute("UPDATE identity_state SET generation=generation+1", [])
+            .unwrap();
+    }
+
+    #[test]
+    fn one_quality_sample_suffices_but_never_the_query_itself() {
+        let (mut db, event, segments) = speaker_merge_fixture(&[("A", 0, 3000)]);
+        let id = segments[0].id.to_string();
+        let tx = db.transaction().unwrap();
+        let person = create_person(&tx, "示例甲", 62000).unwrap();
+        tx.commit().unwrap();
+        let mut vector = vec![0.0; VOICE_DIM];
+        vector[0] = 1.;
+        let work = take_voice(&mut db, 62001).unwrap().unwrap();
+        publish_voice(&mut db, &work, &vector, 62002).unwrap();
+        let mut matcher = VoiceMatcher::default();
+        let test = |db: &Connection, matcher: &mut VoiceMatcher| {
+            let input = prepare_match(db).unwrap().unwrap();
+            matcher.identify(db, &input).unwrap()
+        };
+        reference(&db, person, "A", segments[0].started_ms, &vector);
+        assert_eq!(test(&db, &mut matcher), None, "same audio interval");
+        db.execute(
+            "UPDATE voice_samples SET started_ms=71000,ended_ms=74000",
+            [],
+        )
+        .unwrap();
+        assert_eq!(test(&db, &mut matcher), Some(person.to_string()));
+        db.execute("UPDATE voice_sample_quality SET score=0", [])
+            .unwrap();
+        assert_eq!(test(&db, &mut matcher), None, "low-quality reference");
+        db.execute("UPDATE voice_sample_quality SET score=3000", [])
+            .unwrap();
+        db.execute("UPDATE voice_observation_quality SET score=0", [])
+            .unwrap();
+        assert_eq!(test(&db, &mut matcher), None, "insufficient quality");
+        db.execute("UPDATE voice_observation_quality SET score=3000", [])
+            .unwrap();
+        let input = prepare_match(&db).unwrap().unwrap();
+        let selected = matcher.identify(&db, &input).unwrap();
+        assert!(publish_match(&mut db, &input, selected, 62004).unwrap());
+        assert_eq!(
+            events::event_detail(&db, event, 0, 10)
+                .unwrap()
+                .precise_segments[0]
+                .person_id,
+            Some(person)
+        );
+        db.execute("UPDATE identity_state SET generation=generation+1", [])
+            .unwrap();
+        assert!(
+            events::event_detail(&db, event, 0, 10)
+                .unwrap()
+                .precise_segments[0]
+                .person_id
+                .is_none()
+        );
+        let stale = prepare_match(&db).unwrap().unwrap();
+        let old = matcher.identify(&db, &stale).unwrap();
+        let tx = db.transaction().unwrap();
+        delete_person(&tx, person).unwrap();
+        tx.commit().unwrap();
+        assert!(!publish_match(&mut db, &stale, old, 62007).unwrap());
+        matcher.refresh_generation(&db).unwrap();
+        assert!(matcher.samples.is_empty());
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM voice_observations WHERE segment_id=?1",
+                [id],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert!(
+            events::event_detail(&db, event, 0, 10)
+                .unwrap()
+                .precise_segments[0]
+                .person_id
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn one_reference_still_requires_absolute_score_and_competitor_margin() {
+        for (top, other, accepted) in [
+            (0.71_f32, None, false),
+            (0.93, Some(0.8), false),
+            (0.93, Some(0.7), true),
+        ] {
+            let (mut db, _, _) = speaker_merge_fixture(&[("A", 0, 3000)]);
+            let tx = db.transaction().unwrap();
+            let a = create_person(&tx, "甲", 62000).unwrap();
+            let b = create_person(&tx, "乙", 62001).unwrap();
+            tx.commit().unwrap();
+            let vector = |cosine: f32| {
+                let mut v = vec![0.; VOICE_DIM];
+                v[0] = cosine;
+                v[1] = (1. - cosine * cosine).sqrt();
+                v
+            };
+            reference(&db, a, "A", 71000, &vector(top));
+            if let Some(score) = other {
+                reference(&db, b, "B", 81000, &vector(score));
+            }
+            let work = take_voice(&mut db, 62002).unwrap().unwrap();
+            publish_voice(&mut db, &work, &vector(1.), 62003).unwrap();
+            let input = prepare_match(&db).unwrap().unwrap();
+            let matched = VoiceMatcher::default().identify(&db, &input).unwrap();
+            assert_eq!(matched, accepted.then(|| a.to_string()));
+        }
+    }
+
+    #[test]
+    fn denied_best_does_not_promote_another_person_or_keep_the_query() {
+        let (mut db, _, segments) = speaker_merge_fixture(&[("A", 0, 3000)]);
+        let mut v = vec![0.; VOICE_DIM];
+        v[0] = 1.;
+        let mut other = v.clone();
+        other[0] = 0.8;
+        other[1] = 0.6;
+        let tx = db.transaction().unwrap();
+        let a = create_person(&tx, "示例甲", 61001).unwrap();
+        let b = create_person(&tx, "示例乙", 61002).unwrap();
+        tx.commit().unwrap();
+        for (p, x) in [(a, &v), (b, &other)] {
+            reference(&db, p, "one", 71000, x);
+            reference(&db, p, "two", 81000, x);
+        }
+        let work = take_voice(&mut db, 62002).unwrap().unwrap();
+        publish_voice(&mut db, &work, &v, 62003).unwrap();
+        let mut matcher = VoiceMatcher::default();
+        let before = prepare_match(&db).unwrap().unwrap();
+        assert_eq!(matcher.identify(&db, &before).unwrap(), Some(a.to_string()));
+        db.execute(
+            "INSERT INTO denied_matches VALUES(?1,?2,62004)",
+            params![segments[0].id.to_string(), a.to_string()],
+        )
+        .unwrap();
+        let denied = prepare_match(&db).unwrap().unwrap();
+        assert_eq!(matcher.identify(&db, &denied).unwrap(), None);
+        assert!(match_one_ready(&mut db, 62005).unwrap());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM voice_observations", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM voice_observation_quality", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn split_event_limits_manual_scope_and_enrollment_to_the_selected_half() {
+        let (mut db, _, s) = speaker_merge_fixture(&[("A", 0, 4000), ("A", 6000, 10000)]);
+        db.execute_batch(
+            "CREATE TEMP TABLE right_event AS SELECT * FROM named_events;
+            UPDATE right_event SET id='second',started_ms=6000;
+            UPDATE named_events SET ended_ms=6000;
+            INSERT INTO named_events SELECT * FROM right_event;
+            INSERT INTO event_asr_refs SELECT 'second',task_id,6000,ended_ms FROM event_asr_refs;
+            UPDATE event_asr_refs SET ended_ms=6000 WHERE event_id!='second';",
+        )
+        .unwrap();
+        for segment in &s {
+            let chosen = current_scope_segments(&db, segment.id, true).unwrap();
+            assert_eq!(chosen.len(), 1);
+            assert_eq!(chosen[0].0, segment.id);
+        }
+        let tx = db.transaction().unwrap();
+        let person = create_person(&tx, "合成", 62000).unwrap();
+        for segment in &s {
+            bind_speaker(&tx, segment.id, person, false, 62002).unwrap();
+        }
+        add_voice_sample(&tx, s[0].id, true, 62003).unwrap();
+        let selection: String = tx
+            .query_row(
+                "SELECT parts_json FROM voice_enrollment_requests",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(selection.contains(&s[0].id.to_string()));
+        assert!(!selection.contains(&s[1].id.to_string()));
+        let old = object_revision(&tx, "speaker_group", s[0].id).unwrap();
+        tx.execute_batch(
+            "DELETE FROM event_asr_refs WHERE event_id='second';
+            DELETE FROM named_events WHERE id='second';
+            UPDATE event_asr_refs SET ended_ms=60000;
+            UPDATE named_events SET ended_ms=60000;",
+        )
+        .unwrap();
+        assert_eq!(current_scope_segments(&tx, s[0].id, true).unwrap().len(), 2);
+        assert!(
+            expect_revision(&tx, "speaker_group", s[0].id, old)
+                .unwrap_err()
+                .starts_with("revision_conflict")
+        );
+    }
+
+    #[test]
+    fn deleting_a_sample_keeps_other_evidence_until_rematch_after_restart() {
+        for enough in [true, false] {
+            let (mut db, event, s) = speaker_merge_fixture(&[("A", 0, 4000), ("A", 5000, 8000)]);
+            let tx = db.transaction().unwrap();
+            let person = create_person(&tx, "合成", 62000).unwrap();
+            bind_speaker(&tx, s[0].id, person, false, 62002).unwrap();
+            add_voice_sample(&tx, s[0].id, false, 62003).unwrap();
+            tx.commit().unwrap();
+            let mut v = vec![0.; VOICE_DIM];
+            v[0] = 1.;
+            let work = take_voice(&mut db, 62004).unwrap().unwrap();
+            assert!(work.enrollment.is_some());
+            publish_voice(&mut db, &work, &v, 62005).unwrap();
+            let local = voice_samples(&db, person).unwrap()[0].id;
+            if enough {
+                reference(&db, person, "Y", 80000, &v);
+            }
+            while let Some(work) = take_voice(&mut db, 62006).unwrap() {
+                publish_voice(&mut db, &work, &v, 62007).unwrap();
+            }
+            while match_one_ready(&mut db, 62008).unwrap() {}
+            let shown = |db: &Connection| {
+                events::event_detail(db, event, 0, 10)
+                    .unwrap()
+                    .precise_segments[1]
+                    .person_id
+            };
+            assert_eq!(shown(&db), Some(person));
+            let tx = db.transaction().unwrap();
+            tx.execute(
+                "UPDATE audio_blocks SET media_path=NULL,retention_decision='raw_audio'",
+                [],
+            )
+            .unwrap();
+            remove_voice_sample(&tx, local, 62009).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(shown(&db), None);
+            recover_voice(&db).unwrap();
+            while match_one_ready(&mut db, 62010).unwrap() {}
+            assert_eq!(shown(&db), enough.then_some(person));
+            assert!(review_items(&db).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn rematch_after_manual_correction_survives_restart_without_original_audio() {
+        let (mut db, event, s) =
+            speaker_merge_fixture(&[("A", 0, 3000), ("A", 5000, 8000), ("B", 9000, 12000)]);
+        let tx = db.transaction().unwrap();
+        let person = create_person(&tx, "合成", 62000).unwrap();
+        let other = create_person(&tx, "修正", 62000).unwrap();
+        tx.commit().unwrap();
+        let mut v = vec![0.; VOICE_DIM];
+        v[0] = 1.;
+        reference(&db, person, "X", 70000, &v);
+        reference(&db, person, "Y", 80000, &v);
+        for (i, segment) in s.iter().enumerate() {
+            let work = take_voice(&mut db, 62002).unwrap().unwrap();
+            assert_eq!(work.segment_id, segment.id);
+            publish_voice(&mut db, &work, &v, 62003).unwrap();
+            if i < 2 {
+                assert!(match_one_ready(&mut db, 62004).unwrap());
+            }
+        }
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "UPDATE audio_blocks SET media_path=NULL,retention_decision='raw_audio'",
+            [],
+        )
+        .unwrap();
+        bind_speaker(&tx, s[0].id, other, false, 62005).unwrap();
+        tx.commit().unwrap();
+        recover_voice(&db).unwrap();
+        assert!(
+            search(&db, None, 0, 9000, Some(person), 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            search_empty_reason_for_sources(&db, 0, 9000, Some(person), 1).unwrap(),
+            "identity_pending"
+        );
+        let pending:bool=db.query_row("SELECT state='pending' AND vector IS NULL FROM voice_observations WHERE segment_id=?1",[s[2].id.to_string()],|r|r.get(0)).unwrap();
+        assert!(pending, "unknown probe must not be retained");
+        while match_one_ready(&mut db, 62006).unwrap() {}
+        let now = events::event_detail(&db, event, 0, 10)
+            .unwrap()
+            .precise_segments;
+        assert_eq!(now[0].person_id, Some(other));
+        assert_eq!(now[1].person_id, Some(person));
+        assert_eq!(
+            search(&db, None, 0, 9000, Some(person), 0, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_ne!(
+            search_empty_reason_for_sources(&db, 0, 9000, Some(person), 1).unwrap(),
+            "identity_pending"
+        );
+        let tx = db.transaction().unwrap();
+        delete_person(&tx, person).unwrap();
+        tx.commit().unwrap();
+        recover_voice(&db).unwrap();
+        assert!(
+            events::event_detail(&db, event, 0, 10)
+                .unwrap()
+                .precise_segments[1]
+                .person_id
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn empty_gallery_discards_queries_and_refresh_cannot_starve_new_work() {
+        let (db, _, _) = speaker_merge_fixture(&[("A", 0, 3500)]);
+        assert!(!extraction_pending(&db, 70000).unwrap());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM voice_observations", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        db.execute_batch("UPDATE identity_state SET generation=9;
+            WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i<10000)
+            INSERT INTO voice_observations(segment_id,speaker_key,source,started_ms,ended_ms,state,vector,model_version,matched_generation,updated_ms)
+            SELECT printf('%05d',i),'s','microphone',0,3000,'ready',zeroblob(768),'test',CASE WHEN i=10000 THEN 0 ELSE 1 END,i FROM ids;").unwrap();
+        assert_eq!(prepare_next_match(&db, false).unwrap().unwrap().id, "10000");
+        assert_eq!(prepare_next_match(&db, true).unwrap().unwrap().id, "00000");
+        let began = std::time::Instant::now();
+        let mut count = 0;
+        while let Some(input) = prepare_next_match(&db, count % 2 == 1).unwrap() {
+            db.execute(
+                "UPDATE voice_observations SET matched_generation=9 WHERE segment_id=?1",
+                [input.id],
+            )
+            .unwrap();
+            count += 1;
+        }
+        assert_eq!(count, 10001);
+        eprintln!(
+            "synthetic database scheduling only: {count} tasks in {:?}",
+            began.elapsed()
+        );
+    }
+
     #[test]
     fn cloud_label_does_not_spread_an_automatic_person_to_another_voice() {
         let (mut db, event, segments) =
@@ -3752,6 +4232,9 @@ mod tests {
             assert_eq!(work.segment_id, segments[index].id);
             publish_voice(&mut db, &work, vector, 63020 + index as i64).unwrap();
         }
+        reference(&db, person, "session-a", 71000, &first_voice);
+        reference(&db, person, "session-b", 81000, &first_voice);
+        db.execute("UPDATE voice_observations SET matched_generation=(SELECT generation FROM identity_state WHERE id=1)",[]).unwrap();
         // Model an existing installation where a single matching utterance
         // incorrectly named the entire cloud group, then upgrade its policy.
         let tx = db.transaction().unwrap();
@@ -3903,6 +4386,7 @@ mod tests {
             let work = take_voice(&mut db, 64010 + index as i64).unwrap().unwrap();
             publish_voice(&mut db, &work, vector, 64020 + index as i64).unwrap();
         }
+        db.execute("UPDATE voice_observations SET matched_generation=(SELECT generation FROM identity_state WHERE id=1)",[]).unwrap();
         let grouped = events::event_detail(&db, event, 0, 20)
             .unwrap()
             .precise_segments;
@@ -4420,10 +4904,18 @@ mod tests {
         let first_work = take_voice(&mut db, 9002).unwrap().unwrap();
         assert_eq!(first_work.segment_id, first_segment);
         publish_voice(&mut db, &first_work, &vector, 9003).unwrap();
+        assert_eq!(people(&db).unwrap()[0].sample_count, 0);
+        let tx = db.transaction().unwrap();
+        add_voice_sample(&tx, first_segment, false, 9003).unwrap();
+        tx.commit().unwrap();
+        let work = take_voice(&mut db, 9003).unwrap().unwrap();
+        assert!(work.enrollment.is_some());
+        publish_voice(&mut db, &work, &vector, 9003).unwrap();
         assert_eq!(people(&db).unwrap()[0].sample_count, 1);
         let samples = voice_samples(&db, person).unwrap();
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].person_id, person);
+        reference(&db, person, "earlier", 72000, &vector);
         let second_work = take_voice(&mut db, 9004).unwrap().unwrap();
         assert_eq!(second_work.segment_id, second_segment);
         publish_voice(&mut db, &second_work, &vector, 9005).unwrap();
@@ -4435,34 +4927,44 @@ mod tests {
         assert_eq!(matched.person_id, Some(person));
         assert_eq!(matched.person_origin.as_deref(), Some("automatic"));
         let tx = db.transaction().unwrap();
+        let txid = matched.id;
+        unbind_speaker(&tx, txid, false, 9006).unwrap();
+        tx.commit().unwrap();
+        while match_one_ready(&mut db, 9006).unwrap() {}
+        assert!(
+            events::event_detail(&db, second, 0, 10)
+                .unwrap()
+                .precise_segments[0]
+                .person_id
+                .is_none()
+        );
+        let tx = db.transaction().unwrap();
         let replacement = create_person(&tx, "李四", 9007).unwrap();
         bind_speaker(&tx, first_segment, replacement, false, 9007).unwrap();
         tx.commit().unwrap();
         enrollment::drain_enrollment(&mut db, 9007).unwrap();
         let listed = people(&db).unwrap();
+        // Reattribution revokes that sample, preserves the independent one,
+        // and cannot silently enroll the replacement person.
+        assert_eq!(
+            listed.iter().find(|p| p.id == person).unwrap().sample_count,
+            1
+        );
         assert_eq!(
             listed
                 .iter()
-                .find(|item| item.id == person)
+                .find(|p| p.id == replacement)
                 .unwrap()
                 .sample_count,
             0
         );
-        assert_eq!(
-            listed
-                .iter()
-                .find(|item| item.id == replacement)
-                .unwrap()
-                .sample_count,
-            1
-        );
         while match_one_ready(&mut db, 9008).unwrap() {}
-        assert_eq!(
+        assert!(
             events::event_detail(&db, second, 0, 10)
                 .unwrap()
                 .precise_segments[0]
-                .person_id,
-            Some(replacement)
+                .person_id
+                .is_none()
         );
         let tx = db.transaction().unwrap();
         unbind_speaker(&tx, second_segment, false, 9009).unwrap();

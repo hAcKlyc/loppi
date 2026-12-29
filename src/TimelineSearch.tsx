@@ -1,6 +1,12 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { core, type Source, type TimelineItem, time } from "./api";
-import { Button, Icon, IconButton } from "./Controls";
+import {
+	Button,
+	Icon,
+	IconButton,
+	SearchInput,
+	SurfaceButton,
+} from "./Controls";
 import { onCleanup } from "./detail-drafts";
 
 export type DetailHit = {
@@ -132,14 +138,13 @@ export function TimelineSearch({
 				<IconButton type="submit" label="搜索">
 					<Icon name="search" />
 				</IconButton>
-				<input
+				<SearchInput
 					ref={input}
-					type="search"
 					aria-label="搜索当天转写"
 					placeholder="搜索当天转写"
 					maxLength={256}
 					value={draft}
-					onChange={(event) => edit(event.target.value)}
+					onValueChange={edit}
 					onKeyDown={(event) => {
 						if (
 							event.key === "Escape" &&
@@ -151,17 +156,6 @@ export function TimelineSearch({
 						}
 					}}
 				/>
-				{draft && (
-					<IconButton
-						label="清空搜索"
-						onClick={() => {
-							edit("");
-							input.current?.focus();
-						}}
-					>
-						<Icon name="close" />
-					</IconButton>
-				)}
 			</form>
 			{(error || busy || results) && (
 				<div className="transcript-results">
@@ -172,9 +166,9 @@ export function TimelineSearch({
 						<ul>
 							{results.map((hit) => (
 								<li key={hit.item_id}>
-									<button type="button" onClick={() => select(hit)}>
+									<SurfaceButton variant="row" onClick={() => select(hit)}>
 										<time>{time(hit.started_ms)}</time> {hit.text.slice(0, 160)}
-									</button>
+									</SurfaceButton>
 								</li>
 							))}
 						</ul>

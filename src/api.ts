@@ -21,6 +21,7 @@ const errorLabels: Record<string, string> = {
 	query_failed: "记录查询失败，请查看诊断日志",
 	core_transport: "无法读取本地服务响应，请稍后重试",
 	revision_conflict: "内容已更新，请重新确认后再试",
+	voice_sample_invalid: "声纹样例未更新，请核对最新资料后重试",
 	setup_incomplete: "请先完成云端服务设置",
 	model_not_ready: "本地语音模型尚未准备好",
 	storage_limit: "录音空间已满，请在设置中清理或调整上限",

@@ -35,7 +35,7 @@ async function load(){
  await until(()=>button(doc,names[kind],doc.querySelector('.sidebar')??doc),'导航');
  button(doc,names[kind],doc.querySelector('.sidebar')).click();
  await until(()=>doc.querySelector(kind==='agent'?'.agent-access':'.page-container'),'页面');
- if(kind==='statistics'&&mode==='populated')await until(()=>doc.querySelector('.usage-chart'),'主页统计图');
+ if((kind==='queue'||kind==='statistics')&&mode==='populated')await until(()=>doc.querySelectorAll('.usage-chart').length===2&&doc.querySelectorAll('.queue-grid [role=switch]').length===2,'队列与主页统计图');
  if(kind==='person'){await until(()=>doc.querySelectorAll('.people-list-row').length===2,'长姓名人物');doc.querySelectorAll('.people-list-row')[1].click();await until(()=>doc.querySelectorAll('.voice-sample-row').length===2,'人物详情');}
  const loaded={queue:'.queue-grid',statistics:'.usage-chart',people:'.people-list-row',agent:'.agent-code',settings:'.settings-page'};
  if(mode==='populated'&&loaded[kind])await until(()=>doc.querySelector(loaded[kind]),'内容');
@@ -69,9 +69,20 @@ function inspect(){
   const toggles=[...doc.querySelectorAll('.queue-grid [role=switch]')];
   check(![...doc.querySelectorAll('.task-row')].some(el=>el.getClientRects().length),'主页面仍展示任务列表');
   check(doc.querySelectorAll('.queue-counts [aria-label$="任务明细"]').length===2,'缺少两类任务明细入口');
-  check(toggles.length===2&&toggles[0].getAttribute('aria-checked')==='false'&&toggles[1].getAttribute('aria-checked')==='true','队列开关状态/语义');
-  check(doc.querySelector('.queue-blocked')?.textContent.includes('余额不足'),'缺少阻断说明');
-  check(win.getComputedStyle(doc.querySelector('.queue-blocked')).color==='rgb(118, 84, 29)','阻断未用注意色');
+  // Both fixture queues are configured and unpaused. A 402 blocks the provider, not the user's switch.
+  check(toggles.length===2&&toggles.every(toggle=>toggle.getAttribute('aria-checked')==='true'&&!toggle.disabled),'受阻不应改变用户开关或禁止暂停');
+  const cards=['事件分析','语音识别·精转录'].map(title=>toggles.find(toggle=>toggle.getAttribute('aria-label')===title)?.closest('.recognition-card'));
+  check(cards.every(Boolean),'队列开关缺少服务名称或所属卡片');
+  const blocked=cards[0].querySelector('.queue-blocked');
+  check(blocked?.textContent.includes('余额不足')&&!cards[1].querySelector('.queue-blocked'),'余额不足应只提示受阻的事件分析队列');
+  check(blocked.querySelector('button:enabled')?.textContent.trim()==='恢复处理','缺少恢复处理操作');
+  check(win.getComputedStyle(blocked).color==='rgb(118, 84, 29)','阻断未用注意色');
+  if(Math.abs(cards[0].getBoundingClientRect().top-cards[1].getBoundingClientRect().top)<1){
+   for(const selector of ['[role=switch]','.queue-counts','[aria-label$="任务明细"]']){
+    const [first,second]=cards.map(card=>card.querySelector(selector).getBoundingClientRect());
+    check(Math.abs(first.top-second.top)<1,'并排队列卡片未对齐 '+selector);
+   }
+  }
   check(!!doc.querySelector('.usage-chart'),'统计图没有默认展示');
  }
  if(kind==='detail'){

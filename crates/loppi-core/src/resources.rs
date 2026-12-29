@@ -605,7 +605,7 @@ mod tests {
         let store = crate::Store::new(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
 
         assert!(
-            crate::admit_voice_match(&store.db, &governor)
+            crate::admit_voice_match(&store.db, false, &governor)
                 .unwrap()
                 .is_none()
         );

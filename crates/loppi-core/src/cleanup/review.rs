@@ -265,7 +265,8 @@ fn identity_losses(
             JOIN transcript_tasks t ON p.task_id=t.id AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
             JOIN targets x USING(target_kind,target_id,target_version)
         ), remaining_bindings AS (
-            SELECT *,origin='automatic' AND state='active' AND current_segment_id IN (SELECT id FROM rebuilt) AS rebuilt
+            SELECT *,origin='automatic' AND state='active' AND current_segment_id IN (SELECT id FROM rebuilt)
+              AND NOT EXISTS(SELECT 1 FROM voice_historical_bindings h WHERE h.binding_id=speaker_bindings.id) AS rebuilt
             FROM speaker_bindings WHERE NOT ({selected})
         ), records AS (
             SELECT person_id,0 AS kind,id,0 AS auto_loss,0 AS retained,0 AS history,

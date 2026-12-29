@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import type { ServiceState } from "./api";
-import { Button, Modal, Switch } from "./Controls";
+import { Button, Modal, SurfaceButton, Switch, TextInput } from "./Controls";
 import { LoadBoundary } from "./LoadingState";
 import {
 	ALL_SCHEDULE_WEEKDAYS,
@@ -171,11 +171,10 @@ export function RecordingScheduleSettings({
 								{SCHEDULE_WEEKDAYS.map((day, index) => {
 									const bit = 1 << index;
 									return (
-										<button
+										<SurfaceButton
 											key={day}
 											ref={index === 0 ? firstWeekday : undefined}
 											className="schedule-day"
-											type="button"
 											aria-label={`周${day}`}
 											aria-pressed={Boolean(draft.weekdays & bit)}
 											disabled={locked}
@@ -185,7 +184,7 @@ export function RecordingScheduleSettings({
 											}}
 										>
 											{day}
-										</button>
+										</SurfaceButton>
 									);
 								})}
 							</div>
@@ -198,7 +197,7 @@ export function RecordingScheduleSettings({
 						<div className="schedule-times">
 							<label>
 								开始
-								<input
+								<TextInput
 									type="time"
 									required
 									value={draft.start}
@@ -211,7 +210,7 @@ export function RecordingScheduleSettings({
 							</label>
 							<label>
 								停止
-								<input
+								<TextInput
 									type="time"
 									required
 									value={draft.stop}

@@ -253,6 +253,7 @@ pub async fn check_update(
     window: tauri::WebviewWindow,
     updates: State<'_, Updates>,
 ) -> Result<(), String> {
+    crate::require_real_device()?;
     require_main(&window)?;
     let revision = updates.status.lock().unwrap().revision;
     let mut work = updates.work.lock().await;
@@ -327,6 +328,7 @@ pub async fn install_update(
     updates: State<'_, Updates>,
     version: String,
 ) -> Result<(), String> {
+    crate::require_real_device()?;
     require_main(&window)?;
     let work = updates
         .work

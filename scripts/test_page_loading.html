@@ -2,6 +2,7 @@
 <div id="root"></div><aside style="position:fixed;z-index:10000;bottom:8px;left:8px;background:white;padding:10px"><button id="run">运行页面加载回归</button><output id="result">模拟延迟数据，不连接真实后台</output></aside>
 <script type="module">
 import "/scripts/fixture-controls.ts";
+import { desktopPlatform } from "/src/platform.ts";
 import React from 'react';import {createRoot} from 'react-dom/client';import {flushSync} from 'react-dom';import {mockIPC} from '@tauri-apps/api/mocks';import App from '/src/App.tsx';import {SpeakerPicker} from '/src/SpeakerPicker.tsx';import {RecordCalendar} from '/src/RecordCalendar.tsx';import {emit} from '@tauri-apps/api/event';
 let gates=new Map(), failures=new Set(), persons=[],items=[],key=0,calendarFixture=false;
 const state={revision:1,enabled_intent:true,paused_intent:true,storage_paused:false,microphone_enabled:true,system_enabled:true,capture_state:'paused',microphone_phase:'idle',system_phase:'idle',microphone_recording:false,system_recording:false,audio_limit_bytes:10737418240,audio_used_bytes:0};
@@ -47,7 +48,9 @@ document.getElementById('run').onclick=async()=>{const out=q('#result');out.text
  release('review_items');await until(()=>text().includes('没有待核对'));assert(skeleton('任务'),'待核对完成不应结束任务骨架');failures.add('cloud_tasks');release('cloud_tasks');await until(()=>text().includes('任务读取失败'));assert(!text().includes('暂无任务'),'失败误显示空任务');
  await page('设置');assert(!text().includes('未开启')&&!text().includes('需要系统授权')&&!text().includes('尚未就绪')&&!q('input[type=password]'),'设置猜测未加载状态');
  release('login_item_status');await until(()=>text().includes('已开启'));assert(skeleton('本地组件'),'登录完成不应结束模型骨架');
- release('entry_snapshot');release('privacy_status');release('models');release('cloud_status');await until(()=>text().includes('本地语音组件')&&text().includes('未配置'));assert(text().includes('已就绪')&&text().includes('已授权'),'配置成功未展示事实');assert([...document.querySelectorAll('input[type=radio]')].find(b=>b.value==='floating')?.checked,'入口加载前后选项错误');
+ release('entry_snapshot');release('privacy_status');release('models');release('cloud_status');await until(()=>text().includes('本地语音组件')&&text().includes('未配置'));assert(text().includes('已就绪')&&text().includes('已授权'),'配置成功未展示事实');assert(desktopPlatform()==='macos'
+  ? q('[role=switch][aria-label="显示悬浮兔子"]')?.getAttribute('aria-checked')==='true'
+  : [...document.querySelectorAll('input[type=radio]')].find(b=>b.value==='floating')?.checked,'入口加载前后选项错误');
  await page('智能分析');await openAsrTasks();failures.delete('cloud_tasks');hold('cloud_tasks');await clickText('重试');assert(skeleton('任务'),'任务重试缺少骨架');release('cloud_tasks');await until(()=>text().includes('暂无任务'));
  hold('cloud_tasks');await new Promise(r=>setTimeout(r,260));window.dispatchEvent(new Event('focus'));await frames();assert(!skeleton('任务')&&text().includes('暂无任务'),'后台刷新替换已有结果');release('cloud_tasks');
  await clickText('返回智能分析');assert((skeleton('统计范围')||skeleton('统计数据'))&&!text().includes('尚未开始统计'),'统计初始状态错误');release('usage_statistics');await until(()=>q('.usage-charts'));hold('usage_statistics');await clickText('近 7 天');assert(skeleton('统计范围')&&q('.usage-charts').hidden,'新统计范围展示旧数据');release('usage_statistics');await until(()=>!skeleton('统计范围'));

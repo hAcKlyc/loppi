@@ -80,6 +80,10 @@ window.runRegression=async()=>{
  check(optionNames.some(t=>t.includes('林同学')&&t.includes('待补充声纹')),'没有标记无样例人物');
  await choose('新建并指定人物');check(document.activeElement===panel().querySelector('input[type=search]')&&button('确认').disabled,'新建入口未引导输入姓名');
  await input('无匹配人物');check(Math.abs(panel().getBoundingClientRect().top-geometry.top)<1&&panel().getBoundingClientRect().height===geometry.height,'搜索导致浮层跳动');
+ const clearSearch=panel().querySelector('[aria-label="清空搜索"]');
+ check(!!clearSearch && clearSearch.type==='button','搜索有独立清空操作');
+ clearSearch.click();await wait(50);
+ check(panel() && document.activeElement===panel().querySelector('input[type=search]') && !document.activeElement.value && !panel().querySelector('[aria-label="清空搜索"]'),'清空后保留选择器与输入焦点');
  await input('  周研究员  ');await choose('新建');panel().querySelectorAll('input[type=radio]')[0].click();await close();
  check(Math.abs(rows[2].getBoundingClientRect().top-rowTop)<1,'打开关闭导致正文位移');
  await open(2);
@@ -91,7 +95,8 @@ window.runRegression=async()=>{
  check(!panel().querySelector('.speaker-picker-create'),'精确同名仍显示创建');
  check(button('确认').disabled,'改搜索词后旧选择仍生效');
  await close();await open();await input('  周研究员  ');await choose('新建');panel().querySelectorAll('input[type=radio]')[0].click();await confirm();
- check(messages.includes('人物归属已保存 · 正在学习声纹'),'建人成功但缺声纹未明确反馈');
+ check(messages.at(-1)==='说话人已更新'&&!messages.some(m=>m.includes('声纹')),'普通归属与新建不应提示登记');
+ check(requests.length===2,'普通归属与新建只应各发一次写入');
  check(requests.at(-1).type==='create_and_bind_speaker'&&requests.at(-1).display_name==='周研究员'&&!requests.at(-1).entire_local_speaker&&requests.at(-1).expected_revision===7,'创建/单句提交错误');
  await open();panel().querySelectorAll('input[type=radio]')[0].click();await wait(20);button('取消人物归属').click();await wait(180);
  check(requests.at(-1).type==='unbind_speaker'&&!requests.at(-1).entire_local_speaker,'取消归属未使用明确范围');
@@ -104,7 +109,17 @@ window.runRegression=async()=>{
  panel().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await wait(30);check(!!panel(),'保存期间被关闭');
  await wait(350);delay=0;
  check(requests.length===before+1&&requests.at(-1).expected_revision===34,'重试未使用刷新版本');
- await open();button('加入声纹样例').click();await wait(180);check(requests.at(-1).type==='add_voice_sample'&&requests.at(-1).expected_revision===8,'声纹样例原入口失效');
+ await open(2);
+ check(panel().querySelectorAll('input[type=radio]')[1].checked&&!panel().querySelector('input[type=checkbox]'),'保留原默认范围，无额外勾选');
+ const sampleBefore=requests.length;
+ await choose('林同学');button('加入声纹样例').click();await wait(30);
+ check(button('加入声纹样例').disabled&&requests.length===sampleBefore,'待保存的其他人物选择不能修改原人物声纹');
+ await choose('陈老师');check(!button('加入声纹样例').disabled,'重新选中原人物即可加入声纹');
+ delay=180;button('加入声纹样例').click();await wait(40);
+ check(button('正在提交…')?.disabled&&button('确认')?.disabled,'提交样例期间反馈应在样例按钮上');
+ await wait(350);delay=0;
+ const sample=requests.at(-1);
+ check(requests.length===sampleBefore+1&&!panel()&&sample.type==='add_voice_sample'&&sample.segment_id==='sentence-2'&&sample.expected_revision===8&&!('entire_local_speaker' in sample),'原入口只提交所选单句');
  await open();const trigger=chips()[0];panel().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await wait(80);
  check(!panel()&&document.activeElement===trigger,'Esc关闭或焦点恢复失败');
  await open();document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));await wait(80);check(!panel(),'点击外部没有关闭');
@@ -114,12 +129,23 @@ window.runRegression=async()=>{
  check(requests.at(-1).type==='assign_local_speaker'&&requests.at(-1).target_segment_id==='unloaded-sentence'&&requests.at(-1).target_revision===91&&!requests.at(-1).entire_local_speaker,'匿名单句归并未提交两端版本');
  await open();await choose('说话人 2');await confirm();check(requests.at(-1).entire_local_speaker&&requests.at(-1).expected_revision===groupRevision,'匿名整组归并范围错误');
  // A rejected mutation must remain visible even after the entire drawer is closed.
- await open();await choose('陈老师');failure='测试保存失败';delay=100;button('确认').click();await wait(20);const drawerClose=document.querySelector('button[aria-label=关闭详情]');check(drawerClose.disabled,'保存期间详情未锁定关闭');drawerClose.click();await wait(250);check(messages.some(m=>m.includes('测试保存失败'))&&panel()?.querySelector('[role=alert]'),'失败反馈未保留在活动浮层');await close();document.querySelector('button[aria-label=关闭详情]').click();await wait(30);check(closed,'请求结束后仍无法关闭详情');delay=0;closed=false;render();await wait(150);
+ await open();await choose('陈老师');failure='测试保存失败';delay=100;button('确认').click();await wait(20);const drawerClose=document.querySelector('button[aria-label=关闭详情]');check(drawerClose.disabled,'保存期间详情未锁定关闭');drawerClose.click();await wait(250);check(messages.some(m=>m.includes('测试保存失败'))&&panel()?.querySelector('[role=alert]'),'失败反馈未保留在活动浮层');
+ const failedPanel=panel().getBoundingClientRect(),failedSearch=panel().querySelector('input[type=search]').getBoundingClientRect();
+ await input('陈');
+ check(!panel().querySelector('[role=alert]')&&Math.abs(failedPanel.height-panel().getBoundingClientRect().height)<1&&Math.abs(failedSearch.top-panel().querySelector('input[type=search]').getBoundingClientRect().top)<1,'清除保存错误不应使搜索框跳动');
+ await close();document.querySelector('button[aria-label=关闭详情]').click();await wait(30);check(closed,'请求结束后仍无法关闭详情');delay=0;closed=false;render();await wait(150);
  // Empty people, long names, and a scrollable library share the same picker.
- people=[];assigned=null;render();await wait(120);await open();check(panel().textContent.includes('还没有人物'),'缺少空态');await close();
+ people=[];assigned=null;render();await wait(120);await open();check(panel().textContent.includes('还没有人物'),'缺少空态');const compactHeight=panel().getBoundingClientRect().height;await close();
  people=Array.from({length:25},(_,i)=>({id:`p-${i}`,display_name:i===0?'一位名字特别长需要自然换行的人物名称':'讨论参与者 '+i,sample_count:0,created_ms:base,revision:1}));render();await wait(120);await open();
  const options=panel().querySelector('.speaker-picker-options');check(options.scrollHeight>options.clientHeight,'人物列表未独立滚动');
  check(panel().scrollWidth<=panel().clientWidth,'长名称撑出浮层');
+ await choose('讨论参与者 24');await confirm();await open();
+ const list=panel().querySelector('.speaker-picker-options'),selected=list.querySelector('[aria-pressed=true]');
+ check(selected?.textContent.includes('讨论参与者 24')&&selected.getBoundingClientRect().bottom<=list.getBoundingClientRect().bottom&&selected.getBoundingClientRect().top>=list.getBoundingClientRect().top,'重开后当前人物应在可见范围');
+ await input('讨论参与者');check(list.scrollTop===0,'检索结果应从首项开始');
+ await input('一位名字');await choose('一位名字');await confirm();await open();
+ check(chips()[0].getBoundingClientRect().right<=panel().getBoundingClientRect().left&&chips()[0].querySelector('span').title===people[0].display_name,'长姓名入口避免遮挡且可以查看全名');
+ check(compactHeight<panel().getBoundingClientRect().height,'少量候选的浮层没有收紧');
  output.textContent=`PASS · ${count} 项检查`;window.regressionResult={ok:true,count};return window.regressionResult;
  } catch(error){output.textContent='FAIL · '+error.message+' '+(error.stack||'');window.regressionResult={ok:false,error:error.message};throw error;}
 };

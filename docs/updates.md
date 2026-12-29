@@ -51,7 +51,7 @@ node scripts/publish_update.mjs /absolute/release-notes.txt \
 
 1. 在 dev 准备新版本并同步现有 package、Cargo、Tauri、Plist 与锁文件，按上一公开版本更新带日期的 CHANGELOG，完成适用验收及该 dev SHA 的 Verify。
 2. 合入并推送 main。Release 检查全部版本源，等待 **同一个 main SHA** 的 Verify 成功。已经公开的版本直接跳过，不重建、不覆盖。
-3. Verify 与 Release 由 Ubuntu 按锁文件准备原生归档，Release 另外准备模型。同次运行的产物只传递已校验文件，目标构建再次校验。Actions 使用 `macos-15`（ARM）、`macos-15-intel`（Intel）和 `windows-2025-vs2026`（x64）调用原有正式构建入口。Mac 完成 Developer ID 签名、公证和装订；三个平台用同一更新私钥签名。
+3. Verify 与 Release 由 Ubuntu 按锁文件准备原生归档，Release 另外准备模型。同次运行的产物只传递已校验文件，目标构建再次校验。Actions 使用 `macos-26`（ARM）、`macos-15-intel`（Intel）和 `windows-2025-vs2026`（x64）调用原有正式构建入口。Mac 完成 Developer ID 签名、公证和装订；三个平台用同一更新私钥签名。
 4. 三个构建全部成功后，统一验证源码、版本、更新签名、Mac DMG、报告和文件哈希；生成完整附件及 latest.json。CI 此时才创建新版本的 annotated tag 和内部草稿，将全部附件上传并核对。
 5. 自动公开 Release、设为 Latest，再以不携带鉴权的 HTTPS 请求核对固定 latest.json。main 不增加人工草稿确认步骤；内部草稿只是上传过程的中间态。
 

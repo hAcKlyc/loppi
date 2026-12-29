@@ -2,7 +2,7 @@ import { useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Moment } from "./api";
-import { Button } from "./Controls";
+import { Button, DisclosureSummary, SurfaceButton } from "./Controls";
 
 const labels = { mark: "重点", comment: "笔记", screenshot: "截图" };
 
@@ -60,7 +60,7 @@ function ScreenshotText({ moment }: { moment: Moment }) {
 							className="moment-ocr"
 							onToggle={(event) => setExpanded(event.currentTarget.open)}
 						>
-							<summary>完整转录</summary>
+							<DisclosureSummary>完整转录</DisclosureSummary>
 							<div className="moment-markdown">
 								{expanded && (
 									<Markdown
@@ -105,7 +105,9 @@ function ScreenshotText({ moment }: { moment: Moment }) {
 					)}
 					{moment.ocr_text?.trim() ? (
 						<details className="moment-ocr">
-							<summary>{state ? "本地识别文字" : "识别文字"}</summary>
+							<DisclosureSummary>
+								{state ? "本地识别文字" : "识别文字"}
+							</DisclosureSummary>
 							<p className="moment-ocr-text">{moment.ocr_text}</p>
 						</details>
 					) : (
@@ -166,9 +168,8 @@ export function MomentList({
 							<MomentIcon kind={moment.kind} />
 							{labels[moment.kind]}
 						</span>
-						<button
+						<SurfaceButton
 							className="note-time"
-							type="button"
 							title={hasAudio ? "从此刻回听" : "定位到此刻"}
 							aria-label={
 								hasAudio
@@ -179,15 +180,14 @@ export function MomentList({
 						>
 							{formatTime(moment.anchor_ms)}
 							<span aria-hidden="true"> ↗</span>
-						</button>
+						</SurfaceButton>
 					</div>
 					{moment.kind === "comment" && (
 						<p className="moment-text">{moment.text}</p>
 					)}
 					{moment.kind === "screenshot" && (
 						<>
-							<button
-								type="button"
+							<SurfaceButton
 								className="screenshot-card"
 								disabled={loadingImage !== null}
 								aria-label={`查看 ${formatTime(moment.anchor_ms)} 的截图`}
@@ -200,7 +200,7 @@ export function MomentList({
 									{loadingImage === moment.id ? "正在打开…" : "查看截图"}
 								</span>
 								<span aria-hidden="true">↗</span>
-							</button>
+							</SurfaceButton>
 							<ScreenshotText moment={moment} />
 						</>
 					)}
