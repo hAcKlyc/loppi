@@ -131,9 +131,33 @@ try {
   assert.equal(requests[1].expected_revision, 7);
   assert.equal(requests[1].entire_local_speaker, false);
   assert(chips()[0].textContent.includes('新人物'));
-  assert(messages.includes('人物归属已保存 · 正在学习声纹'));
+  assert.deepEqual(requests.map(r => r.type), ['bind_speaker', 'create_and_bind_speaker']);
+  assert.equal(messages.at(-1), '说话人已更新');
+  assert(!messages.some(message => message.includes('声纹')), 'assignment does not imply enrollment');
+
+  await open();
+  assert(picker().querySelectorAll('input[type=radio]')[1].checked, 'default assignment scope remains the group');
+  assert(!picker().querySelector('input[type=checkbox]'));
+  await pointer(button('加入声纹样例'));
+  assert.equal(picker(), null, 'one click submits a confirmed sentence');
+  assert.equal(requests.length, 3);
+  assert.deepEqual(requests.at(-1), {type: 'add_voice_sample', segment_id: 'sentence-0', expected_revision: 7});
+  assert.equal(messages.at(-1), '已提交声纹筛选');
+
+  await open();
+  failure = { type: 'error', id: 'failed', code: 'voice_sample_invalid', message: 'no eligible clean speaker sample' };
+  await pointer(button('加入声纹样例'));
+  assert.match(picker().querySelector('[role=alert]').textContent, /声纹样例未更新/);
+  await pointer(button('取消'));
 
   await open(); await pointer(option('测试人物'));
+  const beforeDraftClick = requests.length;
+  assert(button('加入声纹样例').disabled, 'a different unsaved selection cannot enroll the previous person');
+  await settle(() => button('加入声纹样例').click());
+  assert.equal(requests.length, beforeDraftClick);
+  await pointer(option('新人物'));
+  assert(!button('加入声纹样例').disabled, 'reselecting the saved person immediately restores the action');
+  await pointer(option('测试人物'));
   failure = { type: 'error', id: 'failed', code: 'speaker_binding_invalid', message: '测试写入失败' };
   blocked = new Promise(resolve => { release = resolve; });
   await pointer(button('确认'));
@@ -159,7 +183,7 @@ try {
   await open();
   await settle(() => document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })));
   assert.equal(picker(), null, 'outside pointer still dismisses');
-  console.log('speaker picker: WebKit pointer choices/scopes, IPC completion/errors and dismissal passed');
+  console.log('speaker picker: WebKit pointer choices/scopes, manual single-sentence enrollment, IPC completion/errors and dismissal passed');
 } finally {
   await settle(() => root.unmount()); clearMocks(); dom.window.close();
 }

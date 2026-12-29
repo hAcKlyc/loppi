@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { core } from "./api";
+import { Icon, IconButton, SurfaceButton } from "./Controls";
 import { LoadingSkeleton } from "./LoadingState";
 import { monthBoundaries } from "./timeline-view";
 
@@ -114,26 +115,26 @@ export function RecordCalendar({ date, days, onDate, onClose }: Props) {
 			tabIndex={-1}
 		>
 			<div className="calendar-month-heading">
-				<button
+				<IconButton
+					size="compact"
 					ref={previousMonth}
-					type="button"
-					aria-label="上个月"
+					label="上个月"
 					onClick={(event) => moveMonth(-1, event.currentTarget)}
 				>
-					‹
-				</button>
+					<Icon name="back" />
+				</IconButton>
 				<strong aria-live="polite">
 					{month.getFullYear()}年{month.getMonth() + 1}月
 				</strong>
-				<button
+				<IconButton
+					size="compact"
 					className="calendar-month-next"
-					type="button"
-					aria-label="下个月"
+					label="下个月"
 					disabled={start >= todayMonth}
 					onClick={(event) => moveMonth(1, event.currentTarget)}
 				>
-					›
-				</button>
+					<Icon name="next" />
+				</IconButton>
 			</div>
 			<div className="calendar-weekdays" aria-hidden="true">
 				{["一", "二", "三", "四", "五", "六", "日"].map((day) => (
@@ -145,9 +146,8 @@ export function RecordCalendar({ date, days, onDate, onClose }: Props) {
 			) : (
 				<div className="calendar-grid">
 					{dates.map((day, index) => (
-						<button
+						<SurfaceButton
 							key={day}
-							type="button"
 							style={index === 0 ? { gridColumnStart: offset + 1 } : undefined}
 							className={
 								day ===
@@ -178,7 +178,7 @@ export function RecordCalendar({ date, days, onDate, onClose }: Props) {
 							}}
 						>
 							{index + 1}
-						</button>
+						</SurfaceButton>
 					))}
 				</div>
 			)}

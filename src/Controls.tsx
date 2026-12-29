@@ -1,5 +1,6 @@
 import {
 	type ButtonHTMLAttributes,
+	type ComponentPropsWithRef,
 	type HTMLAttributes,
 	type ReactNode,
 	type Ref,
@@ -17,12 +18,18 @@ export function Icon({
 	name:
 		| "back"
 		| "next"
+		| "down"
 		| "play"
 		| "stop"
 		| "edit"
 		| "delete"
 		| "close"
 		| "plus"
+		| "people"
+		| "voice"
+		| "microphone"
+		| "speaker"
+		| "check"
 		| "search"
 		| "more"
 		| "pause"
@@ -31,12 +38,20 @@ export function Icon({
 	const paths = {
 		back: "M15 5l-7 7 7 7",
 		next: "M9 5l7 7-7 7",
+		down: "m6 9 6 6 6-6",
 		play: "M8 5l11 7-11 7V5Z",
 		stop: "M7 7h10v10H7Z",
 		edit: "m15 4 5 5M4 20l5-1L20 8a2 2 0 0 0-5-5L4 14v6Z",
 		delete: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7M14 10v7",
 		close: "m6 6 12 12M6 18 18 6",
 		plus: "M12 5v14M5 12h14",
+		people:
+			"M4 20v-1a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5v1M6 7a4 4 0 1 1 8 0 4 4 0 1 1-8 0Zm11-3a3.5 3.5 0 0 1 0 6.5M18 14a5 5 0 0 1 3 5v1",
+		voice: "M3 10v4m4.5-8v12M12 3v18m4.5-14v10M21 9v6",
+		microphone:
+			"M9 6a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0ZM5 11a7 7 0 0 0 14 0m-7 7v3m-3 0h6",
+		speaker: "M3 9h4l5-4v14l-5-4H3Zm13 0a5 5 0 0 1 0 6m3-9a9 9 0 0 1 0 12",
+		check: "m5 12 4.5 4.5L19 7",
 		search: "M17.5 10.5a7 7 0 1 1-14 0 7 7 0 1 1 14 0ZM16 16l5 5",
 		more: "M5 12h.01M12 12h.01M19 12h.01",
 		pause: "M9 5v14M15 5v14",
@@ -122,6 +137,52 @@ export function SegmentedOptions<T extends string>({
 	);
 }
 
+// These surfaces participate in their parent's layout. In particular a map
+// marker, search result or player control must not inherit toolbar padding.
+type SurfaceProps = ComponentPropsWithRef<"button"> & {
+	variant?: "plain" | "row" | "text" | "media" | "segment";
+	focusOnPress?: boolean;
+};
+
+export function SurfaceButton({
+	variant = "plain",
+	className = "",
+	type = "button",
+	focusOnPress = false,
+	onClick,
+	...props
+}: SurfaceProps) {
+	return (
+		<button
+			{...props}
+			type={type}
+			className={`surface-button surface-${variant} ${className}`.trimEnd()}
+			onClick={
+				focusOnPress
+					? (event) => {
+							// WebKit does not focus buttons on pointer activation. Give
+							// dialog launchers the same return point as keyboard users.
+							event.currentTarget.focus({ preventScroll: true });
+							onClick?.(event);
+						}
+					: onClick
+			}
+		/>
+	);
+}
+
+export function DisclosureSummary({
+	className = "",
+	...props
+}: ComponentPropsWithRef<"summary">) {
+	return (
+		<summary
+			{...props}
+			className={`disclosure-summary ${className}`.trimEnd()}
+		/>
+	);
+}
+
 type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
 	tone?: "primary" | "secondary" | "quiet" | "danger";
 	size?: "compact" | "default" | "comfortable";
@@ -138,22 +199,14 @@ export function Button({
 	disabled,
 	className = "",
 	children,
-	type = "button",
-	onClick,
 	...props
 }: ButtonProps) {
 	return (
-		<button
+		<SurfaceButton
 			{...props}
-			type={type}
+			focusOnPress
 			disabled={disabled || busy}
 			aria-busy={busy || undefined}
-			onClick={(event) => {
-				// WebKit pointer activation does not focus buttons by default. Record the
-				// same return point as keyboard activation before a caller opens a modal.
-				event.currentTarget.focus({ preventScroll: true });
-				onClick?.(event);
-			}}
 			className={`${tone}-button control-button control-${size} ${className}`}
 		>
 			{busyLabel ? (
@@ -164,7 +217,7 @@ export function Button({
 			) : (
 				children
 			)}
-		</button>
+		</SurfaceButton>
 	);
 }
 
@@ -186,6 +239,103 @@ export function IconButton({
 			className={`icon-button ${className}`}
 		/>
 	);
+}
+
+// Keep the native element, ref, form association and keyboard behavior. Field
+// supplies the accessible label/description independently of the input layout.
+type InputProps = ComponentPropsWithRef<"input">;
+
+// Inline editors share their enclosing surface's focus treatment.
+export function EmbeddedInput({
+	className = "",
+	...props
+}: InputProps & { type?: "search" | "text" }) {
+	return (
+		<input {...props} className={`embedded-input ${className}`.trimEnd()} />
+	);
+}
+
+// Both search surfaces have a single clear action, including in WebKit.
+export function SearchInput({
+	ref,
+	value,
+	onValueChange,
+	...props
+}: Omit<InputProps, "type" | "ref" | "value" | "onChange"> & {
+	ref: RefObject<HTMLInputElement | null>;
+	value: string;
+	onValueChange: (value: string) => void;
+}) {
+	return (
+		<>
+			<EmbeddedInput
+				{...props}
+				ref={ref}
+				type="search"
+				value={value}
+				onChange={(event) => onValueChange(event.target.value)}
+			/>
+			{value && (
+				<IconButton
+					label="清空搜索"
+					disabled={props.disabled}
+					onClick={() => {
+						onValueChange("");
+						ref.current?.focus({ preventScroll: true });
+					}}
+				>
+					<Icon name="close" />
+				</IconButton>
+			)}
+		</>
+	);
+}
+
+export function Slider({ className = "", ...props }: Omit<InputProps, "type">) {
+	return (
+		<input
+			{...props}
+			type="range"
+			className={`control-slider ${className}`.trimEnd()}
+		/>
+	);
+}
+
+export function TextInput({
+	className = "",
+	...props
+}: InputProps & {
+	type?: "text" | "password" | "number" | "time" | "datetime-local";
+}) {
+	return <input {...props} className={`field-control ${className}`} />;
+}
+
+export function TextArea({
+	className = "",
+	...props
+}: ComponentPropsWithRef<"textarea">) {
+	return <textarea {...props} className={`field-control ${className}`} />;
+}
+
+export function Select({
+	compact = false,
+	...props
+}: Omit<ComponentPropsWithRef<"select">, "multiple" | "size" | "className"> & {
+	compact?: boolean;
+}) {
+	return (
+		<span className={`field-select${compact ? " field-select-compact" : ""}`}>
+			<select {...props} className="field-control" />
+			<Icon name="down" />
+		</span>
+	);
+}
+
+export function ChoiceInput({
+	className = "",
+	...props
+}: InputProps & { type: "checkbox" | "radio" }) {
+	return <input {...props} className={`field-choice ${className}`} />;
 }
 
 type FieldAttributes = {

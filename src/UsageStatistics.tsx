@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { core, userError } from "./api";
+import { Slider, SurfaceButton } from "./Controls";
 import { LoadingSkeleton } from "./LoadingState";
 import {
 	type UsageStatistics as Statistics,
@@ -70,7 +71,8 @@ export function UsageChart({
 			),
 		) * 1.15;
 	const maxUnits = Math.ceil(max(false) / 4) * 4;
-	const maxMoney = max(true);
+	// Four intervals, each at least one cent at the displayed precision.
+	const maxMoney = Math.max(max(true), 4 * 10_000_000);
 	// SVG units follow logical pixels, so labels retain their token font size.
 	const plotSpan = Math.max(1, plotWidth - 150);
 	const plotRight = 64 + plotSpan;
@@ -129,9 +131,8 @@ export function UsageChart({
 					aria-label={`${kind === "asr" ? "语音转录" : "LLM"}指标`}
 				>
 					{available.map((metric) => (
-						<button
+						<SurfaceButton
 							key={metric}
-							type="button"
 							aria-pressed={!hidden.includes(metric)}
 							onClick={() =>
 								setHidden((old) =>
@@ -143,7 +144,7 @@ export function UsageChart({
 						>
 							<span style={{ background: metrics[metric].color }} />
 							{metrics[metric].label}
-						</button>
+						</SurfaceButton>
 					))}
 				</fieldset>
 			</div>
@@ -263,10 +264,9 @@ export function UsageChart({
 						</g>
 					)}
 				</svg>
-				<input
+				<Slider
 					className="usage-day-slider"
 					style={{ left: 64, width: plotSpan }}
-					type="range"
 					min={0}
 					max={days.length - 1}
 					value={Math.min(hover ?? days.length - 1, days.length - 1)}
@@ -284,7 +284,13 @@ export function UsageChart({
 					)
 				)}
 				{day && !nothingSelected && (
-					<div className="usage-tooltip" aria-hidden="true">
+					<div
+						className="usage-tooltip"
+						data-side={
+							hover !== null && hover >= days.length / 2 ? "left" : "right"
+						}
+						aria-hidden="true"
+					>
 						<strong>
 							{labelDate(day.started_ms)}
 							{new Date(day.started_ms).toDateString() ===
@@ -369,14 +375,14 @@ export function UsageStatisticsView({ refresh }: { refresh: number }) {
 			<div className="usage-toolbar">
 				<fieldset className="usage-range" aria-label="统计时间范围">
 					{([7, 30, 90] as const).map((days) => (
-						<button
-							type="button"
+						<SurfaceButton
+							variant="segment"
 							key={days}
 							aria-pressed={range === days}
 							onClick={() => setRange(days)}
 						>
 							近 {days} 天
-						</button>
+						</SurfaceButton>
 					))}
 				</fieldset>
 				<span>按日统计 · 本地时间</span>

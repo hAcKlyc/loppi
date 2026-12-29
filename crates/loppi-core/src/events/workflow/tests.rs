@@ -454,16 +454,35 @@ fn two_manual_inputs_share_one_asr_and_keep_result_versions() {
             start_ms: 0,
             end_ms: 1000,
             text: "确认周四交付，负责人是李明".into(),
-            speaker: None,
+            speaker: Some("provider_unique_name".into()),
             words: None,
         }],
         NOW + 7,
     )
     .unwrap();
+    let segment = db
+        .query_row("SELECT id FROM precise_segments LIMIT 1", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap();
+    let tx = db.transaction().unwrap();
+    let person = crate::knowledge::create_person(&tx, "仅在本地的标记", NOW + 7).unwrap();
+    crate::knowledge::bind_speaker(
+        &tx,
+        Uuid::parse_str(&segment).unwrap(),
+        person,
+        false,
+        NOW + 7,
+    )
+    .unwrap();
+    tx.commit().unwrap();
     let task = take_task(&mut db, CloudProvider::Llm, NOW + 8)
         .unwrap()
         .unwrap();
-    assert!(task_input(&db, &task).unwrap().1.contains("负责人是李明"));
+    let document = task_input(&db, &task).unwrap().1;
+    assert!(document.contains("负责人是李明"));
+    assert!(!document.contains("仅在本地的标记"));
+    assert!(!document.contains("provider_unique_name"));
     publish(&mut db, &task, "精转稿", NOW + 9).unwrap();
     let scope = scope(&db, &id.to_string()).unwrap().unwrap();
     assert_eq!(
@@ -487,6 +506,130 @@ fn two_manual_inputs_share_one_asr_and_keep_result_versions() {
     assert!(read_result(&db, &scope, strategy, None, None).is_err());
     publish(&mut db, &task, "迟到", NOW + 11).unwrap();
     assert!(read_result(&db, &scope, strategy, None, None).is_err());
+}
+
+#[test]
+fn anonymizing_a_precise_run_keeps_the_remaining_paid_retries() {
+    for prior in [0_i64, 2, 3] {
+        let mut db = database();
+        let (tag, _) = settings(&db, Input::Precise, true);
+        block(&db);
+        let id = event(&mut db, json!([tag]));
+        complete(&mut db, id);
+        let asr = take_task(&mut db, CloudProvider::Asr, NOW)
+            .unwrap()
+            .unwrap();
+        publish_asr(
+            &mut db,
+            &asr,
+            &[crate::cloud::AsrUtterance {
+                start_ms: 0,
+                end_ms: 1000,
+                text: "周四交付".into(),
+                speaker: Some("provider_group".into()),
+                words: None,
+            }],
+            NOW + 1,
+        )
+        .unwrap();
+        refresh(&mut db, NOW + 2).unwrap();
+        let scope = scope(&db, &id.to_string()).unwrap().unwrap();
+        let document = transcript(&db, &scope, Input::Precise).unwrap();
+        let mut legacy: Value = serde_json::from_str(&document).unwrap();
+        assert_eq!(legacy["transcript"][0]["speaker"], 1);
+        legacy["transcript"][0]["speaker"] = json!("旧版人物名");
+        let old_hash = hash(encode(&legacy).unwrap());
+        db.execute("UPDATE workflow_runs SET input_hash=?1", [&old_hash])
+            .unwrap();
+        db.execute(
+            "UPDATE cloud_tasks SET target_version=?1,possible_charges=?2,
+             submit_attempts=?2+1,attempts=4,retry_failures=2 WHERE target_kind='workflow'",
+            params![old_hash, prior],
+        )
+        .unwrap();
+
+        let provider = CloudProvider::Llm;
+        let old = take_task(&mut db, provider, NOW + 3).unwrap().unwrap();
+        assert_eq!(task_input(&db, &old).unwrap_err(), "workflow_superseded");
+        let due = NOW + 300_000;
+        db.execute(
+            "UPDATE cloud_tasks SET next_attempt_ms=?2 WHERE id=?1",
+            params![old.id.to_string(), due],
+        )
+        .unwrap();
+        supersede_task(&db, &old, NOW + 4).unwrap();
+        assert!(take_task(&mut db, provider, due - 1).unwrap().is_none());
+        let metadata = run_metadata(&db, &scope, &old.target_id).unwrap();
+        let task_id = Uuid::parse_str(metadata["task_id"].as_str().unwrap()).unwrap();
+        let counters: (i64, i64, i64, i64, i64) = db
+            .query_row(
+                "SELECT possible_charges,submit_attempts,attempts,retry_failures,next_attempt_ms
+             FROM cloud_tasks WHERE id=?1",
+                [task_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(counters, (prior, prior + 1, 4, 2, due));
+        let mut now = due;
+        for _ in prior..3 {
+            let current = take_task(&mut db, provider, now).unwrap().unwrap();
+            assert_eq!(current.target_id, old.target_id);
+            assert_eq!(task_input(&db, &current).unwrap().1, document);
+            crate::usage::authorize(
+                &mut db,
+                &current,
+                "deepseek-flash",
+                "test:credential",
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+            task_failed(&db, &current, "provider_transport", now + 1).unwrap();
+            now += 1_000_000;
+        }
+        assert!(take_task(&mut db, provider, now).unwrap().is_none());
+        let metadata = run_metadata(&db, &scope, &old.target_id).unwrap();
+        assert_eq!(metadata["state"], "failed");
+        assert_eq!(metadata["reason"], "paid_retry_exhausted");
+        retry_task(&db, task_id, now).unwrap();
+        let retried = take_task(&mut db, provider, now).unwrap().unwrap();
+        assert_eq!(retried.submit_attempts, 4);
+        assert_eq!(retried.attempts, 0);
+        assert_eq!(task_input(&db, &retried).unwrap().1, document);
+        crate::usage::authorize(
+            &mut db,
+            &retried,
+            "deepseek-flash",
+            "test:credential",
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+
+        // A later change and a return to the same hash must carry only this
+        // new round, even when insert_task revives a previously used row.
+        let mut latest = retried;
+        for text in ["周五交付", "周四交付"] {
+            db.execute("UPDATE precise_segments SET text=?1", [text])
+                .unwrap();
+            assert!(!task_current(&db, &latest).unwrap());
+            supersede_task(&db, &latest, now + 1).unwrap();
+            now += 1_000_000;
+            latest = take_task(&mut db, provider, now).unwrap().unwrap();
+            assert_eq!(latest.submit_attempts, 5);
+            let charges: i64 = db
+                .query_row(
+                    "SELECT possible_charges FROM cloud_tasks WHERE id=?1",
+                    [latest.id.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(charges, 1);
+        }
+        assert_eq!(latest.id, task_id);
+    }
 }
 
 #[test]

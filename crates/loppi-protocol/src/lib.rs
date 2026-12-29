@@ -1,4 +1,5 @@
 pub mod agent_assets;
+mod cleanup;
 pub mod context;
 pub mod detail;
 mod diagnostic;
@@ -7,7 +8,6 @@ mod lifecycle;
 pub mod platform;
 pub mod vocabulary;
 pub mod workflow;
-mod cleanup;
 pub use cleanup::{CleanupBoundary, CleanupEvent, CleanupImpact, CleanupPerson, CleanupRun};
 pub use diagnostic::*;
 pub mod log_files;
@@ -26,7 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u32 = 30;
+pub const PROTOCOL_VERSION: u32 = 31;
 const MAX_RESPONSE_BYTES: u64 = 48 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

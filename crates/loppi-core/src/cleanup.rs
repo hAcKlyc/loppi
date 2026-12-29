@@ -1371,6 +1371,8 @@ pub fn apply(
                 )
                 .map_err(|error| error.to_string())?;
             if active_samples == 0 && active_bindings == 0 {
+                tx.execute("DELETE FROM voice_samples WHERE person_id=?1", [&person_id])
+                    .map_err(|e| e.to_string())?;
                 tx.execute(
                     "DELETE FROM speaker_bindings WHERE person_id=?1",
                     params![person_id],

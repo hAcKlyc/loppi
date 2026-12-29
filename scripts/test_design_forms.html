@@ -69,6 +69,9 @@ document.getElementById('run').onclick=async()=>{let n=0;const check=(ok,label)=
  await wait(350);await click(document.querySelector('.create-event'));await enter(dialog().querySelector('input'),'隔离事件名称');await busy('保存');
  await emit('loppi-open-comment',{anchor_ms:Date.now()});await wait(80);await enter(dialog().querySelector('textarea'),'隔离评论');await busy('保存评论');
  await click(document.querySelector('.event-card'));await wait(200);
+ const note=document.querySelector('.note-composer textarea');
+ note.focus();
+ check(document.activeElement===note && getComputedStyle(note).boxShadow==='none' && getComputedStyle(note.closest('.note-composer')).boxShadow!=='none','笔记组合输入仅外层呈现焦点');
  for(const [label,title] of [['编辑','编辑事件'],['调整分段','调整分段']]){
   const menu=document.querySelector('.detail-menu');
   await click(menu.querySelector('summary'));await click(button(label,menu));

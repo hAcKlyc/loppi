@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { type CloudProvider, userError } from "./api";
-import { Button } from "./Controls";
+import { Button, SurfaceButton, TextInput } from "./Controls";
 import { cloudOperation, confirmCloud, saveCloud } from "./setup";
 
 const SAVED_MASK = "••••••••••••";
@@ -141,7 +141,7 @@ export function CloudKeyInput({
 				API Key
 			</label>
 			<div className={compact ? "setup-key-field" : undefined}>
-				<input
+				<TextInput
 					id={id}
 					aria-label={
 						provider === "llm" ? "DeepSeek API Key" : "火山引擎 API Key"
@@ -227,8 +227,8 @@ export function CloudKeyInput({
 											: "输入新密钥后，点击验证并保存")}
 				</span>
 				{compact && configured && dirty && (
-					<button
-						type="button"
+					<SurfaceButton
+						variant="text"
 						className="setup-text-button"
 						onClick={() => {
 							setDraft(null);
@@ -236,7 +236,7 @@ export function CloudKeyInput({
 						}}
 					>
 						放弃更改，使用原配置
-					</button>
+					</SurfaceButton>
 				)}
 			</div>
 			{!compact && (

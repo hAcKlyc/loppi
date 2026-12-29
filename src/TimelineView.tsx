@@ -18,7 +18,7 @@ import {
 	type TimelineItem,
 	time,
 } from "./api";
-import { Button, Icon, IconButton } from "./Controls";
+import { Button, Icon, IconButton, SurfaceButton } from "./Controls";
 import { DayMapCursor } from "./DayMapCursor";
 import { draftHidden, draftMatches, useDraftIndex } from "./detail-drafts";
 import { LoadBoundary } from "./LoadingState";
@@ -307,9 +307,8 @@ export function TimelineView({
 														: recordingState?.system_recording);
 												const title = `${time(Math.max(item.started_ms, from))}—${time(Math.min(item.ended_ms, to, now))} · ${item.title || (item.manual_range_id ? "精转范围" : "未整理素材")} · ${label}${liveSource ? " · 正在记录" : ""}`;
 												return (
-													<button
+													<SurfaceButton
 														key={`${item.id ?? item.manual_range_id ?? "raw"}-${item.started_ms}-${item.sources}`}
-														type="button"
 														className={`day-map-event ${item.id || item.manual_range_id ? "organized" : "raw"}${liveSource ? " is-recording" : ""}`}
 														title={title}
 														aria-label={title}
@@ -356,9 +355,8 @@ export function TimelineView({
 										);
 										const label = `${moment.kind === "mark" ? "重点" : moment.kind === "comment" ? "笔记" : "截图"} · ${time(moment.anchor_ms)}`;
 										return (
-											<button
+											<SurfaceButton
 												key={moment.id}
-												type="button"
 												className={`day-map-moment ${moment.kind}`}
 												style={{ left: position(moment.anchor_ms) }}
 												title={label}
@@ -496,10 +494,10 @@ export function TimelineView({
 					<Button
 						type="button"
 						tone="secondary"
-						className="create-event"
+						className="create-event button-with-icon"
 						onClick={onCreate}
 					>
-						＋ 新建事件
+						<Icon name="plus" /> 新建事件
 					</Button>
 				</div>
 			</div>
@@ -573,8 +571,8 @@ export function TimelineView({
 										key={`${item.id ?? item.manual_range_id ?? "unorganized"}-${item.started_ms}-${item.ended_ms}-${item.sources}`}
 									>
 										<time>{time(item.started_ms)}</time>
-										<button
-											type="button"
+										<SurfaceButton
+											variant="row"
 											className={`event-card ${item.id || item.manual_range_id ? "named" : ""} ${live ? "is-recording" : ""}`}
 											onClick={(event) => {
 												event.currentTarget.focus({ preventScroll: true });
@@ -706,7 +704,7 @@ export function TimelineView({
 															? item.preview?.text
 															: excerpt.text}
 											</p>
-										</button>
+										</SurfaceButton>
 									</div>
 								);
 							})}

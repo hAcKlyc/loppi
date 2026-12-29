@@ -436,6 +436,7 @@ fn microphone_timeout_is_visible_and_does_not_claim_permission_was_denied() {
 
 #[tauri::command]
 async fn request_microphone_permission() -> Result<i32, String> {
+    require_real_device()?;
     tauri::async_runtime::spawn_blocking(|| {
         let _guard = PRIVACY_REQUEST
             .try_lock()
@@ -448,6 +449,7 @@ async fn request_microphone_permission() -> Result<i32, String> {
 
 #[tauri::command]
 async fn request_system_audio_permission() -> Result<i32, String> {
+    require_real_device()?;
     #[cfg(windows)]
     {
         return windows_host::probe_system().await;
@@ -545,6 +547,7 @@ async fn request_system_audio_permission() -> Result<i32, String> {
 
 #[tauri::command]
 async fn request_screenshot_permission() -> Result<i32, String> {
+    require_real_device()?;
     tauri::async_runtime::spawn_blocking(|| {
         let _guard = PRIVACY_REQUEST
             .try_lock()
@@ -562,6 +565,7 @@ fn login_item_status() -> i32 {
 
 #[tauri::command]
 fn register_login_item() -> Result<i32, String> {
+    require_real_device()?;
     let result = unsafe { loppi_agent_register() };
     if result == 0 {
         Ok(unsafe { loppi_agent_status() })
@@ -574,6 +578,7 @@ fn register_login_item() -> Result<i32, String> {
 
 #[tauri::command]
 fn unregister_login_item() -> Result<i32, String> {
+    require_real_device()?;
     let result = unsafe { loppi_agent_unregister() };
     if result == 0 {
         Ok(unsafe { loppi_agent_status() })
@@ -595,12 +600,31 @@ fn show_exit_error(error: &str, native_exit: bool) {
     }
 }
 
+fn isolated_test() -> bool {
+    std::env::var_os("LOPPI_TEST_PARENT_PID").is_some()
+        && std::env::var_os("LOPPI_DATA_DIR").is_some()
+}
+
+fn require_real_device() -> Result<(), String> {
+    if isolated_test() {
+        return Err("隔离体验不操作系统权限、登录项或应用更新".to_string());
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(windows)]
     if let Err(error) = windows_host::initialize() {
         show_exit_error(&error, true);
         return;
+    }
+    let mut context = tauri::generate_context!();
+    if isolated_test() {
+        for window in &mut context.config_mut().app.windows {
+            window.incognito = true;
+            window.title = "loppi · 隔离体验".into();
+        }
     }
     let builder = tauri::Builder::default();
     #[cfg(windows)]
@@ -641,6 +665,7 @@ pub fn run() {
                     tauri::WebviewUrl::App("index.html".into()),
                 )
                 .title("loppi · 快速操作")
+                .incognito(isolated_test())
                 .inner_size(68.0, 68.0)
                 .decorations(false)
                 .resizable(false)
@@ -656,7 +681,9 @@ pub fn run() {
             build_entry("menu")?;
             entry::install(app.handle(), &window, &runtime)?;
             runtime.start(app.handle().clone());
-            updater::start(app.handle().clone());
+            if !isolated_test() {
+                updater::start(app.handle().clone());
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -709,7 +736,7 @@ pub fn run() {
             entry::entry_screenshot_result,
             playback_output::playback_output
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|app, event| match event {
             // System session termination can still deliver Exit directly.

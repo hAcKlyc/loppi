@@ -39,6 +39,10 @@
 	color: var(--entry-text);
 }
 .entry-disclosure button {
+	/* The approval fill uses the dark entry's focus color. Keep the ring outside. */
+	outline-offset: var(--space-1);
+	min-height: var(--control-height-default);
+	border-radius: var(--radius-control);
 	padding: var(--space-3) var(--space-6);
 	font-size: var(--type-meta);
 }
@@ -119,16 +123,16 @@
 	justify-content: flex-end;
 	gap: var(--space-4);
 }
-.entry-record-control:hover,
-.entry-message button:hover,
-.entry-disclosure button:hover {
+.entry-record-control:enabled:hover,
+.entry-message button:enabled:hover,
+.entry-disclosure button:enabled:hover {
 	background: var(--entry-action-hover);
 }
 .entry-disclosure button.entry-approve {
 	background: var(--entry-accent);
 	color: var(--entry-surface);
 }
-.entry-disclosure button.entry-approve:hover {
+.entry-disclosure button.entry-approve:enabled:hover {
 	background: var(--entry-text);
 }
 .entry-top .notch-surface[data-ready="false"] > .entry-record-control,

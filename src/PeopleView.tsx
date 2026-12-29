@@ -1,7 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { core, type Person, userError, type VoiceSample } from "./api";
-import { Button, Icon, IconButton, Modal, TabPanel, Tabs } from "./Controls";
+import {
+	Button,
+	Icon,
+	IconButton,
+	Modal,
+	SurfaceButton,
+	TabPanel,
+	Tabs,
+	TextInput,
+} from "./Controls";
 import { LoadBoundary, LoadingSkeleton } from "./LoadingState";
+import { PersonAvatar } from "./PersonAvatar";
 import { SamplePlayback, sampleParts } from "./sample-playback";
 import { VocabularyView } from "./VocabularyView";
 import "./vocabulary.css";
@@ -57,6 +67,21 @@ export function PeopleView(props: PeopleViewProps) {
 	);
 }
 
+function SampleCount({ person }: { person: Person }) {
+	return (
+		<span className="person-sample-count">
+			{(person.enrollment_pending || person.sample_count > 0) && (
+				<Icon name="voice" />
+			)}
+			{person.enrollment_pending
+				? "正在学习声纹"
+				: person.sample_count
+					? `${person.sample_count} 个声纹样例`
+					: "待补充声纹"}
+		</span>
+	);
+}
+
 type RenameDraft = { id: string; name: string; revision: Person["revision"] };
 
 function PeopleContent({
@@ -106,9 +131,14 @@ function PeopleContent({
 			) : (
 				<>
 					<div className="people-list-actions">
+						{ready && people.length > 0 && (
+							<h2>
+								全部人物 <span>{people.length}</span>
+							</h2>
+						)}
 						<Button
 							type="button"
-							tone="quiet"
+							tone="primary"
 							className="button-with-icon"
 							disabled={busy}
 							onClick={() => setCreating(true)}
@@ -126,12 +156,14 @@ function PeopleContent({
 						>
 							{!people.length && (
 								<div className="list-empty">
-									还没有人物，可新建人物或在转录中为说话人命名。
+									<Icon name="people" />
+									<strong>还没有人物</strong>
+									可以新建人物，也可以在精转中为说话人命名。
 								</div>
 							)}
 							{people.map((p) => (
-								<button
-									type="button"
+								<SurfaceButton
+									variant="row"
 									className="people-list-row"
 									key={p.id}
 									onClick={() => {
@@ -139,21 +171,11 @@ function PeopleContent({
 										setDraft(null);
 									}}
 								>
-									<span className="person-avatar">
-										{Array.from(p.display_name)[0]}
-									</span>
-									<span className="people-list-info">
-										<strong>{p.display_name}</strong>
-										<small>
-											{p.enrollment_pending
-												? "正在学习声纹"
-												: p.sample_count
-													? `${p.sample_count} 个声纹样例`
-													: "待补充声纹"}
-										</small>
-									</span>
+									<PersonAvatar person={p} />
+									<strong title={p.display_name}>{p.display_name}</strong>
+									<SampleCount person={p} />
 									<Icon name="next" />
-								</button>
+								</SurfaceButton>
 							))}
 						</LoadBoundary>
 					</div>
@@ -185,6 +207,7 @@ function CreatePerson({
 	return (
 		<Modal title="新建人物" busy={busy} onClose={onClose}>
 			<form
+				className="person-create"
 				onSubmit={async (event) => {
 					event.preventDefault();
 					if (submitting.current || !name.trim()) return;
@@ -205,7 +228,7 @@ function CreatePerson({
 			>
 				<label className="form-field">
 					姓名
-					<input
+					<TextInput
 						value={name}
 						maxLength={80}
 						placeholder="输入人物姓名"
@@ -222,14 +245,14 @@ function CreatePerson({
 					</p>
 				)}
 				<div className="modal-actions">
-					<button
-						type="button"
+					<SurfaceButton
+						variant="text"
 						className="text-action"
 						disabled={busy}
 						onClick={onClose}
 					>
 						取消
-					</button>
+					</SurfaceButton>
 					<Button type="submit" tone="primary" disabled={busy || !name.trim()}>
 						{busy ? "创建中…" : "创建人物"}
 					</Button>
@@ -237,6 +260,33 @@ function CreatePerson({
 			</form>
 		</Modal>
 	);
+}
+
+function describeSamples(samples: VoiceSample[]) {
+	const clock = new Intl.DateTimeFormat("zh-CN", {
+		hour: "2-digit",
+		minute: "2-digit",
+		second: "2-digit",
+		hourCycle: "h23",
+	});
+	const calendar = new Intl.DateTimeFormat("zh-CN", {
+		year: "numeric",
+		month: "2-digit",
+		day: "2-digit",
+	});
+	return samples.map((sample) => {
+		const parts = sampleParts(sample);
+		return {
+			sample,
+			clockTime: clock.format(sample.started_ms),
+			date: calendar.format(sample.started_ms),
+			partCount: parts.length,
+			duration: parts.reduce(
+				(sum, part) => sum + part.ended_ms - part.started_ms,
+				0,
+			),
+		};
+	});
 }
 
 function PersonDetail({
@@ -258,6 +308,8 @@ function PersonDetail({
 	const name = draft?.name ?? person.display_name;
 	const deleteRevision = useRef(person.revision);
 	const [samples, setSamples] = useState<VoiceSample[] | null>(null);
+	// A playback tick changes the progress, not every row's timestamps.
+	const rows = useMemo(() => samples && describeSamples(samples), [samples]);
 	const [loadError, setLoadError] = useState("");
 	const [error, setError] = useState("");
 	const [confirm, setConfirm] = useState<"person" | VoiceSample | null>(null);
@@ -355,85 +407,18 @@ function PersonDetail({
 				className="page-heading person-detail-heading"
 				data-tauri-drag-region
 			>
-				<button
-					type="button"
+				<SurfaceButton
+					variant="text"
 					className="text-action button-with-icon"
 					disabled={busy}
 					onClick={onBack}
 				>
 					<Icon name="back" />
-					人物库
-				</button>
-			</div>
-			<div className="person-profile">
-				<span className="person-avatar profile-avatar">
-					{Array.from(person.display_name)[0]}
-				</span>
-				<div className="person-profile-info">
-					{editing ? (
-						<form
-							className="person-name-editor"
-							onSubmit={(e) => {
-								e.preventDefault();
-								void rename();
-							}}
-						>
-							<input
-								ref={nameInput}
-								aria-label="人物姓名"
-								value={name}
-								maxLength={80}
-								disabled={busy}
-								onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-								onKeyDown={(e) => {
-									if (e.key === "Escape" && !busy) setDraft(null);
-								}}
-							/>
-							<Button
-								type="submit"
-								tone="quiet"
-								disabled={busy || !name.trim()}
-							>
-								保存
-							</Button>
-							<button
-								type="button"
-								className="text-action"
-								disabled={busy}
-								onClick={() => setDraft(null)}
-							>
-								取消
-							</button>
-						</form>
-					) : (
-						<button
-							type="button"
-							className="person-name-button"
-							aria-label={`修改${person.display_name}的姓名`}
-							disabled={busy}
-							onClick={() => {
-								setDraft({
-									id: person.id,
-									name: person.display_name,
-									revision: person.revision,
-								});
-								setError("");
-							}}
-						>
-							<h1>{person.display_name}</h1>
-							<Icon name="edit" />
-						</button>
-					)}
-					<p>
-						{person.enrollment_pending
-							? "正在学习声纹"
-							: person.sample_count
-								? `${person.sample_count} 个声纹样例`
-								: "待补充声纹"}
-					</p>
-				</div>
-				<button
-					type="button"
+					全部人物
+				</SurfaceButton>
+				<SurfaceButton
+					variant="text"
+					focusOnPress
 					className="text-action destructive button-with-icon"
 					disabled={busy}
 					onClick={() => {
@@ -444,103 +429,187 @@ function PersonDetail({
 				>
 					<Icon name="delete" />
 					删除人物
-				</button>
+				</SurfaceButton>
 			</div>
-			{error && !confirm && (
-				<p role="alert" className="form-error">
-					{error}
-				</p>
-			)}
-			<div className="sample-heading">
-				<h2>声纹样例</h2>
-				<span>在转录中确认人物后，自动筛选并补充</span>
-			</div>
-			<div className="panel-card voice-sample-list">
-				{loadError && (
-					<div className="list-empty" role="alert">
-						{loadError}
-						<button
-							type="button"
-							className="text-action"
-							onClick={() => void load()}
-						>
-							重试
-						</button>
-					</div>
-				)}
-				{!samples && !loadError && <LoadingSkeleton label="正在加载声纹样例" />}
-				{samples?.length === 0 && !loadError && (
-					<div className="list-empty">
-						暂无声纹样例。在转录中选择此人物，可从合格的声音建立声纹。
-					</div>
-				)}
-				{samples?.map((sample, index) => {
-					const duration = sampleParts(sample).reduce(
-						(sum, part) => sum + part.ended_ms - part.started_ms,
-						0,
-					);
-					const active = sample.id === playing;
-					return (
-						<div
-							className={`voice-sample-row${active ? " playing" : ""}`}
-							key={sample.id}
-						>
-							<button
-								type="button"
-								className="sample-play-button"
-								aria-label={
-									active ? `停止播放样例 ${index + 1}` : `播放样例 ${index + 1}`
-								}
-								disabled={sample.audio_available === false}
-								onClick={() => {
-									setError("");
-									if (active) player.current?.stop();
-									else player.current?.start(sample);
+			<div className="panel-card person-sheet">
+				<div className="person-profile">
+					<PersonAvatar person={person} className="profile-avatar" />
+					<div className="person-profile-info">
+						{editing ? (
+							<form
+								className="person-name-editor"
+								onSubmit={(e) => {
+									e.preventDefault();
+									void rename();
 								}}
 							>
-								<Icon name={active ? "stop" : "play"} />
-							</button>
-							<div className="sample-description">
-								<strong>
-									{new Date(sample.started_ms).toLocaleString("zh-CN", {
-										year: "numeric",
-										month: "2-digit",
-										day: "2-digit",
-										hour: "2-digit",
-										minute: "2-digit",
-									})}
-								</strong>
-								<span>
-									{sample.source === "system" ? "电脑声音" : "麦克风"} ·{" "}
-									{(duration / 1000).toFixed(1)} 秒
-									{sampleParts(sample).length > 1
-										? ` · ${sampleParts(sample).length} 个片段`
-										: ""}
-									{sample.audio_available === false ? " · 原音不可用" : ""}
-								</span>
-							</div>
-							{active && (
-								<span className="sample-progress" aria-live="off">
-									{(elapsed / 1000).toFixed(1)} / {(duration / 1000).toFixed(1)}{" "}
-									秒
-								</span>
-							)}
-							<IconButton
-								type="button"
-								className="destructive"
-								label={`删除样例 ${index + 1}`}
+								<TextInput
+									ref={nameInput}
+									aria-label="人物姓名"
+									value={name}
+									maxLength={80}
+									disabled={busy}
+									onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+									onKeyDown={(e) => {
+										if (e.key === "Escape" && !busy) setDraft(null);
+									}}
+								/>
+								<Button
+									type="submit"
+									tone="quiet"
+									disabled={busy || !name.trim()}
+								>
+									保存
+								</Button>
+								<SurfaceButton
+									variant="text"
+									className="text-action"
+									disabled={busy}
+									onClick={() => setDraft(null)}
+								>
+									取消
+								</SurfaceButton>
+							</form>
+						) : (
+							<SurfaceButton
+								className="person-name-button"
+								aria-label={`修改${person.display_name}的姓名`}
 								disabled={busy}
 								onClick={() => {
-									player.current?.stop();
-									setConfirm(sample);
+									setDraft({
+										id: person.id,
+										name: person.display_name,
+										revision: person.revision,
+									});
 									setError("");
 								}}
 							>
-								<Icon name="delete" />
-							</IconButton>
+								<span title={person.display_name}>{person.display_name}</span>
+								<Icon name="edit" />
+							</SurfaceButton>
+						)}
+						<h2>
+							<SampleCount person={person} />
+						</h2>
+					</div>
+				</div>
+				{error && !confirm && (
+					<p role="alert" className="form-error">
+						{error}
+					</p>
+				)}
+				<div className="voice-sample-list">
+					{loadError && (
+						<div className="list-empty" role="alert">
+							{loadError}
+							<SurfaceButton
+								variant="text"
+								className="text-action"
+								onClick={() => void load()}
+							>
+								重试
+							</SurfaceButton>
 						</div>
-					);
-				})}
+					)}
+					{!samples && !loadError && (
+						<LoadingSkeleton label="正在加载声纹样例" />
+					)}
+					{samples?.length === 0 && !loadError && (
+						<div className="list-empty">
+							<strong>暂无声纹样例</strong>
+							在精转中点击说话人，选择「加入声纹样例」。
+						</div>
+					)}
+					{rows?.map(
+						({ sample, clockTime, date, partCount, duration }, index) => {
+							const active = sample.id === playing;
+							return (
+								<div
+									className={`voice-sample-row${active ? " playing" : ""}`}
+									key={sample.id}
+								>
+									<SurfaceButton
+										variant="media"
+										className="sample-play-button"
+										aria-label={
+											active
+												? `停止播放样例 ${index + 1}`
+												: `播放样例 ${index + 1}`
+										}
+										title={
+											sample.audio_available === false
+												? undefined
+												: active
+													? "停止播放"
+													: "播放样例"
+										}
+										disabled={sample.audio_available === false}
+										onClick={() => {
+											setError("");
+											if (active) player.current?.stop();
+											else player.current?.start(sample);
+										}}
+									>
+										{active && (
+											<svg
+												className="sample-progress-ring"
+												viewBox="0 0 40 40"
+												aria-hidden="true"
+											>
+												<circle
+													cx="20"
+													cy="20"
+													r="19"
+													pathLength="1"
+													strokeDasharray="1"
+													strokeDashoffset={
+														1 - Math.min(1, elapsed / Math.max(1, duration))
+													}
+												/>
+											</svg>
+										)}
+										<Icon name={active ? "stop" : "play"} />
+									</SurfaceButton>
+									<div className="sample-description">
+										<strong>{clockTime}</strong>
+										<span>{date}</span>
+									</div>
+									<div className="sample-source">
+										<Icon
+											name={
+												sample.source === "system" ? "speaker" : "microphone"
+											}
+										/>
+										{sample.source === "system" ? "电脑声音" : "麦克风"}
+										{partCount > 1 ? ` · ${partCount} 个片段` : ""}
+									</div>
+									<div className="sample-state">
+										{sample.audio_available === false && (
+											<span className="sample-unavailable">原音不可用</span>
+										)}
+									</div>
+									<span className="sample-progress" aria-live="off">
+										{active && `${(elapsed / 1000).toFixed(1)} / `}
+										{(duration / 1000).toFixed(1)} 秒
+									</span>
+									<IconButton
+										type="button"
+										className="destructive"
+										label={`删除样例 ${index + 1}`}
+										disabled={busy}
+										onClick={() => {
+											player.current?.stop();
+											setConfirm(sample);
+											setError("");
+										}}
+									>
+										<Icon name="delete" />
+									</IconButton>
+								</div>
+							);
+						},
+					)}
+				</div>
 			</div>
 			{confirm && (
 				<Modal
@@ -548,7 +617,7 @@ function PersonDetail({
 					busy={busy}
 					onClose={() => setConfirm(null)}
 				>
-					<p>
+					<p className="person-delete">
 						{confirm === "person"
 							? `将删除「${person.display_name}」及其声纹样例，历史转录与录音仍保留。`
 							: "这份样例将不再用于识别人物，原始录音与转录仍保留。"}

@@ -862,7 +862,10 @@ fn resource_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
             }
             if let Ok((count, oldest)) = store.db.query_row("SELECT count(*),coalesce(min(started_ms),?1) FROM (
                 SELECT started_ms FROM (SELECT started_ms FROM voice_observations WHERE state='pending' ORDER BY updated_ms LIMIT 512)
-                UNION ALL SELECT started_ms FROM (SELECT started_ms FROM voice_enrollments WHERE state='pending' ORDER BY available_ms LIMIT 512))", [now],
+                UNION ALL SELECT started_ms FROM (SELECT started_ms FROM voice_enrollments WHERE state='pending' ORDER BY available_ms LIMIT 512)
+                UNION ALL SELECT created_ms FROM (SELECT created_ms FROM voice_enrollment_requests LIMIT 512)
+                UNION ALL SELECT updated_ms FROM (SELECT updated_ms FROM voice_observations INDEXED BY voice_observations_unmatched
+                   WHERE state='ready' AND matched_generation<(SELECT generation FROM identity_state WHERE id=1) LIMIT 512))", [now],
                 |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?))) {
                 backlog.voice_pending = count.max(0) as u64;
                 backlog.oldest_voice_ms = now.saturating_sub(oldest).max(0) as u64;
@@ -1628,9 +1631,10 @@ fn voice_error_code(error: &str) -> &'static str {
 
 fn admit_voice_match(
     db: &Connection,
+    history_first: bool,
     resources: &Arc<resources::Governor>,
 ) -> Result<Option<(knowledge::MatchInput, resources::Permit)>, String> {
-    let Some(input) = knowledge::prepare_match(db)? else {
+    let Some(input) = knowledge::prepare_next_match(db, history_first)? else {
         return Ok(None);
     };
     Ok(resources
@@ -1641,6 +1645,8 @@ fn admit_voice_match(
 fn voice_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
     let mut worker: Option<analysis::AnalysisClient> = None;
     let mut matcher = knowledge::VoiceMatcher::default();
+    let mut yield_to_extraction = false;
+    let mut history_first = false;
     while !stop.load(Ordering::Acquire) {
         if worker.as_ref().is_some_and(|w| {
             w.idle_for() > Duration::from_secs(30)
@@ -1663,6 +1669,7 @@ fn voice_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
         let prepared = (|| -> Result<bool, String> {
             let plan = {
                 let reader = shared.readers.snapshot()?;
+                matcher.refresh_generation(&reader)?;
                 knowledge::enrollment::prepare_request(&reader)?
             };
             let Some(plan) = plan else {
@@ -1713,21 +1720,34 @@ fn voice_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
             }
             Ok(false) => {}
         }
-        // Plan grouping and score this exact observation against a WAL snapshot.
-        // The Store lock is acquired only for version-checked publication.
+        let ready = shared
+            .models
+            .lock()
+            .is_ok_and(|state| matches!(state.speaker_phase, ModelPhase::Ready));
+        let available = shared
+            .store
+            .lock()
+            .ok()
+            .and_then(|store| knowledge::extraction_pending(&store.db, now).ok())
+            .unwrap_or(false);
+
+        // Alternate an extraction with a scoring turn. Fresh results and
+        // historical rescoring both make progress under governor throttling.
         let matched = (|| -> Result<bool, String> {
-            let (input, plan, _permit) = {
+            if ready && available && yield_to_extraction {
+                return Ok(false);
+            }
+            let (input, plan, selected, _permit) = {
                 let reader = shared.readers.snapshot()?;
-                let Some((input, permit)) = admit_voice_match(&reader, &shared.resources)? else {
+                let Some((input, permit)) =
+                    admit_voice_match(&reader, history_first, &shared.resources)?
+                else {
                     return Ok(false);
                 };
                 let plan = knowledge::prepare_session_for(&reader, &input)?;
-                (input, plan, permit)
+                let selected = matcher.identify(&reader, &input)?;
+                (input, plan, selected, permit)
             };
-            let selected = matcher.select(&input, |after| {
-                let reader = shared.readers.snapshot()?;
-                knowledge::match_sample_page(&reader, &input, after)
-            })?;
             let mut store = shared.store.lock().map_err(|e| e.to_string())?;
             if let Some(plan) = plan {
                 if !knowledge::publish_session_merge(&mut store.db, &plan)? {
@@ -1738,25 +1758,24 @@ fn voice_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
         })();
         match matched {
             Ok(true) => {
+                yield_to_extraction = true;
+                history_first = !history_first;
                 shared.resources.no_work(resources::Work::Voice);
                 continue;
             }
             Err(_) => {
+                matcher.clear();
+                yield_to_extraction = true;
                 thread::sleep(Duration::from_secs(2));
                 continue;
             }
             Ok(false) => {}
         }
-        let ready = shared
-            .models
-            .lock()
-            .is_ok_and(|state| matches!(state.speaker_phase, ModelPhase::Ready));
         if !ready {
             shared.resources.no_work(resources::Work::Voice);
             thread::sleep(Duration::from_secs(2));
             continue;
         }
-        let available=shared.store.lock().ok().and_then(|s|s.db.query_row("SELECT EXISTS(SELECT 1 FROM voice_observations WHERE state='pending' AND available_ms<=?1 UNION ALL SELECT 1 FROM voice_enrollments WHERE state='pending' AND vector IS NULL AND available_ms<=?1)",[now],|r|r.get::<_,bool>(0)).ok()).unwrap_or(false);
         if !available {
             shared.resources.no_work(resources::Work::Voice);
             thread::sleep(Duration::from_secs(1));
@@ -1766,6 +1785,7 @@ fn voice_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
             thread::sleep(Duration::from_millis(500));
             continue;
         };
+        yield_to_extraction = false;
         let Ok(_voice_gate) = shared.voice_outbound.lock() else {
             break;
         };
@@ -1780,14 +1800,7 @@ fn voice_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
                     .store
                     .lock()
                     .map_err(|error| error.to_string())
-                    .and_then(|store| {
-                        work.audio_ranges()
-                            .into_iter()
-                            .map(|(start, end)| {
-                                events::voice_manifest(&store.db, &work.source, start, end)
-                            })
-                            .collect::<Result<Vec<_>, String>>()
-                    });
+                    .and_then(|store| work.manifests(&store.db));
                 let mut voice_context = loppi_protocol::LogContext {
                     source: Some(if work.source == "microphone" {
                         AudioSource::Microphone
@@ -1818,8 +1831,12 @@ fn voice_loop(shared: Arc<CoreState>, stop: Arc<AtomicBool>) {
                         }
                     })
                     .and_then(|pcm| {
-                        let quality = knowledge::enrollment_quality(&pcm);
-                        if work.enrollment.is_some() && quality.is_none() {
+                        let quality = if work.enrollment.is_some() {
+                            knowledge::enrollment_quality(&pcm)
+                        } else {
+                            knowledge::enrollment::query_quality(&pcm)
+                        };
+                        if quality.is_none() {
                             return Err("speaker audio level unsuitable".into());
                         }
                         if worker.is_none() {
@@ -5032,7 +5049,7 @@ fn handle_request(
                 let mut store = shared.store.lock().map_err(|e| e.to_string())?;
                 match store.mutate_response(envelope.id, &mutation_fingerprint, |tx| {
                     knowledge::expect_revision(tx, "segment", segment_id, expected_revision)?;
-                    knowledge::add_voice_sample(tx, segment_id, now_ms()?)?;
+                    knowledge::add_voice_sample(tx, segment_id, false, now_ms()?)?;
                     Ok(Response::TextChanged {
                         id: envelope.id,
                         segment_id,

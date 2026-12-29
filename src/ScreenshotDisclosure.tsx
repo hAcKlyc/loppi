@@ -1,4 +1,5 @@
 import type { Ref } from "react";
+import { SurfaceButton } from "./Controls";
 import type { ScreenshotScope } from "./entry-api";
 
 export type Disclosure =
@@ -45,17 +46,16 @@ export function ScreenshotDisclosure({
 							: "本次和之后的截图会用于生成摘要、提取文字，可能产生费用。后续不再询问。"}
 			</p>
 			<div>
-				<button type="button" ref={cancelRef} onClick={cancel}>
+				<SurfaceButton ref={cancelRef} onClick={cancel}>
 					取消
-				</button>
+				</SurfaceButton>
 				{!checking && (
-					<button
-						type="button"
+					<SurfaceButton
 						className="entry-approve"
 						onClick={() => proceed(failed ? undefined : state)}
 					>
 						{failed ? "重试" : "确认并截图"}
-					</button>
+					</SurfaceButton>
 				)}
 			</div>
 		</div>

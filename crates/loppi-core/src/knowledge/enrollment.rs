@@ -1,5 +1,5 @@
-//! Enrollment is a consequence of explicit human identity confirmation, never
-//! of an automatic match. Core owns the evidence and rechecks it at publication.
+//! Enrollment requires an explicit selection of manually
+//! attributed speech. Core owns the evidence and rechecks it at publication.
 use super::*;
 
 const MIN_VOICED_MS: i64 = 3_000;
@@ -7,6 +7,7 @@ const TARGET_MS: i64 = 6_000;
 const MAX_COMBINED_MS: i64 = 12_000;
 const MAX_GAP_MS: i64 = 1_500;
 const PER_SCENE: usize = 3;
+const MAX_EXTRACT_PER_SCENE: usize = 12;
 const PER_PERSON: usize = 24;
 const DUPLICATE_SIMILARITY: f32 = 0.96;
 
@@ -16,9 +17,17 @@ pub struct VoiceQuality {
     pub score: i64,
 }
 
-/// A deliberately modest quality proxy, not a calibrated speaker confidence.
-/// Count 10 ms frames with sufficient energy; reject clipping and mostly silence.
 pub fn enrollment_quality(pcm: &[f32]) -> Option<VoiceQuality> {
+    quality(pcm, MIN_VOICED_MS)
+}
+
+/// Queries already have a stricter two-recording support check. Preserve the
+/// model's short-utterance range without admitting short registration clips.
+pub fn query_quality(pcm: &[f32]) -> Option<VoiceQuality> {
+    quality(pcm, 2_000)
+}
+
+fn quality(pcm: &[f32], min_ms: i64) -> Option<VoiceQuality> {
     if pcm.is_empty() || pcm.iter().any(|v| !v.is_finite()) {
         return None;
     }
@@ -26,13 +35,32 @@ pub fn enrollment_quality(pcm: &[f32]) -> Option<VoiceQuality> {
     if clipped * 100 > pcm.len() {
         return None;
     }
-    let frames = pcm.as_chunks::<160>().0.iter();
+    let frames = pcm.as_chunks::<160>().0;
     let total = frames.len();
-    let voiced = frames
-        .filter(|frame| frame.iter().map(|v| v * v).sum::<f32>() / 160.0 >= 0.005 * 0.005)
-        .count();
+    let mut voiced = 0;
+    let mut powers = Vec::with_capacity(total / 10);
+    let mut sum = 0.;
+    for (i, frame) in frames.iter().enumerate() {
+        let power = frame.iter().map(|v| v * v).sum::<f32>() / 160.;
+        if power >= 0.005 * 0.005 {
+            voiced += 1;
+        }
+        sum += power;
+        if i % 10 == 9 {
+            powers.push(sum);
+            sum = 0.;
+        }
+    }
     let voiced_ms = voiced as i64 * 10;
-    if voiced_ms < MIN_VOICED_MS || voiced * 100 < total * 65 {
+    if voiced_ms < min_ms || voiced * 100 < total * 65 {
+        return None;
+    }
+    // Stationary noise can have enough energy to pass every 10 ms frame.
+    // Require about 6 dB of change across full 100 ms windows. Unlike a
+    // max/min check this is insensitive to isolated clicks or clipped edges.
+    // This is a quality proxy, not a speech or overlap classifier.
+    powers.sort_unstable_by(f32::total_cmp);
+    if powers[powers.len() * 9 / 10] < 4. * powers[powers.len() / 10] {
         return None;
     }
     Some(VoiceQuality {
@@ -116,11 +144,6 @@ pub fn init(db: &Connection) -> Result<(), String> {
         DELETE FROM voice_observation_quality WHERE segment_id=old.id;
         UPDATE identity_state SET generation=generation+1 WHERE id=1;
       END;
-      CREATE TRIGGER IF NOT EXISTS enrollment_sample_delete AFTER DELETE ON voice_samples BEGIN
-        DELETE FROM voice_sample_quality WHERE sample_id=old.id;
-        DELETE FROM voice_sample_parts WHERE sample_id=old.id;
-        UPDATE identity_state SET generation=generation+1 WHERE id=1;
-      END;
       CREATE TRIGGER IF NOT EXISTS enrollment_job_delete AFTER DELETE ON voice_enrollments BEGIN
         DELETE FROM voice_enrollment_parts WHERE job_id=old.id;
       END;
@@ -130,7 +153,18 @@ pub fn init(db: &Connection) -> Result<(), String> {
       CREATE TRIGGER IF NOT EXISTS enrollment_person_delete AFTER DELETE ON people BEGIN
         DELETE FROM voice_enrollments WHERE person_id=old.id;
       END;") .map_err(|e| e.to_string())?;
-    migrate_samples(db)
+    // Replace the v0.1.32 trigger once. Removing an already
+    // revoked template never changes the active gallery.
+    crate::storage::migrate(
+        db,
+        "voice_active_sample_delete_v1",
+        "DROP TRIGGER IF EXISTS enrollment_sample_delete;
+         CREATE TRIGGER enrollment_sample_delete AFTER DELETE ON voice_samples BEGIN
+           DELETE FROM voice_sample_quality WHERE sample_id=old.id;
+           DELETE FROM voice_sample_parts WHERE sample_id=old.id;
+           UPDATE identity_state SET generation=generation+1 WHERE id=1 AND old.revoked_ms IS NULL;
+         END;",
+    )
 }
 
 // Casting the bound text in these per-segment lookups preserves the column
@@ -198,6 +232,36 @@ fn current_group(db: &Connection, segment: Uuid) -> Result<Option<String>, Strin
     .map_err(|e| e.to_string())
 }
 
+// The decoder deliberately omits the pauses between selected utterances.
+// Check the whole span separately so missing audio cannot pass for silence.
+fn retained_span(db: &Connection, source: &str, start: i64, end: i64) -> Result<bool, String> {
+    let mask = match source {
+        "microphone" => 1,
+        "system" => 2,
+        _ => return Ok(false),
+    };
+    let cleared: bool = db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM clear_ranges
+             WHERE source_mask & ?1 != 0 AND mode IN ('raw_audio','all_data')
+             AND from_ms<?3 AND min(to_ms,committed_ms)>?2 AND from_ms<committed_ms)",
+        )
+        .map_err(|e| e.to_string())?
+        .query_row(params![mask, start, end], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    Ok(!cleared && crate::events::contiguous_enrollment_audio(db, source, start, end)?)
+}
+
+// Only required until extraction completes. Clearing raw audio afterwards
+// preserves an already extracted candidate awaiting library screening.
+fn composite_audio_available(db: &Connection, work: &EnrollmentWork) -> Result<bool, String> {
+    match work.parts.as_slice() {
+        [] => Ok(false),
+        [_] => Ok(true), // Single utterances are covered by voice_manifest.
+        [first, .., last] => retained_span(db, &work.source, first.start, last.end),
+    }
+}
+
 fn evidence_current(db: &Connection, work: &EnrollmentWork) -> Result<bool, String> {
     let mut shared_group = None;
     for part in &work.parts {
@@ -233,52 +297,43 @@ fn evidence_current(db: &Connection, work: &EnrollmentWork) -> Result<bool, Stri
     Ok(!work.parts.is_empty())
 }
 
-pub fn add_single(
+/// Explicit enrollment never depends on a retained query embedding. Extract
+/// the selected audio again under the enrollment quality rules.
+pub(super) fn add_explicit(
     tx: &Transaction<'_>,
     segment: Uuid,
     person: Uuid,
     now: i64,
-) -> Result<bool, String> {
-    let Some((work, vector, score)) = single_candidate(tx, None, segment, person)? else {
-        return Ok(false);
-    };
-    queue_candidate(tx, &work, Some((&vector, score)), now)
+) -> Result<(), String> {
+    let work =
+        single_candidate(tx, None, segment, person)?.ok_or("no eligible clean speaker sample")?;
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM voice_sample_parts x JOIN voice_samples s ON x.sample_id=s.id
+        WHERE x.binding_id=?1 AND s.revoked_ms IS NULL)", [&work.parts[0].binding_id], |r|r.get::<_,bool>(0)).map_err(|e|e.to_string())?
+        || !queue_candidate(tx, &work, now)? {
+        return Err("no eligible clean speaker sample".to_owned());
+    }
+    Ok(())
 }
+
 fn single_candidate(
-    tx: &Connection,
+    db: &Connection,
     index: Option<&mut SceneSpeech>,
     segment: Uuid,
     person: Uuid,
-) -> Result<Option<(EnrollmentWork, Vec<u8>, i64)>, String> {
-    let row: Option<(String, Vec<u8>, i64, i64)> = tx
-        .prepare_cached(
-            "SELECT o.source,o.vector,q.voiced_ms,q.score
-      FROM voice_observations o JOIN voice_observation_quality q ON q.segment_id=o.segment_id
-      WHERE o.segment_id=CAST(?1 AS TEXT) AND o.state='ready' AND o.model_version=CAST(?2 AS TEXT)",
-        )
-        .map_err(|e| e.to_string())?
-        .query_row(params![segment.to_string(), VOICE_MODEL_VERSION], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let Some((source, vector, voiced_ms, score)) = row else {
+) -> Result<Option<EnrollmentWork>, String> {
+    let Some((part, source)) = evidence(db, index, segment, person)? else {
         return Ok(None);
     };
-    if voiced_ms < MIN_VOICED_MS {
+    if !(MIN_VOICED_MS..=15_000).contains(&(part.end - part.start)) {
         return Ok(None);
     }
-    let Some((part, _)) = evidence(tx, index, segment, person)? else {
-        return Ok(None);
-    };
-    let work = EnrollmentWork {
-        id: Uuid::new_v4(),
+    Ok(Some(EnrollmentWork {
+        id: Uuid::nil(),
         person,
         source,
-        bucket: bucket(tx, segment)?,
+        bucket: bucket(db, segment)?,
         parts: vec![part],
-    };
-    Ok(Some((work, vector, score)))
+    }))
 }
 
 struct Sample {
@@ -338,12 +393,15 @@ fn admit(
         return Ok(false);
     }
     let vector = decode_vector(bytes)?;
-    // Do not silently restore a removed or evicted sample from the same human confirmation.
+    // Do not silently restore an evicted sample from the same human confirmation.
+    // Implicit old jobs cannot preempt a fresh explicit selection.
     for part in &work.parts {
         let seen: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM voice_sample_parts p
-          JOIN voice_samples s ON s.id=p.sample_id WHERE p.binding_id=?1 AND s.person_id=?2)",
+          JOIN voice_samples s ON s.id=p.sample_id
+          JOIN voice_enrollments e ON e.id=s.id
+          WHERE p.binding_id=?1 AND s.person_id=?2)",
                 params![part.binding_id, work.person.to_string()],
                 |r| r.get(0),
             )
@@ -395,13 +453,6 @@ fn admit(
         }
         remove.insert(worst.id.clone());
     }
-    for id in remove {
-        tx.execute(
-            "UPDATE voice_samples SET revoked_ms=?2 WHERE id=?1",
-            params![id, now],
-        )
-        .map_err(|e| e.to_string())?;
-    }
     let id = work.id.to_string();
     tx.execute(
         "INSERT INTO voice_samples VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL)",
@@ -430,6 +481,15 @@ fn admit(
         )
         .map_err(|e| e.to_string())?;
     }
+    // Insert first so replacing the only sample never looks like removal
+    // of the person's entire gallery to the history trigger.
+    for id in remove {
+        tx.execute(
+            "UPDATE voice_samples SET revoked_ms=?2 WHERE id=?1",
+            params![id, now],
+        )
+        .map_err(|e| e.to_string())?;
+    }
     tx.execute(
         "UPDATE identity_state SET generation=generation+1 WHERE id=1",
         [],
@@ -438,20 +498,8 @@ fn admit(
     Ok(true)
 }
 
-/// Only the just-confirmed scope participates. A single-sentence action cannot
-/// borrow neighboring speech just because the cloud reused the same label.
-#[cfg(test)]
-pub fn queue_short_samples(
-    tx: &Transaction<'_>,
-    ids: &[Uuid],
-    person: Uuid,
-    now: i64,
-) -> Result<(), String> {
-    for work in plan_short_samples(tx, None, ids, person)? {
-        queue_candidate(tx, &work, None, now)?;
-    }
-    Ok(())
-}
+/// Only the explicitly selected group participates. Never borrow a neighbor
+/// when a cloud speaker label happens to repeat outside this selection.
 fn plan_short_samples(
     tx: &Connection,
     mut index: Option<&mut SceneSpeech>,
@@ -488,6 +536,7 @@ fn plan_short_samples(
                 && sum + part.end - part.start <= MAX_COMBINED_MS
                 && work.parts.len() < 12
                 && !intervening_segment(tx, index.as_deref_mut(), last, &part)?
+                && retained_span(tx, &source, work.parts[0].start, part.end)?
         } else {
             false
         };
@@ -519,27 +568,13 @@ fn plan_short_samples(
         w.parts.len() > 1 && w.parts.iter().map(|p| p.end - p.start).sum::<i64>() >= MIN_VOICED_MS
     });
     chunks.sort_by_key(|w| std::cmp::Reverse(w.parts.iter().map(|p| p.end - p.start).sum::<i64>()));
-    // Bound inference work as well as the resulting active sample library.
-    let mut counts = std::collections::HashMap::new();
-    let mut output = Vec::new();
-    for work in chunks {
-        let key = (work.source.clone(), work.bucket.clone());
-        let count = counts.entry(key).or_insert(0);
-        if *count >= 12 {
-            continue;
-        }
-        *count += 1;
-        output.push(work);
-    }
-    Ok(output)
+    Ok(chunks)
 }
-fn queue_candidate(
-    tx: &Transaction<'_>,
-    work: &EnrollmentWork,
-    ready: Option<(&[u8], i64)>,
-    now: i64,
-) -> Result<bool, String> {
+
+fn queue_candidate(tx: &Transaction<'_>, work: &EnrollmentWork, now: i64) -> Result<bool, String> {
     let mut hash = Sha256::new();
+    // New explicit requests cannot collide with an old inferred job for this binding.
+    hash.update(b"explicit-sample-v1");
     hash.update(work.person.as_bytes());
     hash.update(serde_json::to_vec(&work.parts).map_err(|e| e.to_string())?);
     let digest = hash.finalize();
@@ -549,8 +584,8 @@ fn queue_candidate(
     let inserted = tx
         .execute(
             "INSERT OR IGNORE INTO voice_enrollments
-      (id,person_id,source,bucket,started_ms,ended_ms,state,updated_ms,vector,score)
-      VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?8,?9)",
+      (id,person_id,source,bucket,started_ms,ended_ms,state,updated_ms)
+      VALUES(?1,?2,?3,?4,?5,?6,'pending',?7)",
             params![
                 id,
                 work.person.to_string(),
@@ -559,8 +594,6 @@ fn queue_candidate(
                 work.parts[0].start,
                 work.parts.last().unwrap().end,
                 now,
-                ready.map(|r| r.0),
-                ready.map(|r| r.1)
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -862,14 +895,20 @@ pub fn take(db: &mut Connection, now: i64) -> Result<Option<EnrollmentWork>, Str
         return Ok(None);
     };
     let work = read_work(&tx, &id, &person, source, bucket)?;
-    let valid = evidence_current(&tx, &work)?;
+    let (state, error) = if !evidence_current(&tx, &work)? {
+        ("stale", Some("identity_changed"))
+    } else if !composite_audio_available(&tx, &work)? {
+        ("unavailable", Some("audio_unavailable"))
+    } else {
+        ("processing", None)
+    };
     tx.execute(
-        "UPDATE voice_enrollments SET state=?2,updated_ms=?3 WHERE id=?1",
-        params![id, if valid { "processing" } else { "stale" }, now],
+        "UPDATE voice_enrollments SET state=?2,error_code=?3,updated_ms=?4 WHERE id=?1",
+        params![id, state, error, now],
     )
     .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(valid.then_some(work))
+    Ok((state == "processing").then_some(work))
 }
 pub fn publish(
     db: &mut Connection,
@@ -890,6 +929,10 @@ pub fn publish(
         return Ok(());
     }
     let valid = evidence_current(&tx, work)?;
+    if valid && !composite_audio_available(&tx, work)? {
+        fail(&tx, work.id, "audio_unavailable", now)?;
+        return tx.commit().map_err(|e| e.to_string());
+    }
     let eligible = quality.filter(|q| q.voiced_ms >= MIN_VOICED_MS);
     tx.execute("UPDATE voice_enrollments SET state=?2,error_code=?3,updated_ms=?4,vector=?5,score=?6 WHERE id=?1",
       params![work.id.to_string(),if !valid{"stale"}else if eligible.is_some(){"pending"}else{"unavailable"},
@@ -907,7 +950,7 @@ pub fn fail(db: &Connection, id: Uuid, error: &str, now: i64) -> Result<(), Stri
       WHERE id=?1 AND state='processing'",params![id.to_string(),error,now,transient,error=="resource_deferred"]).map_err(|e|e.to_string())?;
     Ok(())
 }
-fn migrate_samples(db: &Connection) -> Result<(), String> {
+pub(super) fn migrate_samples(db: &Connection) -> Result<(), String> {
     let done: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM core_migrations WHERE name='voice_enrollment_v1')",
@@ -1028,8 +1071,7 @@ pub fn request(tx: &Transaction<'_>, ids: &[Uuid], person: Uuid, now: i64) -> Re
 pub struct RequestPlan {
     id: String,
     person: Uuid,
-    parts: Vec<(Uuid, String)>,
-    candidates: Vec<(EnrollmentWork, Option<(Vec<u8>, i64)>)>,
+    candidates: Vec<EnrollmentWork>,
 }
 
 pub fn prepare_request(db: &Connection) -> Result<Option<RequestPlan>, String> {
@@ -1047,7 +1089,7 @@ pub fn prepare_request(db: &Connection) -> Result<Option<RequestPlan>, String> {
     };
     let person = Uuid::parse_str(&person).map_err(|e| e.to_string())?;
     let parts: Vec<(Uuid, String)> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-    let mut ids = Vec::with_capacity(parts.len());
+    let mut singles = Vec::new();
     let mut short = Vec::new();
     let person_id = person.to_string();
     let mut current = db
@@ -1067,20 +1109,15 @@ pub fn prepare_request(db: &Connection) -> Result<Option<RequestPlan>, String> {
             .optional()
             .map_err(|e| e.to_string())?;
         if let Some((start, end)) = active {
-            ids.push(*segment);
-            if (400..MIN_VOICED_MS).contains(&end.saturating_sub(start)) {
+            let duration = end.saturating_sub(start);
+            if (400..MIN_VOICED_MS).contains(&duration) {
                 short.push((start, *segment));
+            } else if (MIN_VOICED_MS..=15_000).contains(&duration) {
+                singles.push((std::cmp::Reverse(duration), start, *segment));
             }
         }
     }
-    let mut candidates = Vec::new();
-    let mut index = (ids.len() > 1).then(SceneSpeech::new);
-    for segment in &ids {
-        if let Some((work, vector, score)) = single_candidate(db, index.as_mut(), *segment, person)?
-        {
-            candidates.push((work, Some((vector, score))));
-        }
-    }
+    let mut index = (parts.len() > 1).then(SceneSpeech::new);
     // A composite needs a neighbor. Even the longest eligible short segment
     // plus the maximum gap cannot bridge a larger start-to-start distance.
     // This only discards isolated rows. All speech (including discarded rows)
@@ -1096,13 +1133,30 @@ pub fn prepare_request(db: &Connection) -> Result<Option<RequestPlan>, String> {
             nearby.push(segment);
         }
     }
+    // A large meeting can contain hundreds of sentences. Limit inference
+    // across both kinds of work, preferring uninterrupted single utterances.
+    let mut candidates = Vec::new();
+    let mut counts = std::collections::HashMap::new();
+    let mut include = |work: EnrollmentWork| {
+        let key = (work.source.clone(), work.bucket.clone());
+        let count = counts.entry(key).or_insert(0);
+        if *count < MAX_EXTRACT_PER_SCENE {
+            *count += 1;
+            candidates.push(work);
+        }
+    };
+    singles.sort_unstable();
+    for (_, _, segment) in singles {
+        if let Some(work) = single_candidate(db, index.as_mut(), segment, person)? {
+            include(work);
+        }
+    }
     for work in plan_short_samples(db, index.as_mut(), &nearby, person)? {
-        candidates.push((work, None));
+        include(work);
     }
     Ok(Some(RequestPlan {
         id,
         person,
-        parts,
         candidates,
     }))
 }
@@ -1111,30 +1165,18 @@ pub fn publish_request(db: &mut Connection, plan: &RequestPlan, now: i64) -> Res
     let tx = db.transaction().map_err(|e| e.to_string())?;
     let exists: bool = tx
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM voice_enrollment_requests WHERE id=?1)",
-            [&plan.id],
+            "SELECT EXISTS(SELECT 1 FROM voice_enrollment_requests WHERE id=?1 AND person_id=?2)",
+            params![plan.id, plan.person.to_string()],
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
     if !exists {
         return Ok(());
     }
-    for (work, ready) in &plan.candidates {
-        if evidence_current(&tx, work)? {
-            queue_candidate(
-                &tx,
-                work,
-                ready.as_ref().map(|(v, s)| (v.as_slice(), *s)),
-                now,
-            )?;
+    for work in &plan.candidates {
+        if evidence_current(&tx, work)? && composite_audio_available(&tx, work)? {
+            queue_candidate(&tx, work, now)?;
         }
-    }
-    // Re-extract legacy vectors only for still-current explicit human evidence.
-    for (id, binding) in &plan.parts {
-        tx.execute("UPDATE voice_observations SET state='pending',available_ms=0,attempts=0,updated_ms=?4
-          WHERE segment_id=?1 AND state='ready' AND NOT EXISTS(SELECT 1 FROM voice_observation_quality WHERE segment_id=?1)
-          AND EXISTS(SELECT 1 FROM speaker_bindings WHERE id=?2 AND current_segment_id=?1 AND person_id=?3 AND state='active' AND origin='manual')",
-          params![id.to_string(),binding,plan.person.to_string(),now]).map_err(|e|e.to_string())?;
     }
     tx.execute(
         "DELETE FROM voice_enrollment_requests WHERE id=?1",

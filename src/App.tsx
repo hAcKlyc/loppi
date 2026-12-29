@@ -27,7 +27,15 @@ import {
 import wordmark from "./assets/brand/wordmark.svg";
 import appIcon from "./assets/rabbit/app-icon-square.png";
 import { CaptureStatus, useCaptureControl } from "./CaptureStatus";
-import { Button, Field, Modal } from "./Controls";
+import {
+	Button,
+	Field,
+	Modal,
+	Select,
+	SurfaceButton,
+	TextArea,
+	TextInput,
+} from "./Controls";
 import type { CaptureTarget } from "./capture-status";
 import { QueueIntents } from "./cloud-queue";
 import { DetailDrawer } from "./DetailDrawer";
@@ -1138,14 +1146,14 @@ function App() {
 				<p role="status">{setupError || "正在读取设置…"}</p>
 				{setupError && (
 					<>
-						<button type="button" onClick={() => void loadSetup()}>
+						<Button tone="primary" onClick={() => void loadSetup()}>
 							重试
-						</button>
+						</Button>
 						{setupError.includes("首次设置记录损坏") && (
 							<>
-								<button type="button" onClick={() => void loadSetup(true)}>
+								<Button onClick={() => void loadSetup(true)}>
 									恢复设置记录
-								</button>
+								</Button>
 								<p>恢复只重建首次页面记录，不会重置录音、来源或云配置。</p>
 							</>
 						)}
@@ -1219,9 +1227,8 @@ function App() {
 							],
 						] as const
 					).map(([id, label, icon]) => (
-						<button
+						<SurfaceButton
 							key={id}
-							type="button"
 							className={`nav-button ${page === id ? "active" : ""}`}
 							aria-label={label}
 							aria-current={page === id ? "page" : undefined}
@@ -1251,7 +1258,7 @@ function App() {
 							{id === "queue" && queues.some((queue) => queue.failed > 0) && (
 								<i />
 							)}
-						</button>
+						</SurfaceButton>
 					))}
 				</nav>
 				<RestartUpdate
@@ -1277,26 +1284,26 @@ function App() {
 				{setupCompleted === false && (
 					<div className="connection-banner">
 						首次准备尚未完成
-						<button type="button" onClick={() => setPage("onboarding")}>
+						<SurfaceButton variant="text" onClick={() => setPage("onboarding")}>
 							继续设置
-						</button>
+						</SurfaceButton>
 					</div>
 				)}
 				{error && (
 					<div className="connection-banner">
 						后台暂不可用 · {error}
-						<button type="button" onClick={() => void refreshStatus()}>
+						<SurfaceButton variant="text" onClick={() => void refreshStatus()}>
 							重试
-						</button>
+						</SurfaceButton>
 					</div>
 				)}
 				{state?.storage_warning && !state.storage_paused && (
 					<div className="connection-banner storage-banner">
 						存储空间即将不足 · 音频已用{" "}
 						{(state.audio_used_bytes / 1_073_741_824).toFixed(2)} GB
-						<button type="button" onClick={() => setPage("settings")}>
+						<SurfaceButton variant="text" onClick={() => setPage("settings")}>
 							查看
-						</button>
+						</SurfaceButton>
 					</div>
 				)}
 				{queues
@@ -1504,7 +1511,7 @@ function App() {
 					<p className="comment-context">
 						{new Date(commentAnchor).toLocaleString("zh-CN")}
 					</p>
-					<textarea
+					<TextArea
 						aria-label="评论内容"
 						className="comment-input"
 						value={commentDraft}
@@ -1542,7 +1549,7 @@ function App() {
 				>
 					<Field label="名称">
 						{(attributes) => (
-							<input
+							<TextInput
 								{...attributes}
 								disabled={busy}
 								value={title}
@@ -1554,7 +1561,7 @@ function App() {
 					<div className="field-grid">
 						<label>
 							开始
-							<input
+							<TextInput
 								type="datetime-local"
 								value={from}
 								onChange={(event) => setFrom(event.target.value)}
@@ -1562,7 +1569,7 @@ function App() {
 						</label>
 						<label>
 							结束
-							<input
+							<TextInput
 								type="datetime-local"
 								value={to}
 								onChange={(event) => setTo(event.target.value)}
@@ -1571,14 +1578,14 @@ function App() {
 					</div>
 					<label>
 						声音来源
-						<select
+						<Select
 							value={sources}
 							onChange={(event) => setSources(event.target.value as Sources)}
 						>
 							<option value="both">双路声音</option>
 							<option value="microphone">麦克风</option>
 							<option value="system">电脑声音</option>
-						</select>
+						</Select>
 					</label>
 					<div className="modal-actions">
 						<Button
@@ -1609,10 +1616,10 @@ function App() {
 				>
 					<div className="tool-tabs">
 						{(["split", "merge", "delete"] as const).map((mode) => (
-							<button
+							<SurfaceButton
+								variant="segment"
 								key={mode}
-								type="button"
-								className={tool.mode === mode ? "active" : ""}
+								aria-pressed={tool.mode === mode}
 								disabled={busy}
 								onClick={() => setTool({ ...tool, mode })}
 							>
@@ -1621,14 +1628,14 @@ function App() {
 									: mode === "merge"
 										? "合并"
 										: "取消事件划分"}
-							</button>
+							</SurfaceButton>
 						))}
 					</div>
 					{tool.mode === "split" && (
 						<>
 							<label>
 								分割时刻
-								<input
+								<TextInput
 									type="datetime-local"
 									value={splitAt}
 									onChange={(event) => setSplitAt(event.target.value)}
@@ -1637,14 +1644,14 @@ function App() {
 							<div className="field-grid">
 								<label>
 									前半段名称
-									<input
+									<TextInput
 										value={leftTitle}
 										onChange={(event) => setLeftTitle(event.target.value)}
 									/>
 								</label>
 								<label>
 									后半段名称
-									<input
+									<TextInput
 										value={rightTitle}
 										onChange={(event) => setRightTitle(event.target.value)}
 									/>
@@ -1656,7 +1663,7 @@ function App() {
 						<>
 							<label>
 								合并到
-								<select
+								<Select
 									value={mergeTarget}
 									onChange={(event) => setMergeTarget(event.target.value)}
 								>
@@ -1668,11 +1675,11 @@ function App() {
 												{time(item.started_ms)} · {item.title}
 											</option>
 										))}
-								</select>
+								</Select>
 							</label>
 							<label>
 								合并后名称
-								<input
+								<TextInput
 									value={mergeTitle}
 									onChange={(event) => setMergeTitle(event.target.value)}
 								/>
@@ -1691,16 +1698,13 @@ function App() {
 						>
 							返回
 						</Button>
-						<button
-							type="button"
-							className={
-								tool.mode === "delete" ? "danger-button" : "primary-button"
-							}
+						<Button
+							tone={tool.mode === "delete" ? "danger" : "primary"}
 							disabled={busy}
 							onClick={() => void saveTool()}
 						>
 							{tool.mode === "delete" ? "取消事件划分" : "保存"}
-						</button>
+						</Button>
 					</div>
 				</Modal>
 			)}

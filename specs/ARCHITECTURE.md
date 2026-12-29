@@ -1,6 +1,6 @@
 # loppi 0.1 整体架构
 
-> 口径：2026-11-01 工作树当前实现；Windows 支持与组合态验收见 [执行台账](prd/devplan_261101_windows-release.md)。产品目标见 [PRD](prd/prd_0.1.md)，算法与具体阈值见 [核心处理算法](tech_docs/algorithms.md)和[说话人和全局人物](tech_docs/speaker-identity.md)。本机已安装 `.app` 的能力须以安装版实测区分，不能由本文件推定。
+> 本文描述源码中的系统边界。参阅[产品需求](prd/prd_0.1.md)、[核心处理算法](tech_docs/algorithms.md)、[说话人与全局人物](tech_docs/speaker-identity.md)和 [Windows 支持](tech_docs/windows-support.md)。具体平台的运行结果以对应版本的安装验收为准。
 
 ## 1. 系统边界与进程
 
@@ -19,8 +19,8 @@ flowchart LR
     Core -->|有界 stdin/stdout| Worker[loppi-worker 本地模型]
     Core --> KC[系统安全凭据存储]
   end
-  Core -->|粗文字与时间 / 主动新截图| LLM[DeepSeek LLM]
-  Core -->|事件范围音频| ASR[火山 ASR]
+  Core -->|粗转与时间 / 策略选用的稿件 / 主动新截图| LLM[DeepSeek LLM]
+  Core -->|事件或手动精转范围内的音频| ASR[火山 ASR]
 ```
 
 | 组件 | 代码入口 | 职责与边界 |
@@ -30,7 +30,7 @@ flowchart LR
 | 核心 | [`crates/loppi-core/src/main.rs`](../crates/loppi-core/src/main.rs) | 唯一 SQLite 写入者；持有采集监督、时间映射、媒体、两条云队列、声纹任务和权限/容量状态。登录项与按需服务争同一个 owner 锁。 |
 | 采集来源 | [`source_process.rs`](../crates/loppi-core/src/source_process.rs)、[`record.rs`](../crates/loppi-core/src/record.rs) | 每个来源以同一签名核心可执行文件的私有子命令运行；持有原生设备、有界缓冲及封块写入。只发布不可变媒体和 core 管理的 ingestion 日志，不访问业务库。 |
 | 本地推理 | [`crates/loppi-worker/src/main.rs`](../crates/loppi-worker/src/main.rs) | 轻量 `vad` 与重型 `recognize` 独立进程；`embed` 按需复用 CampPlus。三者共用有界帧协议，父 core 消失退出；只计算，不拥有数据库。 |
-| IPC 协议 | [`crates/loppi-protocol/src/lib.rs`](../crates/loppi-protocol/src/lib.rs) | 请求/响应、稳定 ID、预期修订、重复提交标识和协议版本。当前工作树版本为 30。只读 Agent 接口见 [Agent Context 契约](tech_docs/agent-context.md)。 |
+| IPC 协议 | [`crates/loppi-protocol/src/lib.rs`](../crates/loppi-protocol/src/lib.rs) | 请求/响应、稳定 ID、预期修订、重复提交标识和协议版本。0.1.33 使用协议 31。只读 Agent 接口见 [Agent Context 契约](tech_docs/agent-context.md)。 |
 | macOS 桥接 | [`src-tauri/native/`](../src-tauri/native/privacy.m)、[`crates/loppi-core/native/`](../crates/loppi-core/native/system_audio.m) | 登录项、权限、截图/OCR、系统声 API 等原生操作；业务数据仍由核心裁决。 |
 | Windows 桥接 | [`protocol::platform`](../crates/loppi-protocol/src/platform.rs)、[`protocol::ipc`](../crates/loppi-protocol/src/ipc.rs)、Core/GUI 的 `native/windows.cpp` | 本机安全/文件/进程、WASAPI、截图/OCR、资源/电源、播放与托盘。业务 owner 与协议保持共用；细节见 [Windows 支持](tech_docs/windows-support.md)。 |
 
@@ -93,10 +93,15 @@ flowchart TD
   B --> Q2
   Q2 --> P[精转句段 + 物理请求局部 speaker]
   P --> G[本机同场匿名组]
-  B --> G
-  G --> I[本机全局人物匹配]
-  B --> I
-  I --> T[时间线 / 详情 / 搜索 / 导出]
+  P --> VQ[逐句声音质量检查与特征提取]
+  B --> VQ
+  VQ --> G
+  VQ --> I[本机逐句比对]
+  L[人物库中的有效样例] --> I
+  P --> T[时间线 / 详情 / 搜索 / 导出]
+  G --> T
+  I --> T
+  H[人工归属] --> T
   M[Mark / 评论 / 主动截图] --> T
 ```
 
@@ -166,9 +171,9 @@ Core 的录制计划快照分别提供最近动作和下次开始的绝对时刻
 “新建事件”表单通过`ReorganizeEvents`提交一次性用户指示。Core在同一事务保存`event_reorganization_requests`载荷和现有LLM队列的`reorganization`任务；状态只由`cloud_tasks`拥有。名称、大致时间、音源和相关旧事件完整材料进入同一FIT_SYSTEM，模型明确提出event_id修改、新建及retire_event_ids。共用发布事务检查当前输入、对象/音源权限与最终非重叠后执行；旧人工事件可按此次最新意图重组，新结果不新增人工锁，指示不再参与后续自动整理。ASR继承物理请求引用，只规划未覆盖原声；文字纠错、人物确认、绝对时刻笔记保留。模型退役不调用带永久抑制的人工删除/拆合高层命令。GUI等待时保留旧事件，状态与重试复用处理队列。
 
 - DeepSeek 事件整理任务只见候选区间的粗文字、时间、来源及“检测到人声但无可用文字”等状态；系统提示词附当前智能标签的模式、ID 和标准。Core 分别校验事件范围、理解及标签，检查冲突、人工优先级及当前任务版本。[`llm_input` / `publish_fit`](../crates/loppi-core/src/events.rs)。
-- 自定义策略向同一 LLM 队列提交当前范围的粗转稿或可用精转稿、时间、音源及精转说话人。策略 Prompt 与 Markdown 输出要求进入系统指令，转录作为材料。等精转的运行尚未占用 LLM 任务。Core 在内存中保存当前生成尝试的有界正文，详情页按运行和游标读取增量。流正常结束后，Core 校验当前范围与输入并发布完整 Markdown 版本。
+- 自定义策略向同一 LLM 队列提交选定范围的粗转稿或精转稿、时间和音源。仅精转稿带 `speaker` 字段，按当前稿件中的分组首次出现顺序编号，无可见分组时为 `null`。正文保持原样，人物姓名和稳定 ID 不填入该字段。策略 Prompt 与 Markdown 输出要求进入系统指令，转录作为材料。等精转的运行尚未占用 LLM 任务。Core 在内存中保存当前生成尝试的有界正文，详情页按运行和游标读取增量。流正常结束后，Core 校验当前范围与输入并发布完整 Markdown 版本。
 - 火山 ASR 只见被判定或人工指定需精转的音频；事件稳定后按来源及编码时长上限建持久任务，新物理请求保持连续时间坐标；不超过一分钟且有完整同源无人声证据的空档按真实时长编码静默，超过上限、未知、采集或清理缺口分开请求，不再插入压缩接缝；旧持久输入和远端请求 ID 不变。当前适配器是 `volc.seedasr.auc`，请求 speaker 信息、分句及 `ssd_version=300`。Keychain 的 LLM/ASR 凭据分别设置、分别暂停队列。[`cloud.rs`](../crates/loppi-core/src/cloud.rs)。
-- 人工确认人物后，Core 在既有声纹循环中筛选单句/相邻短句组合样例，按质量、近似去重和每场/每人物限额入库。每个组合成员保留人工绑定证据；自动命名不回流训练。内部取样任务及证据表由 `knowledge/enrollment.rs` 管理，复用本地 worker 和清理屏障，详见[声纹入库策略](tech_docs/speaker-identity.md#短句组合与音质)。
+- 用户从已确认人物的精转句段主动添加声纹样例。单纯归属、改名和自动命中都不入库。本机沿用 CAM++，每句单独比较，一份合格样例即可支持匹配。最高余弦相似度须至少为 `0.72`，有其他候选人物时须至少领先 `0.15`。人工归属优先，证据不足时不填姓名。未命中的新查询向量在判定事务中删除。
 - 已配置 LLM 时，用户新保存的截图通过同一个持久 LLM 队列直接发送原图，输出中文摘要与完整 Markdown 转录。仅 `save_capture` 创建 `screenshot` 任务；配置或启动不回填历史。暂停、恢复、失败重试、用量统计沿用现有任务机制。原图和本地 OCR 始终保留；`moments.image_summary/image_transcript` 原子发布并更新搜索，任务状态从 `cloud_tasks` 派生。读图/上传持有既有 LLM outbound gate，网络不持有 Store；只清原声不取消截图任务，全部数据清理后不能发布迟到结果。详情按需刷新待处理记录，Markdown 禁止 HTML、远程图片及活动链接。
 - 人物列表、声纹特征不因上述云任务外发。云 speaker 标签只在单个物理 ASR 请求内有意义；本机负责同场合组和跨事件人物匹配。[说话人文档](tech_docs/speaker-identity.md)。
 - 人工改事件范围、标题、句段文字或人物时检查对象当前修订；迟到云结果必须核对目标版本。人工文字以独立修订保存，重转后无法唯一映射的放入待核对。[`events.rs`](../crates/loppi-core/src/events.rs)、[`knowledge.rs`](../crates/loppi-core/src/knowledge.rs)。
@@ -178,7 +183,7 @@ GUI 确认时 Core 验证预览并持久受理，固定范围、模式和声源�
 
 所有回放、搜索与导出只读取当前有效投影。导出在核心生成受限归档，不把媒体目录路径交给 UI/CLI；搜索索引仅是派生数据，不作为内容存在性的裁判。[`playback.rs`](../crates/loppi-core/src/playback.rs)、[`knowledge.rs`](../crates/loppi-core/src/knowledge.rs)、[`archive.rs`](../crates/loppi-core/src/archive.rs)。
 
-读取使用固定八个只读连接，每次请求持有一个短 WAL 快照，获取与 SQL 共用 3 秒预算；progress handler 在 SQLite 执行中取消超时查询，退出即回滚释放快照。每连接最多缓存一页、4 MiB，按该连接的 data_version 失效，压力下清空；缓存不是修订权威。详情修订按 256 行批量取得纠错/人物/声纹依据，组修订分页计算，沿用原摘要字节格式，旧页面 revision 仍有效。短词走时间索引，长词先探测最多 4096 个 FTS postings：常见词按时间流式校验 FTS，稀有词用 FTS 直接定位，最终可见性/去重/分页语义相同。音频范围读取通过带媒体路径／语音活动条件的 source + ended_ms 部分索引定位相交块，避免先扫描来源全部历史；来源掩码以 CASE/IN 集合表达，规避 SQLite 的 OR 分支选回旧 started_ms 索引。
+读取使用固定八个只读连接，每次请求持有一个短 WAL 快照，获取与 SQL 共用 3 秒预算；progress handler 在 SQLite 执行中取消超时查询，退出即回滚释放快照。每连接最多缓存一页、4 MiB，按该连接的 data_version 失效，压力下清空；缓存不是修订权威。详情修订按 256 行批量取得纠错/人物/声纹依据，组修订分页计算，还包括成员当前所属的事件或手动范围及版本。拆分、合并或绑定变化导致组修订不符时，须刷新后再提交整组操作。短词走时间索引，长词先探测最多 4096 个 FTS postings：常见词按时间流式校验 FTS，稀有词用 FTS 直接定位，最终可见性/去重/分页语义相同。音频范围读取通过带媒体路径／语音活动条件的 source + ended_ms 部分索引定位相交块，避免先扫描来源全部历史；来源掩码以 CASE/IN 集合表达，规避 SQLite 的 OR 分支选回旧 started_ms 索引。
 
 GUI 上下文刷新合并在途请求，仅前台聚焦时周期刷新。时间线主内容成功即展示，现场记录失败独立提示；初次空日的自动定位仍等待日期和现场记录事实。普通首屏沿用原详情接口。详情响应的 snapshot_version 由 Core run、只读连接序号和 SQLite data_version 组成，仅用于识别同一连接的读快照。搜索、重点、时间点或已滚动到深处的详情刷新使用 `detail_window`。精转搜索保留实际事件或手动转写的归属 ID、来源和区间，允许打开被其他事件覆盖的手动转写。Core 在目标附近按开始时间与 ID 取粗转、精转的双向页面，跨页粗转是否隐藏依据完整范围内同来源的精转覆盖。目标时刻只命中粗转时保留该句。窗口每次保留最多六页，按可见行恢复滚动。切换读连接、持续写入或刷新会重读当前窗口，翻页游标绑定范围、目标及清理代次。详情和现场记录独立返回，初次定位期间的多次刷新合并为一次后续读取。
 
@@ -204,14 +209,14 @@ Mac 常驻入口由原生状态项、完整面板 `menu` 和独立的悬浮窗�
 
 入口动作各保留一个稳定 UUID 与原负载；宿主还保留该槽的最后已确认响应，直到新 UUID 替换，避免 WebView 丢失回复后用新修订重建控制请求。保存与暂停槽独立，草稿仅在真实确认后清空。Mac 截图传入 menu 和 float 两个独立窗口的 ID，保留系统菜单栏图标。Core 使用 ScreenCaptureKit 一次排除两窗，以 socket 同 UID 和实际 peer PID 校验排除目标；macOS 13 使用短 SCStream，14+ 使用 SCScreenshotManager。`anchor_ms` 保留触发时刻，CLI 默认为当前时刻且无窗口排除；PNG/OCR/回执仍走原 moments 路径。截图与同步 OCR 在调用栈持有的私有临时目录完成，之后才取得媒体屏障并发布到 screenshots；发布复用 ingestion 清理代次与 clear_ranges 判断计算期间是否发生相交的全部数据清理。临时目录不参与截图孤儿扫描，正常返回由原临时资源所有权释放。
 
-[`Rabbit`](../src/Rabbit.tsx)读取统一v2 atlas，以低频计时播放；96px清单格子由用户确认的双竖耳/趴睡生图素材及派生呼吸/眨眼/回应帧组成，主窗、展开面板和悬浮兔子共用素材与 clip。尺寸由清单定义，不硬编码旧48px裁切；隐藏/减少动态效果停计时，canvas 后备尺寸跟随显示大小与像素比，加载失败显示当前状态的静态素材。I4 方形源图与平台图标分别保存。生产代码已修改，真实系统验收尚未全部完成；证据见[安静兔子执行台账](prd/prd_0.1_quiet-rabbit-entry.md)。
+[`Rabbit`](../src/Rabbit.tsx)读取统一v2 atlas，以低频计时播放；96px清单格子由用户确认的双竖耳/趴睡生图素材及派生呼吸/眨眼/回应帧组成，主窗、展开面板和悬浮兔子共用素材与 clip。尺寸由清单定义，不硬编码旧48px裁切；隐藏/减少动态效果停计时，canvas 后备尺寸跟随显示大小与像素比，加载失败显示当前状态的静态素材。I4 方形源图与平台图标分别保存。具体平台的显示效果以实机验收为准。
 
 
 前端是 React/TypeScript/Vite，Tauri 2 在 macOS 使用 WKWebView、Windows 使用 WebView2；主窗口与透明悬浮窗共用样式 token，产品视觉规则见 [DESIGN.md](DESIGN.md) 与 [`src/tokens.css`](../src/tokens.css)。`src-tauri/tauri.conf.json` 将签名登录项与 CLI 放入 `.app`；本机核心和推理 worker 不应因 GUI 关闭而丢失采集状态。[`build_macos.sh`](../scripts/build_macos.sh) 构建并签名各组件；[`package_macos.sh`](../scripts/package_macos.sh) 生成 `.dmg`、送公证、装订并检查 Gatekeeper。
 
-公共 UI 原语在 [`Controls.tsx`](../src/Controls.tsx)，样式在 [`controls.css`](../src/controls.css)。原生 `dialog` 负责 top layer 和背景模态，公共 Dialog 负责局部键盘序列与焦点生命周期；Modal、详情抽屉和图片预览复用它。Tabs 受控切换，Field 仅关联标签 / 错误。短期焦点、弹窗反馈和清理预览代次留在页面 / 组件，保存结果、请求 ID、播放资源仍归既有 owner，不产生新的业务状态源。
+页面与弹窗共用 [`Controls.tsx`](../src/Controls.tsx) 和 [`controls.css`](../src/controls.css) 中的控件。列表行和播放键用 `SurfaceButton` 保留父布局，主要操作用 `Button`。时间线和人物选择共用 `SearchInput`，清空后焦点回到输入框。表单保留原生输入、选择和键盘行为。原生 `dialog` 负责顶层模态，公共 `Dialog` 管理键盘序列与焦点。人物选择器挂在当前对话框内，按触发位置和窗口尺寸定位，内部列表可单独滚动。页面只持有临时状态，保存、请求去重与回放沿用各自的处理路径。
 
-0.1.18 的既有 macOS 双架构 DMG 已完成签名、公证、装订与 Gatekeeper 校验；Windows 与同版本组合产物的最终状态以 [Windows 执行台账](prd/devplan_261101_windows-release.md) 和 Release 附件报告为准。本地目录或编译成功不能代替安装验收。模型按锁随包提供；开发机密钥、`.env` 和真实录音不进入安装包。
+安装包按锁文件提供模型，不含开发机密钥、`.env` 或真实录音。各平台的签名、公证及安装情况见对应版本的发布附件与验收记录。
 
 ## 7. 观察与验收
 
@@ -219,12 +224,11 @@ Mac 常驻入口由原生状态项、完整面板 `menu` 和独立的悬浮窗�
 
 资源采样默认 1 秒，可显式短测 100–250 ms；进程清单最多每秒更新，生命周期更短的进程仍可能遗漏。按精确 bundle 路径识别本体与 helper，WebView 通过 launchd resource coalition 与已确认 desktop 关联，不能按 WebKit 进程名全算。PID 加出生时间防止重用后拼接曲线；支持旧系统 rusage 回退，缺失能耗为 0 表示不可用。原始 CSV 轮转上限约 320 MiB、诊断流约 96 MiB，分钟报告保留每进程峰值，meta 记录同时采样总量（不是不同时间峰值之和）。进程存活或内存平台并不能替代音频覆盖、可回放和缺口检查。[`measure_macos.sh`](../scripts/measure_macos.sh)、[`report_macos_resources.py`](../scripts/report_macos_resources.py)。隔离录制结束后可用 [`audit_recording_coverage.py`](../scripts/audit_recording_coverage.py) 对显式时间范围分别核对清单／仍保留媒体的缺口与重叠，逐块验证路径和可选解码帧数；一次只解码一块，不能据此推断语音召回或参考音频一致。
 
-当前源码的短音频链路曾跑通，但 Batch 6 尚有说话人误并/漏认、设备/睡眠、长时资源、最终 GUI/CLI 和公证安装门槛。具体进度以 [plan.md](../plan.md) 和 [PRD 执行台账](prd/prd_0.1.md) 为准；文档存在不表示门槛通过。
+说话人质量验收要分别测量匿名分段、已登记者的正确归属和漏认、未登记者的误认，以及录音期间的资源占用。合成夹具能检查选择、撤销和队列行为，无法证明真人识别效果。
 
 资源准入在普通推理边界让位：等待超过 1 秒、策略允许且释放当前空闲驻留后满足峰值预算的另一个模型可促使空闲模型卸载；活动推理不因公平性被中断。无任务、模型未就绪或被压力策略延期的任务不能占住让位权，低内存机器也不会被反复抢占的粗转饿死声纹。
 
-升级迁移增加索引、派生表和可空列，不改模型或阈值。追加式 schema 不等于任意二进制降级安全：旧 core 不认识新 journal、粗转待办和保留语义。需要回退时先停止所有组件，保留一致的数据库及媒体备份，再恢复匹配版本的整套备份；不得让旧 core 直接处理正在使用的新数据目录。
-
+从 0.1.32 升级到 0.1.33 时，所有原本有效的声纹样例继续使用，包括旧版随人工归属自动收录的样例。升级保留既有人工和自动归属，不恢复已撤销的样例。旧版 Core 对新增任务和保留规则的支持不同。需要回退时先停止所有组件，恢复匹配版本的一致数据库与媒体备份，避免让旧版 Core 直接处理新版数据目录。
 
 诊断遵循相同 owner 边界：当前协议的 `Diagnose` 使用 Core 的只读快照与共享日志档案读取器，生成脱敏、有界的临时报表，不新增持久状态或调度入口。构建身份、日志字段、覆盖口径、统一验证和安装门禁见[诊断与开发验证](tech_docs/diagnostics-and-verification.md)。
 
@@ -250,7 +254,7 @@ Mac 常驻入口由原生状态项、完整面板 `menu` 和独立的悬浮窗�
 
 ### 人物确认的短事务与后台投影
 
-人工归属事务同时记录 `voice_enrollment_requests`，voice_loop 从只读快照准备候选并在发布时复核人工绑定身份。声学合组规划与全局声纹评分均在共享 Store 锁外执行；自动分组以当前场景快照校验后提交。既有 observation backlog 承担当前目标的增量重放，人工整组成员保存于 `local_speaker_assignments`，不依赖可变化的声学分组编号。详细状态与事务边界见[人物与声纹](tech_docs/speaker-identity.md#人工确认与后台计算的事务边界)。
+手动归属默认应用于本场同一说话人。「加入声纹样例」只提交当前单句，写入 `voice_enrollments`。Core 在写事务中核对句段修订与人工绑定，解码、推理和全库评分在共享写锁外执行。发布前再核对候选、绑定和库代次。删除样例会推进库代次，新版产生的过期自动归属先隐藏，再按句重算。升级保留的历史自动归属单独关联，删除最后一份有效样例会撤销该人物的历史自动归属。详见[人工确认与后台计算的事务边界](tech_docs/speaker-identity.md#人工确认与后台计算的事务边界)。
 
 ## 0.1.31 运行边界
 

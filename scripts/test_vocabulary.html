@@ -40,10 +40,34 @@ window.runRegression=async()=>{let n=0;const check=(v,m)=>{if(!v)throw Error(m);
  try{
  await wait(100);check(document.querySelector('[role=tab][aria-selected=true]').textContent==='人物库','默认人物库');check(!requests.length,'人物页不预加载词库');check(getComputedStyle(document.querySelector('[role=tab]')).fontSize==='26px','Tab 使用页面标题字号');check(!document.querySelector('.people-content h1'),'人物列表无重复标题');
  await click(document.getElementById('library-tab-vocabulary'));check(document.querySelector('.list-empty').textContent.includes('暂无词条'),'词库真实空态');check(document.querySelector('.vocabulary-settings').compareDocumentPosition(document.querySelector('.vocabulary-list'))&Node.DOCUMENT_POSITION_FOLLOWING,'设置在词库列表之前');check(!document.querySelector('.vocabulary-intro,.vocabulary-settings p,.vocabulary-list .list-empty p'),'主页面无解释段落');check(document.querySelector('.vocabulary-scope-heading h2').textContent==='应用范围'&&document.querySelector('.vocabulary-list-heading h2').textContent==='词条管理','词库分组标题');check(!document.querySelector('.vocabulary-page h1'),'词库无重复主标题');
- await click(button('新建词条'));await input(fields().name,' 看山 ');await input(fields().aliases,'开山\n看山\n开山');
+ await click(button('新建词条'));
+ const {name,aliases,kind}=fields();
+ const size=el=>[el.offsetWidth,el.offsetHeight].join('x');
+ const dialog=name.closest('dialog'), geometry=()=>[dialog,name,kind,aliases].map(size).join(',');
+ const stable=geometry(), style=getComputedStyle(name);
+ check([name,kind,aliases].every(el=>el.labels.length===1 && el.classList.contains('field-control')),'三个字段均有标签和公共外观');
+ check(name.offsetHeight>=34 && size(name)===size(kind),'名称与类型等宽等高');
+ check([kind,aliases].every(el=>{
+   const other=getComputedStyle(el);
+   return other.appearance==='none' && other.fontSize===style.fontSize && other.backgroundColor===style.backgroundColor &&
+     other.paddingLeft===style.paddingLeft && other.borderRadius===style.borderRadius && parseFloat(other.borderRadius)>0;
+ }),'无系统下拉箭头和多行框边缘，字号、底色、缩进和圆角统一');
+ const arrow=kind.nextElementSibling;
+ check(arrow?.getAttribute('aria-hidden')==='true' && arrow.getBoundingClientRect().width>0 && getComputedStyle(arrow).pointerEvents==='none','共用下拉箭头不拦截点击');
+ check(getComputedStyle(aliases).resize==='none' && aliases.offsetHeight>=name.offsetHeight*2,'多行框有足够行高且无系统拖拽角');
+ for(const el of [kind,aliases,name]){
+   el.focus();
+   const active=getComputedStyle(el);
+   check(document.activeElement===el && active.boxShadow!=='none' && active.outlineStyle==='none' && geometry()===stable,'聚焦有提示且尺寸不跳动 '+el.tagName);
+ }
+ await input(fields().name,' 看山 ');await input(fields().aliases,'开山\n看山\n开山');
  lag=100;const form=document.querySelector('dialog form');form.requestSubmit();form.requestSubmit();await wait(150);lag=0;
  check(writes().length===1,'重复提交仅一次');check(data.entries[0].aliases.join()==='开山'&&data.entries[0].name==='看山','去空白和重复别名');check(!document.querySelector('dialog[open]'),'成功关闭编辑');const word=document.querySelector('.vocabulary-word'),primary=word.querySelector('strong'),secondary=word.querySelector('small');check(getComputedStyle(primary).fontSize==='14px','名称使用紧凑字号');check(Math.abs(primary.getBoundingClientRect().bottom-secondary.getBoundingClientRect().bottom)<4&&getComputedStyle(secondary).whiteSpace==='nowrap','名称与副标题单行排列');check(getComputedStyle(secondary).color!==getComputedStyle(primary).color,'灰色副标题区分名称');
  const id=data.entries[0].entity_id;
+ const opener=document.querySelector('.vocabulary-row');
+ await click(opener);
+ document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await wait(50);
+ check(!document.querySelector('dialog[open]')&&document.activeElement===opener,'退出编辑后焦点返回原词条');
  await click(document.querySelector('.vocabulary-row'));await input(fields().name,'看山产品');await click(button('保存词条'));check(data.entries[0].entity_id===id&&data.entries.length===1,'改名保留身份');
  await click(document.querySelector('.vocabulary-row'));await click(document.querySelector('dialog [role=switch]'));await click(button('保存词条'));check(!data.entries[0].enabled&&document.querySelector('.vocabulary-disabled'),'停用保留词条');
  await click(button('新建词条'));await input(fields().name,'MyAgents');writeFail=true;await click(button('保存词条'));check(!!document.querySelector('dialog [role=alert]')&&fields().name.value==='MyAgents','内层错误保留草稿');writeFail=false;await click(button('保存词条'));check(data.entries.length===2,'失败重试成功');

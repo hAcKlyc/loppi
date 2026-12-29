@@ -24,6 +24,7 @@ import {
 	IconButton,
 	SegmentedOptions,
 	SettingRow,
+	SurfaceButton,
 	Switch,
 	TabPanel,
 	Tabs,
@@ -302,28 +303,6 @@ export function QueueView({
 										{queue && queueNote(queue) && (
 											<p role="status">{queueNote(queue)}</p>
 										)}
-										{queueReady &&
-											queue &&
-											(!queue.configured || queue.blocked_reason) && (
-												<p className="queue-blocked" role="status">
-													{!queue.configured
-														? "尚未配置"
-														: queue.blocked_reason === "provider_http_402"
-															? "余额不足。充值后继续，符合条件的任务会自动补跑"
-															: "处理受阻，请检查服务配置后继续"}
-													{queue.configured &&
-														queue.blocked_reason &&
-														!queue.paused && (
-															<Button
-																tone="quiet"
-																disabled={busy || queue.checking}
-																onClick={() => setPaused(false)}
-															>
-																恢复处理
-															</Button>
-														)}
-												</p>
-											)}
 									</div>
 									<div className="recognition-actions">
 										{(queueReady || !queueError) && (
@@ -353,6 +332,29 @@ export function QueueView({
 										</IconButton>
 									</div>
 								</div>
+								{queueReady &&
+									queue &&
+									(!queue.configured || queue.blocked_reason) && (
+										<p className="queue-blocked" role="status">
+											{!queue.configured
+												? "尚未配置"
+												: queue.blocked_reason === "provider_http_402"
+													? "余额不足。充值后继续，符合条件的任务会自动补跑"
+													: "处理受阻，请检查服务配置后继续"}
+											{queue.configured &&
+												queue.blocked_reason &&
+												!queue.paused && (
+													<Button
+														tone="quiet"
+														size="compact"
+														disabled={busy || queue.checking}
+														onClick={() => setPaused(false)}
+													>
+														恢复处理
+													</Button>
+												)}
+										</p>
+									)}
 								<div className="queue-counts">
 									<LoadBoundary
 										ready={queueReady}
@@ -535,24 +537,24 @@ export function QueueView({
 															<span>没有可对应的精转句段</span>
 														)}
 													{candidates.map((segment) => (
-														<button
-															type="button"
+														<SurfaceButton
+															variant="row"
 															key={segment.id}
 															onClick={() => void resolve(review, segment.id)}
 														>
 															<time>{time(segment.started_ms)}</time>
 															<span>{segment.text}</span>
-														</button>
+														</SurfaceButton>
 													))}
-													<button
-														type="button"
+													<SurfaceButton
+														variant="row"
 														className="review-dismiss"
 														onClick={() => void resolve(review, null)}
 													>
 														{review.kind === "text"
 															? "放弃这条文字修正"
 															: "放弃这条人物归属"}
-													</button>
+													</SurfaceButton>
 												</div>
 											)}
 										</div>

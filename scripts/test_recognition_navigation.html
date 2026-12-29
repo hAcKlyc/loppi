@@ -100,6 +100,17 @@ window.runTaskRegression=async()=>{
   const overview=document.querySelector('.recognition-statistics').parentElement;
   const range=[...statistics.querySelectorAll('.usage-range button')].find(b=>b.textContent==='近 7 天');
   await click(range);
+  const slider=statistics.querySelector('.usage-day-slider');
+  slider.focus({preventScroll:true});await wait(40);
+  check(document.activeElement===slider && getComputedStyle(slider).opacity==='0','键盘聚焦时不露出压住日期的滑杆');
+  const plot=slider.closest('.usage-plot-wrap');
+  check(!slider.matches(':focus-visible') || getComputedStyle(plot).outlineStyle!=='none','键盘焦点标识整个图表');
+  check(plot.querySelector('.usage-tooltip')?.dataset.side==='left','最新日期提示避让右轴');
+  slider.blur();
+  for(const chart of statistics.querySelectorAll('.usage-chart')){
+   const ticks=[...chart.querySelectorAll('.usage-grid text')].map(el=>el.textContent).filter(s=>s.startsWith('¥'));
+   check(ticks.length===5 && new Set(ticks).size===5 && ticks.every(s=>/\.\d{2}$/.test(s)),'低金额的相邻成本刻度可区分且保留两位小数');
+  }
   const legend=statistics.querySelector('.usage-legend button');await click(legend);
   await click(tabs[1]);
   const mode=document.querySelector('.workflow-config-rule');

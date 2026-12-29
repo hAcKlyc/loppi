@@ -4338,6 +4338,26 @@ pub(crate) fn utterance_has_retained_audio(
     end: i64,
     allow_cleared_original: bool,
 ) -> Result<bool, String> {
+    retained_audio_span(db, source, start, end, allow_cleared_original, false)
+}
+
+pub(crate) fn contiguous_enrollment_audio(
+    db: &Connection,
+    source: &str,
+    start: i64,
+    end: i64,
+) -> Result<bool, String> {
+    retained_audio_span(db, source, start, end, false, true)
+}
+
+fn retained_audio_span(
+    db: &Connection,
+    source: &str,
+    start: i64,
+    end: i64,
+    allow_cleared_original: bool,
+    require_continuity: bool,
+) -> Result<bool, String> {
     // Each block is timestamped from a wall-clock anchor, while its length is
     // measured in audio frames. Adjacent live blocks can therefore differ by
     // a few milliseconds even though the samples are continuous. Keep the
@@ -4356,29 +4376,62 @@ pub(crate) fn utterance_has_retained_audio(
     }
     let mut statement = db
         .prepare(
-            "SELECT started_ms,ended_ms FROM audio_blocks WHERE source=?1
-            AND (media_path IS NOT NULL OR (?4 AND retention_decision='raw_audio'))
-            AND started_ms<?3 AND ended_ms>?2
+            "SELECT started_ms,ended_ms,session_id,sample_start,frames FROM audio_blocks WHERE (media_path IS NOT NULL OR (?4 AND retention_decision='raw_audio'))
+            AND rowid IN (
+              SELECT rowid FROM audio_blocks INDEXED BY audio_blocks_source_time
+                WHERE source=?1 AND started_ms>=?2-60000 AND started_ms<?3 AND ended_ms>?2
+              UNION ALL
+              SELECT rowid FROM audio_blocks INDEXED BY recycle_long_audio
+                WHERE source=?1 AND ended_ms-started_ms>60000 AND ended_ms>?2 AND started_ms<?2-60000
+            )
             ORDER BY started_ms,ended_ms",
         )
         .map_err(|e| e.to_string())?;
     let spans = statement
         .query_map(params![source, start, end, allow_cleared_original], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
         })
         .map_err(|e| e.to_string())?;
     let mut covered = start;
+    let mut previous: Option<(String, i64)> = None;
     for span in spans {
-        let (block_start, block_end) = span.map_err(|e| e.to_string())?;
+        let (block_start, block_end, session, sample, frames) = span.map_err(|e| e.to_string())?;
         if block_start - covered > BLOCK_CLOCK_TOLERANCE_MS {
             return Ok(false);
         }
+        if require_continuity {
+            // Only a continuous sequence of frames in one session can
+            // distinguish clock skew from a real gap between two clips.
+            match previous {
+                Some((prior, next))
+                    if prior != session
+                        || sample != next
+                        || covered.saturating_sub(block_start) > BLOCK_CLOCK_TOLERANCE_MS =>
+                {
+                    return Ok(false);
+                }
+                None if block_start > start => return Ok(false),
+                _ => {}
+            }
+            let Some(next) = sample.checked_add(frames) else {
+                return Ok(false);
+            };
+            previous = Some((session, next));
+        }
         covered = covered.max(block_end);
-        if covered >= end {
+        // Later blocks may overlap the tail even after full time coverage.
+        // Only a coverage-only query may ignore a second session or replay.
+        if covered >= end && !require_continuity {
             return Ok(true);
         }
     }
-    Ok(false)
+    Ok(covered >= end)
 }
 
 #[derive(Debug, Clone)]

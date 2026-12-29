@@ -1,6 +1,7 @@
 <!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>loppi 人物与设置交互验证</title>
 <div id="root"></div><aside style="position:fixed;bottom:8px;left:8px;z-index:101;background:white;padding:10px;font:12px system-ui"><button id="run">运行交互回归</button><output id="result">模拟数据，不连接真实人物、密钥或音频</output></aside>
 <script type="module">
+import { desktopPlatform } from '/src/platform.ts';
 import{emit}from'@tauri-apps/api/event';
 import React,{useState} from 'react';import{createRoot}from'react-dom/client';import{mockIPC}from'@tauri-apps/api/mocks';import{PeopleView}from'/src/PeopleView.tsx';import{SettingsView}from'/src/WorkspaceViews.tsx';import'/src/App.css';
 const h=React.createElement,wait=ms=>new Promise(r=>setTimeout(r,ms)),base=new Date(2026,9,18,14,10).getTime();
@@ -44,15 +45,35 @@ window.runRegression=async()=>{let n=0;const out=document.getElementById('result
  await wait(120);check(document.querySelectorAll('.people-list-row').length===2,'人物列表');check(!button('编辑')&&!button('样例')&&!button('删除'),'列表不应包含行内操作');
  await click(button('新建人物'));check(document.querySelector('dialog[open]'),'创建模态');await input(document.querySelector('dialog input'),'林研究员');await click(button('创建人物'));check(!document.querySelector('dialog[open]')&&people.length===3,'创建完成关闭');
  await click(document.querySelector('.people-list-row'));check(document.querySelector('.person-profile'),'整行进入详情');check(document.querySelectorAll('.sample-play-button').length===2,'展示全部声纹');check(document.querySelectorAll('.sample-play-button')[1].disabled,'无原音禁用播放');
- await click(document.querySelector('.person-name-button'));await input(document.querySelector('.person-name-editor input'),'陈教授');await click(button('保存'));check(document.querySelector('.person-name-button').textContent.includes('陈教授'),'行内名称保存');
- await click(document.querySelector('.sample-play-button'));await wait(850);const chunks=requests.filter(r=>r.type==='playback_chunk');check(chunks.length===2&&chunks[0].from_ms===base&&chunks[0].to_ms===base+3600&&chunks[1].from_ms===base+4000&&chunks[1].to_ms===base+7600,'组合播放不包含间隔');
+ const rows=[...document.querySelectorAll('.voice-sample-row')];
+ check(rows[0].querySelector('.sample-description strong').textContent==='14:10:00' && rows[0].querySelector('.sample-progress').textContent==='7.2 秒','显示到秒，合并时长排除片段间隔');
+ const avatar=document.querySelector('.profile-avatar');
+ check(avatar.getAttribute('aria-hidden')==='true' && avatar.dataset.tint,'头像不重复读姓名');
+ const tint=avatar.dataset.tint;
+ check(!rows[0].textContent.includes('未用于识别')&&!rows[1].textContent.includes('未用于识别')&&!rows[0].querySelector('.sample-play-button').disabled,'旧样例继续使用与播放');
+ check(rows.every(row=>row.querySelectorAll('button').length===2)&&!document.querySelector('main input[type=checkbox],main [role=switch]'),'样例保留播放与删除，不增加操作');
+ await click(document.querySelector('.person-name-button'));
+ const cancel=document.querySelector('.person-name-editor .text-action');
+ check(getComputedStyle(cancel).fontSize===getComputedStyle(cancel).getPropertyValue('--type-caption').trim(),'次要操作使用统一辅助字号');
+ await input(document.querySelector('.person-name-editor input'),'陈教授');await click(button('保存'));check(document.querySelector('.person-name-button').textContent.includes('陈教授'),'行内名称保存');
+ check(mutations.map(m=>m.type).join(',')==='create_person,rename_person'&&requests.every(r=>r.type==='voice_samples'),'创建和改名不触发登记或播放');
+ check(document.querySelector('.profile-avatar').dataset.tint===tint,'改名不改变身份色');
+ await click(document.querySelector('.sample-play-button'));
+ check(document.querySelectorAll('.sample-progress-ring').length===1 && rows[0].querySelector('.sample-progress').getBoundingClientRect().height>0,'播放时进度可见');
+ await wait(850);
+ check(!document.querySelector('.sample-progress-ring'),'播放结束收起进度环');const chunks=requests.filter(r=>r.type==='playback_chunk');check(chunks.length===2&&chunks[0].from_ms===base&&chunks[0].to_ms===base+3600&&chunks[1].from_ms===base+4000&&chunks[1].to_ms===base+7600,'组合播放不包含间隔');
  await click(document.querySelector('.sample-play-button'));await click(document.querySelector('.person-detail-heading button'));await wait(800);check(requests.filter(r=>r.type==='playback_chunk').length===3,'返回必须终止后续片段');
  delay=200;await click(document.querySelector('.people-list-row'));await click(document.querySelector('.person-detail-heading button'));await click(document.querySelectorAll('.people-list-row')[1]);await wait(250);check(document.querySelector('.person-name-button').textContent.includes('周同学')&&document.querySelectorAll('.voice-sample-row').length===0,'旧人物加载不能串行');delay=0;
  await click(document.querySelector('.person-detail-heading button'));await click(document.querySelector('.people-list-row'));await click(document.querySelector('[aria-label="删除样例 1"]'));await click(button('取消'));check(samples.length===2,'取消不删除');await click(document.querySelector('[aria-label="删除样例 1"]'));await click(button('确认删除'));check(samples.length===1&&document.querySelectorAll('.voice-sample-row').length===1,'样本删除刷新');
+ check(mutations.at(-1).type==='remove_voice_sample'&&mutations.at(-1).sample_id==='s1'&&mutations.at(-1).expected_revision===1&&samples[0].id==='s2','仍用原入口按修订删除单条旧样例');
  await click(button('删除人物'));check(document.querySelector('dialog').textContent.includes('历史转录'),'人物删除说明');await click(button('取消'));check(people.length===3,'人物取消不删除');
  await click(document.querySelector('.person-detail-heading button'));readFail=true;await click(document.querySelector('.people-list-row'));check(document.querySelector('[role="alert"]'),'加载错误显示');readFail=false;await click(button('重试'));check(document.querySelectorAll('.voice-sample-row').length===1,'加载重试');
  await click(document.querySelector('.person-detail-heading button'));await click([...document.querySelectorAll('.people-list-row')].find(b=>b.textContent.includes('林研究员')));await click(button('删除人物'));await click(button('确认删除'));check(people.length===2&&!document.querySelector('.person-profile'),'确认删除人物后返回列表');
- setView('settings');await wait(140);check(document.querySelectorAll('[role=switch]').length===5,'五项布尔设置使用标准开关');check(document.querySelectorAll('.segmented-options input[type=radio]').length===2,'入口互斥选项使用radio');check(!document.querySelector('input[type=password]'),'密钥仅在独立编辑流程显示');
+ setView('settings');await wait(140);const mac=desktopPlatform()==='macos';
+ check(document.querySelectorAll('[role=switch]').length===(mac?6:5),'布尔设置使用标准开关');
+ check(document.querySelectorAll('.segmented-options input[type=radio]').length===(mac?0:2),'入口互斥选项使用radio');
+ if(mac)check(document.querySelector('[role=switch][aria-label="显示悬浮兔子"]')?.getAttribute('aria-checked')==='true','Mac 悬浮入口开关');
+ check(!document.querySelector('input[type=password]'),'密钥仅在独立编辑流程显示');
  out.textContent=`PASS · ${n} 项交互检查`;return {passed:n};
  }catch(e){out.textContent='FAIL · '+e.message;throw e}};
 document.getElementById('run').onclick=()=>void window.runRegression();

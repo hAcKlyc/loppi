@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 import type { ServiceState } from "./api";
-import { Button, Modal, Switch } from "./Controls";
+import { Button, Modal, Switch, TextInput } from "./Controls";
 import { LoadBoundary } from "./LoadingState";
 import { recyclingStatus } from "./recycling.ts";
 import { useSettingMutation } from "./useSettingMutation";
@@ -217,7 +217,7 @@ export function AudioStorageSettings({
 					>
 						<label>
 							音频存储上限（GB）
-							<input
+							<TextInput
 								type="number"
 								min="0.0625"
 								max="1024"

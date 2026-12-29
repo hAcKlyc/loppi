@@ -3,7 +3,7 @@ import { useCallback, useRef, useState } from "react";
 import { type CloudQueue, type ServiceState, userError } from "./api";
 import wordmark from "./assets/brand/wordmark.svg";
 import { CloudKeyInput } from "./CloudKeyInput";
-import { Button, Modal } from "./Controls";
+import { Button, DisclosureSummary, Modal, SurfaceButton } from "./Controls";
 import { LoadBoundary } from "./LoadingState";
 import { desktopPlatform } from "./platform";
 import { ModelPreparation, SourcePreparation } from "./SetupGroups";
@@ -138,8 +138,8 @@ export function OnboardingView({
 												? "事件分析 · DeepSeek"
 												: "语音识别 · 火山引擎"}
 										</div>
-										<button
-											type="button"
+										<SurfaceButton
+											variant="text"
 											className="setup-text-button setup-key-link"
 											aria-label={`获取${provider === "llm" ? "DeepSeek" : "火山引擎"}密钥`}
 											onClick={() =>
@@ -149,7 +149,7 @@ export function OnboardingView({
 											}
 										>
 											获取密钥
-										</button>
+										</SurfaceButton>
 										<p className="setup-cloud-scope">
 											{provider === "llm"
 												? "DeepSeek 接收事件文字、时间、来源和主动保存的新截图原图。"
@@ -170,7 +170,7 @@ export function OnboardingView({
 									</div>
 								))}
 								<details className="setup-help setup-disclosure">
-									<summary>密钥与本机资料</summary>
+									<DisclosureSummary>密钥与本机资料</DisclosureSummary>
 									<p>密钥保存在本机安全存储中。声纹与人物库不会因此外发。</p>
 								</details>
 							</LoadBoundary>
@@ -183,14 +183,14 @@ export function OnboardingView({
 					</p>
 				)}
 				<footer>
-					<button
-						type="button"
-						className="setup-text-button setup-later"
+					<Button
+						tone="quiet"
+						className="setup-later"
 						disabled={busy || sourceBusy}
 						onClick={() => (dirty ? setDiscarding(true) : onLater())}
 					>
 						稍后
-					</button>
+					</Button>
 					<div className="setup-complete-control">
 						<Button
 							type="button"

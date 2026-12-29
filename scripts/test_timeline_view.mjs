@@ -2,6 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { daySpan, cardExcerpt, dayMapPoint } from '../src/timeline-view.ts';
 
+// Class order is independent of the timeline behavior under test.
+const buttonsWithClass = (html, name) => [...html.matchAll(/<button\b[^>]*\sclass="([^"]*)"[^>]*>/g)]
+  .filter(([, names]) => names.split(/\s+/).includes(name))
+  .map(([tag]) => tag);
+
 test('hover cursor maps exact track position to local time and keeps the right edge at 24:00', () => {
   const from = new Date(2026,9,18).getTime(), to = new Date(2026,9,19).getTime();
   assert.equal(dayMapPoint(80,100,720,from,to).label,'00:00');
@@ -73,11 +78,12 @@ test('saved moments are timestamp overlays, not a third audio row or a changed r
     const render=moments=>renderToStaticMarkup(createElement(TimelineView,{...props,moments}));
     const before=render([]), after=render(marks);
     assert.equal((after.match(/class="day-map-row"/g)||[]).length,2);
-    assert.equal((after.match(/class="day-map-moment /g)||[]).length,3);
+    assert.equal(buttonsWithClass(after, 'day-map-moment').length,3);
     assert.match(after,/aria-label="重点 · /);
     assert.match(after,/aria-label="笔记 · /);
     assert.match(after,/aria-label="截图 · /);
-    const bands=html=>[...html.matchAll(/<button[^>]*class="day-map-event[^>]*>/g)].map(x=>x[0]);
+    const bands=html=>buttonsWithClass(html, 'day-map-event');
+    assert.ok(bands(before).length > 0);
     assert.deepEqual(bands(after),bands(before),'saving a mark must not affect audio color or range');
     const outside=[{id:'yesterday',kind:'mark',anchor_ms:new Date(date.getFullYear(),date.getMonth(),date.getDate()).getTime()-1},{id:'future',kind:'mark',anchor_ms:now+60000}];
     assert.doesNotMatch(render(outside),/day-map-moment /);
@@ -237,11 +243,11 @@ test('default timeline shows all saved transcripts and preserves the notes-only 
     const html=render(state);
     assert.doesNotMatch(html,/coarse-filter|显示粗转|隐藏粗转/);
     assert.match(html,/create-event/);
-    assert.equal((html.match(/class="event-card /g)||[]).length,8);
+    assert.equal(buttonsWithClass(html, 'event-card').length,8);
     for(const text of ['实时摘录','普通待整理素材','事件摘要','手动范围摘录','事件整理失败','失败原文','部分本地分析失败 · 2 项','本地失败原文','保留的现场笔记']) assert(html.includes(text),text);
     assert.doesNotMatch(html,/命名原文/);
     const paused=render({...state,paused_intent:true});
-    assert.equal((paused.match(/class="event-card /g)||[]).length,8);
+    assert.equal(buttonsWithClass(paused, 'event-card').length,8);
     assert.match(paused,/实时摘录/);
     assert.doesNotMatch(paused,/recording-label|coarse-filter/);
   } finally { await server.close(); }
@@ -259,7 +265,7 @@ test('raw-only, mixed, incomplete and text-only days keep truthful counts and pl
     const render=(items,extra={})=>renderToStaticMarkup(createElement(TimelineView,{date,items,moments:[],gaps:[],recordingState:null,loading:false,hideCoarse:true,...extra}));
     const raw=render(rows);
     assert.match(raw,/record-count">3/);
-    assert.equal((raw.match(/class="event-card /g)||[]).length,3);
+    assert.equal(buttonsWithClass(raw, 'event-card').length,3);
     assert.equal((raw.match(/>回听</g)||[]).length,3);
     const named={...rows[1],id:'e1',title:'讨论',processing_state:'transcribed'};
     const text={...rows[2],has_audio:false,preview:item.preview,processing_state:'unorganized',audio_coverage:[{source:'microphone',reasons:['cleared_audio'],duration_ms:300000,interval_count:1}]};

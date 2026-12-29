@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { core, type TimelineItem } from "./api";
-import { Button, Modal } from "./Controls";
+import { Button, ChoiceInput, Modal } from "./Controls";
 import {
 	inputLabel,
 	type ManualWorkflowInput,
@@ -341,7 +341,7 @@ export function WorkflowTagEditor({
 				<div className="workflow-tag-options">
 					{tags.map((tag) => (
 						<label key={tag.id}>
-							<input
+							<ChoiceInput
 								type={single ? "radio" : "checkbox"}
 								name={single ? "event-tag" : undefined}
 								checked={ids.includes(tag.id)}
