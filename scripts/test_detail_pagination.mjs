@@ -93,7 +93,7 @@ const root = createRoot(document.getElementById('root'));
 const settle = async (fn = () => {}) => act(async () => { await fn(); await new Promise(r => setTimeout(r, 0)); });
 const render = () => root.render(React.createElement(DetailDrawer, { key, item: base, initialAt, hit, restore, people: [], refreshToken: version,
   onClose: () => root.render(null), onEdit() {}, onTools() {}, onQueue() {}, onLeave(point) { returnPoint = point; },
-  onDataAction(kind) { assert.equal(kind,'cleanup'); root.render(null); }, onChanged() {}, onMessage() {} }));
+  onDataAction(kind) { assert.equal(kind,'export'); root.render(null); }, onChanged() {}, onMessage() {} }));
 const q = selector => document.querySelector(selector);
 const rows = () => [...document.querySelectorAll('.transcript-row')];
 const button = text => [...document.querySelectorAll('button')].find(b => b.textContent === text);
@@ -245,7 +245,7 @@ try {
   assert.match(q('.audio-missing').textContent,/暂无可回听的原声/);
   restore=undefined;expectedAt=undefined;delete base.has_audio;
 
-  // Returning from a cleanup preview must not confuse an off-window draft
+  // Returning from an export preview must not confuse an off-window draft
   // with a replaced sentence. Capture the real leave point, not a saved editor.
   key++; calls=[]; initialAt=undefined; cleanupGeneration=2;
   await settle(render); await intersect();
@@ -268,7 +268,7 @@ try {
     el.getBoundingClientRect=()=>({top,bottom:top+30});
   }
   await settle(()=>q('.detail-menu summary').click());
-  await settle(()=>q('.detail-menu-cleanup').click());
+  await settle(()=>button('导出').click());
   assert(!q('.detail-drawer'));
   assert.equal(returnPoint.editing,sentence.id);
   assert.equal(returnPoint.readHit.item_id,readingRow.id);

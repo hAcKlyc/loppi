@@ -281,11 +281,11 @@ test('Session drafts across the timeline, detail, corrections, navigation, quit 
    assert.deepEqual(getDrafts(),[after]);
    await settle(()=>forgetDraft(after));
   });
-  await t.test('Before canonical detail arrives neither clipped export nor cleanup is enabled.',async()=>{
+  await t.test('Clipped export needs canonical bounds. Deletion requires only the explicit ID and revision.',async()=>{
    pauseDetail=true;await click('.event-card');
-   assert(one('.detail-menu-cleanup').disabled);assert(button('导出').disabled);
+   assert(!button('删除事件').disabled);assert(!button('清理数据'));assert(button('导出').disabled);
    pauseDetail=false;await settle(delayedDetail);
-   assert(!one('.detail-menu-cleanup').disabled);
+   assert(!button('删除事件').disabled);assert(!button('导出').disabled);
    await click('button[aria-label="关闭详情"]');
   });
   await t.test('Timeline search clears on click or Escape and ignores late replies.',async()=>{

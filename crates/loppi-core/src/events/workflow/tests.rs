@@ -224,6 +224,63 @@ fn changing_classifier_during_historical_organization_preserves_summary_and_retr
 }
 
 #[test]
+fn delete_event_is_atomic_and_stops_queued_and_live_outputs() {
+    let mut db = database();
+    let (_, strategy) = settings(&db, Input::Coarse, false);
+    block(&db);
+    let range = transcribe_range(&mut db, START, END, EventSources::Microphone, NOW).unwrap();
+    let id = event(&mut db, json!([OTHER_TAG]));
+    complete(&mut db, id);
+    let other = event_with_sources(&mut db, json!([OTHER_TAG]), 2);
+    let queued = change(&mut db, run(id, strategy, ManualInput::Configured), NOW);
+    let run_id = Uuid::parse_str(queued["data"]["run_id"].as_str().unwrap()).unwrap();
+    let task = take_task(&mut db, CloudProvider::Llm, NOW + 1).unwrap().unwrap();
+    let live = LiveOutput::default();
+    let stream = live.start(task.id, 1).unwrap();
+    stream.update("生成中");
+    db.execute(
+        "UPDATE named_events SET summary='摘要',understanding_json='{\"topics\":[\"主题\"]}' WHERE id=?1",
+        [id.to_string()],
+    ).unwrap();
+    for (owner, kind) in [(id, "event"), (range, "range")] {
+        db.execute(
+            "INSERT INTO workflow_runs(id,event_id,kind,strategy_id,name,prompt,started_ms,ended_ms,
+               source_mask,input,automatic,created_ms,body,completed_ms)
+             SELECT ?1,?2,?3,strategy_id,name,prompt,started_ms,ended_ms,source_mask,input,
+               automatic,created_ms,'已生成',?4 FROM workflow_runs WHERE id=?5",
+            params![Uuid::new_v4().to_string(), owner.to_string(), kind, NOW, run_id.to_string()],
+        ).unwrap();
+    }
+
+    assert!(delete_event(&mut db, id, 1, NOW + 2).is_err());
+    db.execute_batch("CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON event_workflow
+                      BEGIN SELECT RAISE(ABORT, 'simulated write error'); END;").unwrap();
+    assert!(delete_event(&mut db, id, 2, NOW + 2).unwrap_err().contains("simulated write error"));
+    db.execute_batch("DROP TRIGGER fail_delete").unwrap();
+    assert_eq!(read_output(&db, &live, id, run_id, None).unwrap()["data"]["output"]["body_markdown"], "生成中");
+    assert_eq!(event_detail(&db, id, 0, 10).unwrap().summary.as_deref(), Some("摘要"));
+
+    delete_event(&mut db, id, 2, NOW + 3).unwrap();
+    assert_eq!(read_output(&db, &live, id, run_id, None).unwrap_err(), "event_not_found");
+    publish(&mut db, &task, "迟到结果", NOW + 4).unwrap();
+    refresh(&mut db, NOW + 5).unwrap();
+    assert!(!task_current(&db, &task).unwrap());
+    assert!(event_detail(&db, id, 0, 10).is_err());
+    let gone: bool = db.query_row(
+        "SELECT deleted_ms IS NOT NULL AND title='' AND summary IS NULL AND understanding_json IS NULL
+            AND NOT EXISTS(SELECT 1 FROM context_event_search WHERE event_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM event_workflow WHERE event_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM workflow_runs WHERE event_id=?1)
+          FROM named_events WHERE id=?1",
+        [id.to_string()], |r| r.get(0),
+    ).unwrap();
+    assert!(gone);
+    assert!(status(&db, &other.to_string(), NOW + 5).unwrap().is_some());
+    let range_scope = scope(&db, &range.to_string()).unwrap().unwrap();
+    assert_eq!(read_result(&db, &range_scope, strategy, None, None).unwrap()["body_markdown"], "已生成");
+}
+
+#[test]
 fn workflow_output_streams_attempt_scoped_deltas_and_reads_the_whole_saved_body() {
     let mut db = database();
     let (_, strategy) = settings(&db, Input::Coarse, false);

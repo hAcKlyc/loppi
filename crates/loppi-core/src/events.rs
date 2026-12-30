@@ -1484,9 +1484,42 @@ pub fn delete_event_in(
     now: i64,
 ) -> Result<(), String> {
     let (start, end, mask, _) = active_event(tx, id, expected)?;
-    crate::knowledge::pending_event_corrections(tx, id, now)?;
+    crate::knowledge::pending_deleted_event_corrections(tx, id, now)?;
     suppress_old(tx, id, start, end, mask, now)?;
-    asr::cancel_orphans(tx, now)
+    let event = id.to_string();
+    // Keep the tombstone and ASR lineage. Split/merge also retire the old
+    // projection, but only an explicit deletion discards the event's content.
+    let changed = tx
+        .execute(
+            "UPDATE named_events SET title='',summary=NULL,understanding_json=NULL
+             WHERE id=?1 AND deleted_ms=?2 AND revision=?3",
+            params![event, now, expected],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed != 1 {
+        return Err("event revision conflict or event not found".to_owned());
+    }
+
+    // Resolve ownership before removing the runs/requests. A coincident time
+    // range is not ownership. In particular, ASR inputs may have other readers.
+    tx.execute(
+        "UPDATE cloud_tasks SET state='superseded',error_code='data_cleared',updated_ms=?2
+         WHERE (provider='llm' AND target_kind='event' AND target_id=?1)
+            OR (provider='llm' AND target_kind='workflow' AND target_id IN (
+                  SELECT id FROM workflow_runs WHERE kind='event' AND event_id=?1))
+            OR (provider='llm' AND target_kind='reorganization' AND target_id IN (
+                  SELECT id FROM event_reorganization_requests WHERE completion_event_id=?1))",
+        params![event, now],
+    )
+    .map_err(|e| e.to_string())?;
+    for sql in [
+        "DELETE FROM event_reorganization_requests WHERE completion_event_id=?1",
+        "DELETE FROM workflow_runs WHERE kind='event' AND event_id=?1",
+        "DELETE FROM event_workflow WHERE event_id=?1",
+    ] {
+        tx.execute(sql, [&event]).map_err(|e| e.to_string())?;
+    }
+    asr::cancel_orphans_for_event(tx, &event, now)
 }
 
 #[cfg(test)]

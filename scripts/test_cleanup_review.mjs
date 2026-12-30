@@ -45,6 +45,7 @@ HTMLDialogElement.prototype.close=function(){this.open=false;};
 const { default:React,act }=await import('react');
 const { createRoot }=await import('react-dom/client');
 const {mockIPC,clearMocks}=await import('@tauri-apps/api/mocks');
+const { DataDialog }=await import('../src/DataDialog.tsx');
 const { SettingsView }=await import('../src/WorkspaceViews.tsx');
 const {useCleanupReceipts}=await import('../src/useCleanupReceipts.tsx');
 const {readRange,invalid,dateInput,rangeText,mainEffect}=await import('../src/cleanup-review.ts');
@@ -126,12 +127,13 @@ const change=async(key,value)=>settle(()=>{
 });
 const esc=async()=>settle(()=>dialog().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true})));
 const assertDefault=()=>{assert.equal(field('scope').value,'day');assert.equal(field('sources').value,'both');assert.match(dialog().textContent,/2026\/12\/25 00:00 至 2026\/12\/26 00:00/);};
-function Fixture({id,selection}){
+function Fixture({selection}){
+ const [entry,setEntry]=React.useState(selection);
  const {watchCleanup,notices}=useCleanupReceipts(date,notice,()=>{refreshes++;});
- return h('div',null,h(SettingsView,{key:id,date,state:null,privacy:null,models:null,loginStatus:null,queues:[],selection,onCleanupWatch:watchCleanup,onMessage:notice,onContext:async()=>{},onStatus:async()=>{},onMutate:async()=>true}),notices);
+ return h('div',null,h(SettingsView,{date,state:null,privacy:null,models:null,loginStatus:null,queues:[],onCleanupWatch:watchCleanup,onMessage:notice,onContext:async()=>{},onStatus:async()=>{},onMutate:async()=>true}),entry&&h(DataDialog,{entry,date,onClose:()=>setEntry(null),onCleanupWatch:watchCleanup,onMessage:notice}),notices);
 }
 let generation=0;
-const enter=kind=>settle(()=>root.render(h(Fixture,{id:++generation,selection:kind?{kind,item}:null})));
+const enter=kind=>settle(()=>root.render(h(Fixture,{key:++generation,selection:kind?{kind,item}:null})));
 try{
  await enter(null);
  for(const close of [esc,()=>click(q('dialog [aria-label="关闭弹窗"]')),()=>click('取消')]){

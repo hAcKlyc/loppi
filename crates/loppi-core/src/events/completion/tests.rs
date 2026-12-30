@@ -43,6 +43,32 @@ fn output(id: Option<Uuid>, a: i64, b: i64) -> Value {
 }
 
 #[test]
+fn delete_event_retires_its_completion_and_rebuild_but_not_independent_requests() {
+    let (mut db, id) = fixture();
+    confirm_at(&mut db, id, 2000, 6000);
+    let task = take_task(&mut db, CloudProvider::Llm, 10001).unwrap().unwrap();
+    let input = llm_input(&db, &task).unwrap();
+    let tx = db.transaction().unwrap();
+    assert_eq!(rebuild::enqueue(&tx, id, 10002).unwrap(), 1);
+    let independent = reorganization::enqueue(
+        &tx, Uuid::new_v4(), 2000, 6000, "另行整理", EventSources::Microphone, 10002,
+    ).unwrap();
+    tx.commit().unwrap();
+    delete_event(&mut db, id, 1, 10003).unwrap();
+    assert!(task_state(&db, &id.to_string()).unwrap().is_none());
+    assert_eq!(count(&db, "SELECT count(*) FROM cloud_tasks WHERE state='superseded'"), 2);
+    let result = json!({"events":[output(Some(id), 2000, 6000)]});
+    assert_eq!(publish_fit_with_input(&mut db, &task, &input, result, 10004).unwrap(), 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM named_events WHERE deleted_ms IS NULL"), 0);
+    let visible = task_views(&db, CloudProvider::Llm, 10).unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].id, independent);
+    let next = take_task(&mut db, CloudProvider::Llm, 10005).unwrap().unwrap();
+    assert_eq!(next.id, independent);
+    assert!(llm_input(&db, &next).unwrap().contains("另行整理"));
+}
+
+#[test]
 fn unchanged_confirmation_preserves_llm_and_asr_and_plans_late_audio_once() {
     let (mut db, id) = fixture();
     block(&db, "first", 1000, 3000);

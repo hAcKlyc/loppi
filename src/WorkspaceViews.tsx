@@ -569,7 +569,6 @@ export function SettingsView({
 	date,
 	state,
 	queues,
-	selection,
 	privacy,
 	loginStatus,
 	models,
@@ -588,7 +587,6 @@ export function SettingsView({
 	loadErrors?: Partial<
 		Record<"queues" | "models" | "privacy" | "login" | "state", string>
 	>;
-	selection: { kind: "export" | "cleanup"; item: TimelineItem } | null;
 	privacy: PrivacyStatus | null;
 	loginStatus: number | null;
 	models: ModelState | null;
@@ -657,7 +655,7 @@ export function SettingsView({
 			setSwitchingEntry(false);
 		}
 	};
-	const [dataEntry, setDataEntry] = useState<DataEntry | null>(selection);
+	const [dataEntry, setDataEntry] = useState<DataEntry | null>(null);
 
 	return (
 		<section className="page-container settings-page" ref={settingsRoot}>

@@ -1049,12 +1049,35 @@ pub fn map(
 
 /// Only obsolete ownership is cancelled. A cropped completed input is retained
 /// so restoring its boundary can reuse it without another paid request.
-pub fn cancel_orphans(tx: &Transaction<'_>, now: i64) -> Result<(), String> {
-    tx.execute("UPDATE cloud_tasks SET state='superseded',updated_ms=?1 WHERE provider='asr' AND target_kind='event'
+const ORPHAN: &str = "provider='asr' AND target_kind='event'
       AND state IN('pending','processing','submitted','failed') AND EXISTS(SELECT 1 FROM event_asr_state WHERE event_id=cloud_tasks.target_id)
       AND NOT EXISTS(SELECT 1 FROM event_asr_refs r JOIN named_events e ON e.id=r.event_id WHERE r.task_id=cloud_tasks.id
         AND e.deleted_ms IS NULL AND r.started_ms<e.ended_ms AND r.ended_ms>e.started_ms
-        AND ((cloud_tasks.source='microphone' AND e.source_mask&1!=0) OR(cloud_tasks.source='system' AND e.source_mask&2!=0)))",[now]).map_err(|e|e.to_string())?;
+        AND ((cloud_tasks.source='microphone' AND e.source_mask&1!=0) OR(cloud_tasks.source='system' AND e.source_mask&2!=0)))";
+
+pub fn cancel_orphans(tx: &Transaction<'_>, now: i64) -> Result<(), String> {
+    tx.execute(
+        &format!("UPDATE cloud_tasks SET state='superseded',updated_ms=?1 WHERE {ORPHAN}"),
+        [now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(super) fn cancel_orphans_for_event(
+    tx: &Transaction<'_>,
+    event: &str,
+    now: i64,
+) -> Result<(), String> {
+    // Start with this event's references, including inherited inputs, rather
+    // than walking every historical recognition task on an interactive delete.
+    tx.execute(
+        &format!("UPDATE cloud_tasks SET state='superseded',updated_ms=?1 WHERE id IN (
+            SELECT id FROM event_asr_refs a CROSS JOIN cloud_tasks ON cloud_tasks.id=a.task_id
+             WHERE a.event_id=?2 AND {ORPHAN})"),
+        params![now, event],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 

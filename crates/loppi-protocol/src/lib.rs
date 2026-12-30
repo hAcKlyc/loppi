@@ -1517,6 +1517,9 @@ fn send_with_policy(
             Duration::from_secs(seconds as u64 + 70)
         }
         Request::ConfigureCloud { .. } => Duration::from_secs(90),
+        // An event delete serializes with an ASR submission (60 s deadline).
+        // Keep the original reply alive while the UI already omits this ID.
+        Request::DeleteEvent { .. } => Duration::from_secs(70),
         Request::PlaybackChunk { .. } => Duration::from_secs(10),
         Request::ExecuteCleanup { .. } | Request::ExportRange { .. } => Duration::from_secs(180),
         _ => Duration::from_secs(5),

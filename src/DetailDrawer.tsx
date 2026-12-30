@@ -118,8 +118,9 @@ type Props = {
 	onPeopleRetry?: () => void;
 	onClose: () => void;
 	onEdit: (item: TimelineItem) => void;
-	onTools: (item: TimelineItem, mode?: "split" | "merge" | "delete") => void;
+	onTools: (item: TimelineItem, mode?: "split" | "merge") => void;
 	onQueue: (section?: WorkflowSection) => void;
+	onDelete: (id: string, revision: number) => void;
 	onDataAction: (kind: "export" | "cleanup", item: TimelineItem) => void;
 	onChanged: (manualRangeId?: string) => void;
 	onConfirmedEvent: (eventId: string) => Promise<void>;
@@ -299,6 +300,7 @@ function ActiveDetail({
 	onEdit,
 	onTools,
 	onQueue,
+	onDelete,
 	onDataAction,
 	onChanged,
 	onConfirmedEvent,
@@ -2127,25 +2129,44 @@ function ActiveDetail({
 									导出
 								</Button>
 								<hr className="detail-menu-separator" />
-								<Button
-									tone="quiet"
-									className="detail-menu-cleanup"
-									disabled={
-										busy ||
-										!detailReady ||
-										Boolean(detailError) ||
-										transcriptStale
-									}
-									onClick={() =>
-										menuAction(() => {
-											stopAudio();
-											leave();
-											onDataAction("cleanup", detail);
-										})
-									}
-								>
-									清理数据
-								</Button>
+								{detail.id ? (
+									<Button
+										tone="quiet"
+										className="detail-menu-cleanup"
+										disabled={busy || suspended || detail.revision == null}
+										onClick={() => {
+											const { id, revision } = detail;
+											if (!id || revision == null || !menu.current?.open)
+												return;
+											menuAction(() => {
+												stopAudio();
+												onDelete(id, revision);
+											});
+										}}
+									>
+										删除事件
+									</Button>
+								) : (
+									<Button
+										tone="quiet"
+										className="detail-menu-cleanup"
+										disabled={
+											busy ||
+											!detailReady ||
+											Boolean(detailError) ||
+											transcriptStale
+										}
+										onClick={() =>
+											menuAction(() => {
+												stopAudio();
+												leave();
+												onDataAction("cleanup", detail);
+											})
+										}
+									>
+										清理数据
+									</Button>
+								)}
 							</div>
 						</details>
 						<IconButton

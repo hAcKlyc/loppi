@@ -1163,6 +1163,48 @@ fn partial_cleanup_relocates_unaffected_immutable_input_after_original_unlink() 
     }
 }
 #[test]
+fn delete_event_cancels_inherited_asr_only_after_its_last_visible_reference() {
+    let mut db = database();
+    block(&db, "a", 1000, 6000, true);
+    let parent = event(&mut db, 1000, 6000);
+    let input = task(&mut db);
+    mark_submit_intent(&db, &input, 5000001).unwrap();
+    let (left, right) = split_event(&mut db, parent, 1, 3500, "前", "后", 5000002).unwrap();
+    delete_event(&mut db, left, 1, 5000003).unwrap();
+    assert!(task_current(&db, &input).unwrap());
+    assert_eq!(count(&db), 1);
+    delete_event(&mut db, right, 1, 5000004).unwrap();
+    assert_eq!(count(&db), 0);
+    let late = [utterance(0, 1000, "迟到结果")];
+    assert_eq!(publish_asr(&mut db, &input, &late, 5000005).unwrap(), 0);
+}
+
+#[test]
+fn delete_event_keeps_shared_range_text_and_person_assignments() {
+    let mut db = database();
+    block(&db, "a", 1000, 6000, true);
+    let range = transcribe_range(&mut db, 1000, 6000, EventSources::Microphone, 7000).unwrap();
+    let input = task(&mut db);
+    publish_asr(&mut db, &input, &[utterance(0, 4000, "原文")], 5000001).unwrap();
+    let segment = range_detail(&db, 1000, 6000, EventSources::Microphone, 0, 10)
+        .unwrap().precise_segments[0].id;
+    let tx = db.transaction().unwrap();
+    crate::knowledge::correct_text(&tx, segment, "手动修订", 5000002).unwrap();
+    let person = crate::knowledge::create_person(&tx, "测试人物", 5000002).unwrap();
+    crate::knowledge::bind_speaker(&tx, segment, person, false, 5000002).unwrap();
+    let id = insert_manual_tx(&tx, 1000, 6000, 1, "共享素材", 5000003).unwrap();
+    inherit_coverage(&tx, &id.to_string(), 1000, 6000, 1).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(event_detail(&db, id, 0, 10).unwrap().precise_segments[0].id, segment);
+    delete_event(&mut db, id, 1, 5000004).unwrap();
+    let kept = range_detail(&db, 1000, 6000, EventSources::Microphone, 0, 10).unwrap();
+    assert_eq!(kept.manual_range_id, Some(range));
+    assert_eq!(kept.precise_segments[0].id, segment);
+    assert_eq!(kept.precise_segments[0].text, "手动修订");
+    assert_eq!(kept.precise_segments[0].person_id, Some(person));
+}
+
+#[test]
 fn split_survivor_extension_reuses_all_completed_parent_inputs() {
     for separate in [false, true] {
         let mut db = database();
