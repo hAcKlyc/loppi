@@ -137,9 +137,16 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "loppi");
         assert_eq!(lines[0]["result"]["serverInfo"]["title"], "loppi");
+        let tools = lines[1]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), context::TOOLS.len());
+        let list = tools
+            .iter()
+            .find(|t| t["name"] == "loppi_list_context")
+            .unwrap();
+        assert_eq!(list["inputSchema"], context::input_schema("list").unwrap());
         assert_eq!(
-            lines[1]["result"]["tools"].as_array().unwrap().len(),
-            context::TOOLS.len()
+            list["inputSchema"]["properties"]["include_materials"]["default"],
+            false
         );
     }
     #[test]

@@ -39,9 +39,11 @@ type Props = {
 	captureStatus: ReactNode;
 	date: Date;
 	recordedDays: number[] | null;
+	materialDays?: number[];
 	adjacentDays?: { newer: number | null; older: number | null } | null;
 	recordingState: ServiceState | null;
 	items: TimelineItem[];
+	materials: TimelineItem[];
 	gaps: TimeGap[];
 	moments: Moment[];
 	momentsError?: string;
@@ -92,9 +94,11 @@ export function TimelineView({
 	captureStatus,
 	date,
 	recordedDays,
+	materialDays,
 	adjacentDays,
 	recordingState,
 	items,
+	materials = [],
 	gaps,
 	moments,
 	momentsError,
@@ -127,26 +131,22 @@ export function TimelineView({
 		// The destination can disable the pressed arrow; keep keyboard focus usable.
 		dateButton.current?.focus();
 	};
-	const activeItem = liveCard(items, recordingState, date, today.getTime());
+	const sorted = [...items, ...materials].sort(
+		(a, b) => b.started_ms - a.started_ms,
+	);
+	const activeItem = liveCard(sorted, recordingState, date, today.getTime());
 	const closeCalendar = useCallback((restoreFocus = true) => {
 		setCalendarOpen(false);
 		if (restoreFocus) dateButton.current?.focus();
 	}, []);
 	const position = (ms: number) =>
 		`${Math.max(0, Math.min(100, ((ms - from) / (to - from)) * 100))}%`;
-	const sorted = [...items].sort((a, b) => b.started_ms - a.started_ms);
-	// A material range is still a map/search target. Only an event, explicit
-	// user action or the live tail is a card. Queue state and excerpt text
-	// cannot establish an event, even on a day containing only raw material.
-	const visible = sorted.filter(
-		(item) =>
-			item.id ||
-			item.manual_range_id ||
-			item.has_moments ||
-			item.processing_state === "moment_only" ||
-			item === activeItem ||
-			hasDraft(item),
-	);
+	// Core owns record membership. Only the active tail or unsaved work can
+	// temporarily bring a map-only range into the list.
+	const visible = [
+		...items,
+		...materials.filter((item) => item === activeItem || hasDraft(item)),
+	].sort((a, b) => b.started_ms - a.started_ms);
 	const stale = ready && Boolean(loadError);
 	const now = today.getTime();
 	const statusGaps = gaps.flatMap((gap) => {
@@ -181,6 +181,7 @@ export function TimelineView({
 						<RecordCalendar
 							date={date}
 							days={recordedDays}
+							materialDays={materialDays}
 							onDate={chooseDate}
 							onClose={closeCalendar}
 						/>
@@ -282,7 +283,7 @@ export function TimelineView({
 								<div className="day-map-row" key={key}>
 									<span className="day-map-source">{label}</span>
 									<div className="day-map-track">
-										{items
+										{sorted
 											.filter(
 												(item) =>
 													item.processing_state !== "moment_only" &&
@@ -497,7 +498,7 @@ export function TimelineView({
 					{visible.length === 0
 						? !stale && (
 								<div className="list-empty">
-									{items.length
+									{materials.length
 										? "暂无已确认事件，可从上方分布图查看素材"
 										: "这一天没有记录"}
 								</div>

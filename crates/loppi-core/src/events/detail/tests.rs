@@ -389,3 +389,66 @@ fn cleanup_invalidates_only_overlapping_content_not_audio_recycling() {
     assert!(valid(&db, 5000, 10000, 4).unwrap());
     assert!(!valid(&db, 5000, 10000, 5).unwrap());
 }
+
+#[test]
+fn whitespace_never_consumes_a_window_or_hides_a_transcript() {
+    for range in [true, false] {
+        let (db, mut q) = fixture(range);
+        db.execute("UPDATE precise_segments SET text='　 '", [])
+            .unwrap();
+        db.execute(
+            "UPDATE coarse_segments SET text=char(9,10) WHERE started_ms=0",
+            [],
+        )
+        .unwrap();
+        q.hit = None;
+        q.at_ms = 9000;
+        let (item, window) = window(&db, &q, 0).unwrap();
+        assert_eq!(item.processing_state, "no_transcript");
+        assert!(item.precise_segments.is_empty());
+        assert!(!item.coarse_segments.is_empty());
+        assert!(item.coarse_segments.iter().all(|row| row.text == "coarse"));
+        assert!(window.hidden_coarse.is_empty());
+    }
+}
+
+#[test]
+fn progress_uses_readable_precise_text_on_each_track_and_after_correction() {
+    for range in [true, false] {
+        let (mut db, mut q) = fixture(range);
+        q.limit = 200;
+        q.hit = None;
+        let task = Uuid::new_v4();
+        let blank = Uuid::new_v4();
+        db.execute("INSERT INTO cloud_tasks(id,provider,target_kind,target_id,target_version,model_id,processor_version,started_ms,ended_ms,source,state,created_ms,updated_ms)
+            SELECT ?1,provider,target_kind,target_id,target_version,model_id,processor_version,started_ms,ended_ms,'system',state,0,0
+            FROM cloud_tasks WHERE id=?2",params![task.to_string(),Uuid::from_u128(21).to_string()]).unwrap();
+        db.execute(
+            "INSERT INTO precise_segments VALUES(?1,?2,'system',0,8800,'　\n',?2,NULL)",
+            params![blank.to_string(), task.to_string()],
+        )
+        .unwrap();
+        let (partial, frame) = window(&db, &q, 0).unwrap();
+        assert_eq!(partial.processing_state, "partial_transcript");
+        assert_eq!(partial.transcription.unwrap().empty, 1);
+        assert!(!frame.hidden_coarse.contains(&Uuid::from_u128(1000)));
+        assert!(
+            partial
+                .coarse_segments
+                .iter()
+                .any(|s| s.id == Uuid::from_u128(1000))
+        );
+        let tx = db.transaction().unwrap();
+        crate::knowledge::correct_text(&tx, blank, "经核对的系统声音", 100).unwrap();
+        tx.commit().unwrap();
+        let (complete, _) = window(&db, &q, 0).unwrap();
+        assert_eq!(complete.processing_state, "transcribed");
+        assert_eq!(complete.transcription.unwrap().empty, 0);
+        assert!(
+            complete
+                .precise_segments
+                .iter()
+                .any(|s| s.id == blank && s.corrected)
+        );
+    }
+}

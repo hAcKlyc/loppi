@@ -15,7 +15,11 @@ loppi context read --from '2026-10-26T10:00:00+08:00' --to '2026-10-26T10:30:00+
 
 默认输出 JSON。`--format text` 可供人阅读。日期为 today、yesterday 或 YYYY-MM-DD，范围为带时区偏移的 RFC3339；`--timezone` 接受 IANA 时区。所有范围为 [from,to)。list/read/digest 时间范围最多 31 天；search 不指定日期时检索全部历史。
 
-`--cursor` 原样传入上一页 next_cursor，并保留原查询参数。正文按片段分页；fragment 不是完整引文。event 的 section：overview、summary、topics、key_points、mentioned_objects、moments。
+从 0.1.34 起，`context list` 默认列出已建事件、手动范围和独立现场记录。手动范围仍使用 `kind=unorganized_range`，可由 `manual_range_id` 识别。仅查事件用 `context digest`。没有事件时，仍可用 `context search` 或按时间 `context read` 找未归档的转录。
+
+检查原始范围时可用 `loppi context list --date today --include-materials`。额外素材会进入同一份 `data.items`，可能只有录音。管理命令 `loppi timeline FROM_MS TO_MS --include-materials` 则把额外素材放在可选的 `materials` 数组，`items` 仍只返回记录。
+
+`--cursor` 原样传入上一页 next_cursor，并保留原查询参数，包括 `--include-materials`。切换查询范围或从旧版升级后从第一页重新查。正文按片段分页；fragment 不是完整引文。event 的 section：overview、summary、topics、key_points、mentioned_objects、moments。
 
 query 是词法短语，不支持任意自然语言语义搜索。person 筛选表示已识别的发言人，不是提及该名字。
 

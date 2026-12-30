@@ -30,7 +30,7 @@ flowchart LR
 | 核心 | [`crates/loppi-core/src/main.rs`](../crates/loppi-core/src/main.rs) | 唯一 SQLite 写入者；持有采集监督、时间映射、媒体、两条云队列、声纹任务和权限/容量状态。登录项与按需服务争同一个 owner 锁。 |
 | 采集来源 | [`source_process.rs`](../crates/loppi-core/src/source_process.rs)、[`record.rs`](../crates/loppi-core/src/record.rs) | 每个来源以同一签名核心可执行文件的私有子命令运行；持有原生设备、有界缓冲及封块写入。只发布不可变媒体和 core 管理的 ingestion 日志，不访问业务库。 |
 | 本地推理 | [`crates/loppi-worker/src/main.rs`](../crates/loppi-worker/src/main.rs) | 轻量 `vad` 与重型 `recognize` 独立进程；`embed` 按需复用 CampPlus。三者共用有界帧协议，父 core 消失退出；只计算，不拥有数据库。 |
-| IPC 协议 | [`crates/loppi-protocol/src/lib.rs`](../crates/loppi-protocol/src/lib.rs) | 请求/响应、稳定 ID、预期修订、重复提交标识和协议版本。0.1.33 使用协议 31。只读 Agent 接口见 [Agent Context 契约](tech_docs/agent-context.md)。 |
+| IPC 协议 | [`crates/loppi-protocol/src/lib.rs`](../crates/loppi-protocol/src/lib.rs) | 请求/响应、稳定 ID、预期修订、重复提交标识和协议版本。0.1.34 使用协议 32，业务请求不混用旧版，生命周期检查与交接仍可跨版。只读 Agent 接口见 [Agent Context 契约](tech_docs/agent-context.md)。 |
 | macOS 桥接 | [`src-tauri/native/`](../src-tauri/native/privacy.m)、[`crates/loppi-core/native/`](../crates/loppi-core/native/system_audio.m) | 登录项、权限、截图/OCR、系统声 API 等原生操作；业务数据仍由核心裁决。 |
 | Windows 桥接 | [`protocol::platform`](../crates/loppi-protocol/src/platform.rs)、[`protocol::ipc`](../crates/loppi-protocol/src/ipc.rs)、Core/GUI 的 `native/windows.cpp` | 本机安全/文件/进程、WASAPI、截图/OCR、资源/电源、播放与托盘。业务 owner 与协议保持共用；细节见 [Windows 支持](tech_docs/windows-support.md)。 |
 
@@ -268,3 +268,11 @@ Mac 常驻入口由原生状态项、完整面板 `menu` 和独立的悬浮窗�
 - [协议协调](../crates/loppi-protocol/src/lifecycle.rs)负责后台身份、交接和退出屏障。[桌面宿主](../src-tauri/src/lifecycle.rs)串行化退出、核查、继续和更新。阻塞等待在 UI 线程外。可取消退出先暂停入口刷新，核查不拉起进程，继续时只读取状态。强制系统退出单独收尾。macOS 在当前 Tao 委托缺少 applicationShouldTerminate: 时补充用户退出回调。带系统原因的 Quit Apple Event 沿用原生收尾，普通退出异步交给同一协调器。若宿主升级后更换委托类或自行实现该方法，需重新验证此路径。
 - [资源调度](../crates/loppi-core/src/resources.rs)在受限状态只为积压至少 10 秒的本地粗转缩短等待。接电、非低电量模式、采集和 VAD 正常、请求及写锁无明显阻塞、磁盘和总量有余时，单纯 Fair 热状态允许间隔 1 秒。内存警告时仅限已驻留且有有效占用读数的语音模型，实测总占用距软限至少 128 MiB 才允许同样的 1 秒间隔。模型重检需要新建进程，已有语音进程或排队的语音任务时延后重检，检查本身永远按冷加载预算申请。首次调度直接取系统快照，避免周期采样前短暂忽略严重压力。其他受限路径仍为 5 秒。重模型互斥、峰值预算和 Critical 停止规则保持不变。
 - 音频封块时，若同一回调被分到相邻两块且两次取整导致后一块起点早于前一块终点恰好 1 毫秒，就使用已封块终点。跨回调边界、正向缺口和较大时钟偏移保留原始时间。覆盖率工具不做填补。
+
+
+## 0.1.34 记录和素材的读取边界
+
+- Core 在一次读取快照中通过 `events::project_timeline` 产生两组互斥的数据。记录由未删除的命名事件、有依据的手动范围或实际现场记录构成。备用的原始范围仅在明确请求时返回。事件结束、转录就绪、队列状态和音频覆盖各自独立，不作为主动保存意图。列表不写库，不迁移或回收历史数据。
+- GUI 从同一应答取记录和地图素材，只在本地叠加当次草稿及活动录制尾部。时间线协议的 `items` 永远是记录。月历用相同事件、有效手动范围、现场锚点建立记录日索引，另传可选的纯素材日，前后记录导航只用前者。
+- CLI 与 MCP 共用 `context::list`。记录在游标与条数预算前确定，独立现场记录按引用列出，不重复发出承载它的空卡片。显式请求 `include_materials` 时才将原始范围并入 Agent 结果，游标绑定该参数。摘要只读事件。检索、范围详情与文字导出按有效原文或人工修订读取，保留未形成事件的文字。记录日、录音时长、任务状态、费用和清理预览各有独立含义。
+- 新增消费入口须明确读取记录、原文还是原始素材，复用相应投影。在 `context/tests.rs` 和 `scripts/smoke_agent_context.py` 核对空日、混合日、显式原声与分页，再以隔离桌面核对展示和地图。外部工具参见 [Agent 契约](tech_docs/agent-context.md)。

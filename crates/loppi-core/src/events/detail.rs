@@ -50,7 +50,7 @@ impl<'a> View<'a> {
         let mask = source_mask(item.sources);
         let id = item.id.or(item.manual_range_id).map(|id| id.to_string());
         let relation = if !precise {
-            "coarse_segments p INDEXED BY coarse_detail_order WHERE trim(p.text)!=''"
+            "coarse_segments p INDEXED BY coarse_detail_order WHERE 1"
         } else if item.id.is_some() {
             "precise_segments p INDEXED BY precise_detail_order WHERE EXISTS(
                SELECT 1 FROM transcript_tasks t WHERE t.id=p.task_id AND t.target_kind='event'
@@ -63,10 +63,12 @@ impl<'a> View<'a> {
                AND t.target_version=cast(m.revision AS TEXT) AND (?4 IS NULL OR m.id=?4)
                AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms)"
         };
+        let body = if precise { PRECISE_BODY } else { "p.text" };
         let order = if descending { "DESC" } else { "ASC" };
         let sql=format!("SELECT p.started_ms,p.id,p.ended_ms,p.source FROM {relation}
             AND p.started_ms>=?6 AND p.started_ms<?2 AND p.ended_ms>?1
             AND p.source IN(CASE WHEN ?3&1!=0 THEN 'microphone' END, CASE WHEN ?3&2!=0 THEN 'system' END)
+            AND trim({body},{TEXT_WHITESPACE})!=''
             AND {predicate} ORDER BY p.started_ms {order},p.id {order} LIMIT ?9");
         let mut stmt = self.db.prepare_cached(&sql).map_err(|e| e.to_string())?;
         stmt.query_map(

@@ -1,6 +1,6 @@
 # Agent Context v1
 
-2026-11-02。同一 macOS/Windows 用户下，loppi 保持运行，其他 Agent 通过随包 CLI 或 stdio MCP 消费已有记录。侧栏「Agent 接入」展示实际路径、连接状态与复制入口。
+0.1.34。同一 macOS/Windows 用户下，loppi 保持运行，其他 Agent 通过随包 CLI 或 stdio MCP 消费已有记录。侧栏「Agent 接入」展示实际路径、连接状态与复制入口。
 
 ## 架构与边界
 
@@ -19,9 +19,11 @@ flowchart LR
   Capture[既有采集与整理] --> Data
 ```
 
-Core 是数据、有效性和查询的唯一 owner。只读 context/MCP 入口只用 `send_existing`，不启动 Core、采集、精转或云任务；没有网络监听、独立 daemon 或客户端内容缓存。内部 IPC 版本为 30；对外结果版本为 `loppi.context.v1`。同 UID 的 socket 检查沿用现有实现。读取能力不意味着云端 Agent 的模型推理离线。
+Core 统一判定记录、素材和原文的可见性。只读 context/MCP 入口只用 `send_existing`，不启动 Core、采集、精转或云任务。没有网络监听、独立 daemon 或客户端内容缓存。同 UID 的 socket 检查沿用现有实现。读取能力不意味着云端 Agent 的模型推理离线。
 
-GUI 日期导航使用只读 `CalendarAdjacent {from_ms,to_ms}`：输入为客户端本地日界（23–25 小时），输出 `newer_ms`/`older_ms` 为两侧最近可用材料的时间点或 `null`。GUI 以本地日界归日，不把时间点当 UTC 日期。投影与 `CalendarDays` 共用音频、粗转、未删除事件、现场记录及可见人工范围的可用性规则，排除 gap 与未来材料；一次查询覆盖全历史，无日期枚举或历史截断。协议 26 与 GUI/CLI/Core/worker 同步发布；旧组件按既有版本不匹配路径拒绝请求，无存储迁移或新增业务状态。
+0.1.34 的 GUI、CLI、Core 和 worker 使用内部 IPC 协议 32。旧组件不能按新列表语义解释旧响应，业务请求按既有版本检查拒绝混用，生命周期交接协议保持稳定。外部结果仍为 `loppi.context.v1`。没有存储迁移。升级后重启旧的 MCP 进程，使用配套 CLI，从第一页重新查询。
+
+GUI 日期导航使用只读 `CalendarAdjacent {from_ms,to_ms}`，输入为客户端本地日界（23–25 小时），输出 `newer_ms` 和 `older_ms` 为两侧最近有记录的时间点或 `null`。GUI 以本地日界归日。`CalendarDays.days` 提供有记录的日期，`material_days` 单独提供仅有素材的日期，保留用户主动查看原声的入口。
 
 CLI/MCP 的默认参数、校验、描述、schema 和执行入口共用 `crates/loppi-protocol/src/context.rs`。MCP 是有限的 JSON-RPC stdio 适配层，支持 initialize / initialized / ping / tools/list / tools/call，协商 2025-11-25、2025-06-18；不声明可选 prompts、resources、通知或异步任务能力。每行请求最多 1 MiB，stdout 只写协议。
 
@@ -30,7 +32,7 @@ CLI/MCP 的默认参数、校验、描述、schema 和执行入口共用 `crates
 | CLI | MCP | 用途 |
 | --- | --- | --- |
 | `context status` | `loppi_status` | 当前在线状态、时区、采集和处理状态 |
-| `context list [--tag UUID]` | `loppi_list_context` | 日期/范围内事件卡片、未整理区间、独立现场记录，可按有效标签 UUID 筛选 |
+| `context list [--tag UUID] [--include-materials]` | `loppi_list_context` | 默认列出已建事件、手动范围及独立现场记录，可按有效标签 UUID 筛选 |
 | `context search` | `loppi_search_context` | 词法短语，搜索转录、笔记、截图文字、事件标题/摘要/话题/要点/对象 |
 | `context event ID --section …` | `loppi_get_event` | overview、summary、topics、key_points、mentioned_objects、moments |
 | `context read` | `loppi_read_context` | 按 event_id、time、refs 三选一展开证据 |
@@ -42,6 +44,11 @@ CLI/MCP 的默认参数、校验、描述、schema 和执行入口共用 `crates
 事件概览提供标签与事件流程阶段的可选元数据。经用户授权后，CLI 使用 `workflow` 和 `event` 管理入口修改规则、确定事件、补标、运行策略和读取结果版本。管理命令与桌面端共用 Core 事务和回执。MCP 保持只读。命令示例见 [Agent CLI 指南](../../resources/agent/loppi-context/references/cli.md)。
 
 ## 证据与分页契约
+
+- 记录包括未删除的已建事件、可见手动范围、标记、评论和截图。事件可能仍在进行，也可能没有摘要或转录。`digest` 只列其中的事件。手动范围在 `list` 中保留 `kind=unorganized_range` 和有效的 `manual_range_id`。独立现场记录直接以自身类型返回。
+- `context list --include-materials` 和 `loppi_list_context` 的 `include_materials: true` 将额外的未整理范围放进同一份 `data.items`。默认值为 false。Core 在分页前完成筛选，参数纳入游标身份，切换模式和从旧版升级都需从第一页重新查。标签筛选仍然生效。
+- GUI 和管理命令 `timeline` 的 `items` 只列记录，现场记录按所在时间段呈现。显式请求 `include_materials: true`（CLI 使用 `--include-materials`）时，额外素材放在单独的 `materials` 数组中，空时省略。地图和回听使用这份数据。
+- 未整理转录仍可按关键词搜索或按时间展开。列表为空时，使用 `quality` 区分记录覆盖和处理进度。没有转录不影响保留手动范围、标记和截图。
 
 - 时间使用 `[from,to)`；date 为 today、yesterday 或 YYYY-MM-DD，from/to 为带偏移 RFC3339。IANA 时区默认本机，日期按当地日历处理夏令时。list 默认今天，search 默认全部历史。list 和按 time 读取最多 31×24 小时。
 - Core 从八个只读连接中租用一个短 WAL 快照，获取连接与 SQL 执行共用 3 秒预算，跨请求不持有快照。每个连接只缓存一页、最多 4 MiB，SQLite data_version 改变即失效。每页 JSON ≤24 KiB；正文按 2,000 Unicode 字符分片，返回 fragment 起止与 has_more。metadata 超出预算时报 `record_too_large`，不悄悄省略。

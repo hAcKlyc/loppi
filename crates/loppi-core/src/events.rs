@@ -1,5 +1,6 @@
 //! The event axis is a versioned projection over immutable source media and
 //! coarse text. Candidate windows are scheduling inputs, never user events.
+use crate::knowledge::TEXT_WHITESPACE;
 use loppi_protocol::{
     AudioSource, CloudProvider, CloudQueueState, CloudTaskView, CoarseSegment, EventSources,
     PreciseSegment, TimeGap, TimelineItem, TimelinePreview, TranscriptionProgress,
@@ -1788,23 +1789,25 @@ fn visible_manual_ranges(
         .map_err(|error| error.to_string())
 }
 
-/// Calendar readers share the same definition of an interval containing material.
-fn calendar_intervals() -> [String; 4] {
+// The calendar is a cheap index of the same record roots used by the
+// timeline. A raw-only day remains addressable for playback, but cannot
+// steer navigation or the initial selection away from a real record.
+fn record_intervals() -> [String; 2] {
     [
-        "SELECT started_ms,ended_ms FROM audio_blocks WHERE source IN ('microphone','system') AND media_path IS NOT NULL".into(),
-        "SELECT started_ms,ended_ms FROM coarse_segments".into(),
         "SELECT started_ms,ended_ms FROM named_events WHERE deleted_ms IS NULL".into(),
         format!("SELECT started_ms,ended_ms FROM ({VISIBLE_MANUAL_RANGES_SQL})"),
     ]
 }
 
 fn calendar_material_sql() -> String {
-    calendar_intervals()
+    record_intervals()
         .into_iter()
-        .map(|query| format!("SELECT started_ms,ended_ms,0 AS point FROM ({query})"))
-        .chain(std::iter::once(
-            "SELECT anchor_ms,anchor_ms,1 AS point FROM moments".into(),
-        ))
+        .map(|query| format!("SELECT started_ms,ended_ms,0 AS point,1 AS record FROM ({query})"))
+        .chain([
+            "SELECT anchor_ms,anchor_ms,1,1 FROM moments".into(),
+            "SELECT started_ms,ended_ms,0,0 FROM audio_blocks WHERE source IN ('microphone','system') AND media_path IS NOT NULL".into(),
+            format!("SELECT started_ms,ended_ms,0,0 FROM coarse_segments WHERE trim(text,{TEXT_WHITESPACE})!=''"),
+        ])
         .collect::<Vec<_>>()
         .join(" UNION ALL ")
 }
@@ -1824,7 +1827,7 @@ fn calendar_crossing(material: &str, boundary: &str) -> String {
     )
 }
 
-/// Return material anchors on either side of a local day in one database read,
+/// Return record anchors on either side of a local day in one database read,
 /// without enumerating days or months. The GUI converts anchors to local days.
 pub fn calendar_adjacent(
     db: &Connection,
@@ -1841,7 +1844,7 @@ pub fn calendar_adjacent(
                 (SELECT anchor_ms FROM moments WHERE anchor_ms<=?2 ORDER BY anchor_ms DESC LIMIT 1)",
         params![end,before,now], |row| Ok((row.get(0)?,row.get(1)?)),
     ).map_err(|e| e.to_string())?;
-    for material in calendar_intervals() {
+    for material in record_intervals() {
         let crosses_end = calendar_crossing(&material, "?1");
         let crosses_start = calendar_crossing(&material, "?2");
         let (next, previous): (Option<i64>, Option<i64>) = db.query_row(&format!(
@@ -1857,9 +1860,19 @@ pub fn calendar_adjacent(
     Ok((newer, older))
 }
 
+#[derive(Debug, serde::Serialize)]
+pub struct CalendarDays {
+    pub days: Vec<i64>,
+    pub material_days: Vec<i64>,
+}
+
 /// Calendar uses explicit local-midnight boundaries from the client, so DST and
 /// timezone changes do not silently turn this into a UTC-day index.
-pub fn calendar_days(db: &Connection, boundaries: &[i64], now: i64) -> Result<Vec<i64>, String> {
+pub fn calendar_days(
+    db: &Connection,
+    boundaries: &[i64],
+    now: i64,
+) -> Result<CalendarDays, String> {
     if !(2..=32).contains(&boundaries.len())
         || boundaries
             .windows(2)
@@ -1871,17 +1884,17 @@ pub fn calendar_days(db: &Connection, boundaries: &[i64], now: i64) -> Result<Ve
     // scans up to 31 times, especially for empty days before the first recording.
     let start = boundaries[0];
     let end = *boundaries.last().unwrap();
-    let mut present = [false; 31];
-    let mut mark = |start: i64, end: i64| {
+    let mut present = [None; 31];
+    let mut mark = |start: i64, end: i64, record: bool| {
         for (index, pair) in boundaries.windows(2).enumerate() {
             if pair[0] <= now && start < pair[1] && end > pair[0] {
-                present[index] = true;
+                present[index] = Some(record || present[index] == Some(true));
             }
         }
     };
     let mut query = db
         .prepare(&format!(
-            "SELECT started_ms,ended_ms,point FROM ({}) WHERE started_ms<?2
+            "SELECT started_ms,ended_ms,point,record FROM ({}) WHERE started_ms<?2
          AND started_ms<=?3 AND (point=1 OR ended_ms>started_ms)
          AND (ended_ms>?1 OR (point=1 AND started_ms>=?1))",
             calendar_material_sql()
@@ -1894,13 +1907,26 @@ pub fn calendar_days(db: &Connection, boundaries: &[i64], now: i64) -> Result<Ve
         let first: i64 = row.get(0).map_err(|e| e.to_string())?;
         let last: i64 = row.get(1).map_err(|e| e.to_string())?;
         let point: bool = row.get(2).map_err(|e| e.to_string())?;
-        mark(first, if point { last.saturating_add(1) } else { last });
+        let record: bool = row.get(3).map_err(|e| e.to_string())?;
+        mark(
+            first,
+            if point { last.saturating_add(1) } else { last },
+            record,
+        );
     }
-    Ok(boundaries[..boundaries.len() - 1]
-        .iter()
-        .enumerate()
-        .filter_map(|(index, day)| present[index].then_some(*day))
-        .collect())
+    let mut days = Vec::new();
+    let mut material_days = Vec::new();
+    for (&day, kind) in boundaries.iter().zip(present) {
+        match kind {
+            Some(true) => days.push(day),
+            Some(false) => material_days.push(day),
+            None => {}
+        }
+    }
+    Ok(CalendarDays {
+        days,
+        material_days,
+    })
 }
 
 /// An open source session's confirmed tail must actually belong to the item.
@@ -1937,7 +1963,46 @@ pub fn mark_recording_items(
     Ok(())
 }
 
-pub fn timeline(db: &Connection, start: i64, end: i64) -> Result<Vec<TimelineItem>, String> {
+/// No transport gets an undifferentiated list of records and materials.
+/// The raw track is opt-in. A moment promotes its actual span; it must not
+/// also create an empty range in the Agent list, which emits moment refs.
+pub struct TimelineProjection {
+    pub items: Vec<TimelineItem>,
+    pub materials: Vec<TimelineItem>,
+}
+
+pub fn project_timeline(
+    db: &Connection,
+    start: i64,
+    end: i64,
+    include_materials: bool,
+) -> Result<TimelineProjection, String> {
+    let spans = timeline_spans(db, start, end, include_materials)?;
+    let (items, materials) = spans
+        .into_iter()
+        .partition(|item| item.id.is_some() || item.manual_range_id.is_some() || item.has_moments);
+    Ok(TimelineProjection {
+        items,
+        materials: if include_materials {
+            materials
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+// Existing interval/coverage tests exercise the complete source track.
+#[cfg(test)]
+pub(crate) fn timeline(db: &Connection, start: i64, end: i64) -> Result<Vec<TimelineItem>, String> {
+    timeline_spans(db, start, end, true)
+}
+
+fn timeline_spans(
+    db: &Connection,
+    start: i64,
+    end: i64,
+    include_materials: bool,
+) -> Result<Vec<TimelineItem>, String> {
     validate_span(start, end, 25 * 60 * 60 * 1000)?;
     let mut statement = db
         .prepare(
@@ -1961,6 +2026,17 @@ pub fn timeline(db: &Connection, start: i64, end: i64) -> Result<Vec<TimelineIte
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
     let manual_ranges = visible_manual_ranges(db, start, end)?;
+    let mut statement = db.prepare(
+        "SELECT DISTINCT anchor_ms FROM moments WHERE anchor_ms>=?1 AND anchor_ms<?2 ORDER BY anchor_ms"
+    ).map_err(|error| error.to_string())?;
+    let anchors = statement
+        .query_map(params![start, end], |row| row.get::<_, i64>(0))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    // Avoid reading, joining and enriching raw fragments on record-only
+    // queries. When anchors exist their exact audio boundaries still matter.
+    let need_track = include_materials || !anchors.is_empty();
     let mut output = Vec::new();
     // Sweep real half-open spans. Touching blocks coalesce, but an actual
     // pause must not fill the other source's track or absorb a standalone note.
@@ -1983,12 +2059,16 @@ pub fn timeline(db: &Connection, start: i64, end: i64) -> Result<Vec<TimelineIte
         .map_err(|e| e.to_string())?;
     for (index, source) in ["microphone", "system"].into_iter().enumerate() {
         let bit = 1 << index;
-        let rows = material
-            .query_map(params![start, end, source], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            let (a, b) = row.map_err(|e| e.to_string())?;
-            span(a, b, index);
+        if need_track {
+            let rows = material
+                .query_map(params![start, end, source], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (a, b) = row.map_err(|e| e.to_string())?;
+                span(a, b, index);
+            }
         }
         for (_, a, b, mask, _) in &manual_ranges {
             if mask & bit != 0 {
@@ -2137,14 +2217,6 @@ pub fn timeline(db: &Connection, start: i64, end: i64) -> Result<Vec<TimelineIte
     // A comment, mark or screenshot may be the only retained material in an
     // otherwise quiet period. Keep its real timestamp visible on the same
     // timeline without inventing recorded audio for that interval.
-    let mut statement = db.prepare(
-        "SELECT DISTINCT anchor_ms FROM moments WHERE anchor_ms>=?1 AND anchor_ms<?2 ORDER BY anchor_ms"
-    ).map_err(|error| error.to_string())?;
-    let anchors = statement
-        .query_map(params![start, end], |row| row.get::<_, i64>(0))
-        .map_err(|error| error.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?;
     let mut moment_gaps: std::collections::BTreeMap<(i64, i64), (i64, i64)> =
         std::collections::BTreeMap::new();
     for anchor in anchors {
@@ -2182,7 +2254,10 @@ pub fn timeline(db: &Connection, start: i64, end: i64) -> Result<Vec<TimelineIte
         item.has_moments = true;
         output.push(item);
     }
-    for item in output.iter_mut().filter(|item| item.id.is_none()) {
+    for item in output.iter_mut().filter(|item| {
+        item.id.is_none()
+            && (include_materials || item.has_moments || item.manual_range_id.is_some())
+    }) {
         let mask = match item.sources {
             EventSources::Microphone => 1,
             EventSources::System => 2,
@@ -2214,20 +2289,13 @@ fn timeline_preview(
     event: Option<(&str, &str)>,
     manual_id: Option<&str>,
 ) -> Result<Option<TimelinePreview>, String> {
-    let mut offset = 0;
-    loop {
-        let precise = if let Some((id, version)) = event {
-            precise_for(db, "event", id, version, start, end, 1, offset)?
-        } else {
-            range_precise_for(db, start, end, mask, 1, offset, manual_id)?
-        };
-        let Some(segment) = precise.into_iter().next() else {
-            break;
-        };
-        if !segment.text.trim().is_empty() {
-            return Ok(Some(bounded_preview(&segment.text, segment.source, true)));
-        }
-        offset += 1;
+    let precise = if let Some((id, version)) = event {
+        precise_for(db, "event", id, version, start, end, 1, 0)?
+    } else {
+        range_precise_for(db, start, end, mask, 1, 0, manual_id)?
+    };
+    if let Some(segment) = precise.first() {
+        return Ok(Some(bounded_preview(&segment.text, segment.source, true)));
     }
     Ok(coarse_for(db, start, end, mask, 1, 0)?
         .into_iter()
@@ -2363,12 +2431,12 @@ fn unorganized(db: &Connection, start: i64, end: i64, mask: i64) -> Result<Timel
     let has_audio = retained_audio(db, start, end, mask)?;
     let manual_asr = db
         .query_row(
-            "SELECT CASE WHEN state='complete'
-          AND NOT EXISTS(SELECT 1 FROM precise_segments p WHERE p.task_id=cloud_tasks.id)
+            &format!("SELECT CASE WHEN state='complete'
+          AND NOT EXISTS(SELECT 1 FROM precise_segments p WHERE p.task_id=cloud_tasks.id AND trim({PRECISE_BODY},{TEXT_WHITESPACE})!='')
           THEN 'no_transcript' ELSE state END,started_ms,ended_ms,source FROM cloud_tasks
         WHERE target_kind='range' AND started_ms < ?2 AND ended_ms > ?1
           AND source IN (CASE WHEN ?3&1!=0 THEN 'microphone' END, CASE WHEN ?3&2!=0 THEN 'system' END)
-          AND state!='superseded' ORDER BY created_ms DESC LIMIT 1",
+          AND state!='superseded' ORDER BY created_ms DESC LIMIT 1"),
             params![start, end, mask],
             |row| {
                 Ok((
@@ -2627,12 +2695,12 @@ fn coarse_for(
     offset: i64,
 ) -> Result<Vec<CoarseSegment>, String> {
     let mut stmt = db
-        .prepare(
+        .prepare(&format!(
             "SELECT id,source,started_ms,ended_ms,text FROM coarse_segments
-        WHERE started_ms < ?2 AND ended_ms > ?1 AND trim(text)!=''
+        WHERE started_ms < ?2 AND ended_ms > ?1 AND trim(text,{TEXT_WHITESPACE})!=''
           AND source IN (CASE WHEN ?3&1!=0 THEN 'microphone' END, CASE WHEN ?3&2!=0 THEN 'system' END)
         ORDER BY started_ms,id LIMIT ?4 OFFSET ?5",
-        )
+        ))
         .map_err(|e| e.to_string())?;
     stmt.query_map(params![start, end, mask, limit, offset], |row| {
         let source: String = row.get(1)?;
@@ -2661,17 +2729,19 @@ fn transcription_progress(
     detail: bool,
 ) -> Result<Option<TranscriptionProgress>, String> {
     let mut stmt = db
-        .prepare(
+        .prepare(&format!(
             "SELECT t.state,t.source,t.started_ms,t.ended_ms,
         EXISTS(SELECT 1 FROM precise_segments p WHERE p.task_id=t.id
+          AND trim({PRECISE_BODY},{TEXT_WHITESPACE})!=''
           AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms),
         EXISTS(SELECT 1 FROM precise_segments p WHERE p.task_id=t.id
+          AND trim({PRECISE_BODY},{TEXT_WHITESPACE})!=''
           AND p.started_ms<t.ended_ms AND p.ended_ms>t.started_ms
           AND (p.started_ms<t.started_ms OR p.ended_ms>t.ended_ms))
         FROM transcript_tasks t WHERE t.provider='asr' AND t.target_kind=?1
           AND t.target_id=?2 AND t.target_version=?3 AND t.state!='superseded'
         ORDER BY t.started_ms,t.ended_ms,t.source",
-        )
+        ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![kind, id, version], |r| {
@@ -2893,6 +2963,12 @@ fn manual_range_state(db: &Connection, id: &str, revision: i64) -> Result<String
     Ok("pending_asr".to_owned())
 }
 
+// Match the effective text used by read_precise, before pagination and
+// before deciding whether the precise transcript covers a coarse fallback.
+const PRECISE_BODY: &str = "coalesce(
+    (SELECT c.text FROM text_corrections c WHERE c.current_segment_id=p.id
+     AND c.state='active' ORDER BY c.updated_ms DESC LIMIT 1),p.text)";
+
 const PRECISE_FIELDS: &str = "p.id,p.source,p.started_ms,p.ended_ms,p.text,
              identity.speaker,p.speaker_label,
              (SELECT c.text FROM text_corrections c WHERE c.current_segment_id=p.id
@@ -2943,6 +3019,7 @@ fn precise_for(
         JOIN precise_identity_projection identity ON identity.segment_id=p.id
         WHERE t.target_kind=?1 AND t.target_id=?2 AND t.target_version=?3 AND t.state='complete'
           AND p.started_ms < ?5 AND p.ended_ms > ?4
+          AND trim({PRECISE_BODY},{TEXT_WHITESPACE})!=''
           ORDER BY p.started_ms,p.id LIMIT ?6 OFFSET ?7"),
         )
         .map_err(|e| e.to_string())?;
@@ -2972,6 +3049,7 @@ fn range_precise_for(
           AND (?6 IS NULL OR m.id=?6)
           AND p.started_ms < ?2 AND p.ended_ms > ?1
           AND ((p.source='microphone' AND ?3&1!=0) OR (p.source='system' AND ?3&2!=0))
+          AND trim({PRECISE_BODY},{TEXT_WHITESPACE})!=''
           ORDER BY p.started_ms,p.id LIMIT ?4 OFFSET ?5"))
         .map_err(|e|e.to_string())?;
     stmt.query_map(
@@ -7496,7 +7574,7 @@ mod tests {
     }
 
     #[test]
-    fn calendar_days_include_cross_day_material_and_notes_but_not_gaps_or_cleared_ranges() {
+    fn calendar_separates_playable_material_from_records_and_excludes_gaps_and_cleared_ranges() {
         let db = db();
         let day = 86_400_000;
         let bounds = [0, day, day * 2, day * 3, day * 4];
@@ -7508,13 +7586,18 @@ mod tests {
         .unwrap();
         db.execute("INSERT INTO manual_ranges(id,started_ms,ended_ms,source_mask,revision) VALUES(?1,?2,?3,1,1)", params![Uuid::new_v4().to_string(), day * 3 + 10, day * 3 + 20]).unwrap();
         db.execute("INSERT INTO media_gaps(id,source,started_ms,ended_ms,reason) VALUES ('calendar-gap','microphone',?1,?2,'manual_pause')",params![day*3,day*4]).unwrap();
+        let days = calendar_days(&db, &bounds, day * 4).unwrap();
+        assert_eq!(days.days, vec![day * 2]);
+        assert_eq!(days.material_days, vec![0, day]);
         assert_eq!(
-            calendar_days(&db, &bounds, day * 4).unwrap(),
-            vec![0, day, day * 2]
+            calendar_days(&db, &bounds, day - 1).unwrap().material_days,
+            vec![0]
         );
-        assert_eq!(calendar_days(&db, &bounds, day - 1).unwrap(), vec![0]);
         db.execute("DELETE FROM audio_blocks", []).unwrap();
-        assert_eq!(calendar_days(&db, &bounds, day * 4).unwrap(), vec![day * 2]);
+        assert_eq!(
+            calendar_days(&db, &bounds, day * 4).unwrap().days,
+            vec![day * 2]
+        );
         assert!(calendar_days(&db, &[0, 0], day).is_err());
         assert!(calendar_days(&db, &[i64::MIN, i64::MAX], day).is_err());
         assert!(calendar_days(&db, &[0; 33], day).is_err());
@@ -7529,6 +7612,22 @@ mod tests {
         let old = -day * 365 * 200;
         media(&db, "ancient", old, old + 1_000);
         media(&db, "cross", day - 1_000, day * 2);
+        for (a, b) in [(old, old + 1000), (day - 1000, day * 2)] {
+            db.execute(
+                "INSERT INTO manual_ranges VALUES(?1,?2,?3,1,1)",
+                params![Uuid::new_v4().to_string(), a, b],
+            )
+            .unwrap();
+        }
+        // A later raw-only day cannot become the automatic destination.
+        media(&db, "raw", -day, -day + 500);
+        media(&db, "raw-next", day * 2 + 1000, day * 2 + 5000);
+        // Source 2 cannot revive the cleared microphone range.
+        db.execute(
+            "UPDATE audio_blocks SET source='system' WHERE id='raw-next'",
+            [],
+        )
+        .unwrap();
         db.execute(
             "INSERT INTO moments(id,kind,anchor_ms,created_ms) VALUES('midnight','mark',?1,?1)",
             params![day * 3],
@@ -7563,7 +7662,9 @@ mod tests {
             (Some(day - 1_000), None)
         );
         assert_eq!(
-            calendar_days(&db, &[day * 4, day * 5, day * 6], day * 4 + 1).unwrap(),
+            calendar_days(&db, &[day * 4, day * 5, day * 6], day * 4 + 1)
+                .unwrap()
+                .material_days,
             Vec::<i64>::new()
         );
         // Both DST day lengths use supplied boundaries, without UTC-day math.
@@ -7583,6 +7684,11 @@ mod tests {
         let db = db();
         let day = 86_400_000;
         media(&db, "long-legacy", 0, day * 3);
+        db.execute(
+            "INSERT INTO manual_ranges VALUES('legacy',0,?1,1,1)",
+            [day * 3],
+        )
+        .unwrap();
         coarse(
             &db,
             "short-before",
@@ -7617,13 +7723,12 @@ mod tests {
         db.execute("INSERT INTO cloud_tasks(id,provider,target_kind,target_id,target_version,model_id,processor_version,started_ms,ended_ms,source,state,created_ms,updated_ms) VALUES('task','asr','range','precise-only','1','test','1',?1,?2,'microphone','complete',0,0)", params![day * 5, day * 6]).unwrap();
         db.execute("INSERT INTO precise_segments VALUES('precise','task','microphone',?1,?2,'synthetic','scope',NULL)", params![day * 5 + 10, day * 5 + 20]).unwrap();
         let bounds = (0..=7).map(|index| index * day).collect::<Vec<_>>();
-        assert_eq!(
-            calendar_days(&db, &bounds, day * 7).unwrap(),
-            vec![day, day * 3, day * 5]
-        );
+        let projection = calendar_days(&db, &bounds, day * 7).unwrap();
+        assert_eq!(projection.days, vec![day * 3, day * 5]);
+        assert_eq!(projection.material_days, vec![day]);
         assert_eq!(
             calendar_adjacent(&db, day * 2, day * 3, day * 7).unwrap(),
-            (Some(day * 3), Some(day + 9))
+            (Some(day * 3), None)
         );
         assert_eq!(
             calendar_adjacent(&db, day * 4, day * 5, day * 7).unwrap(),
@@ -7634,10 +7739,12 @@ mod tests {
             .unwrap();
         db.execute("UPDATE named_events SET deleted_ms=1", [])
             .unwrap();
-        assert_eq!(calendar_days(&db, &bounds, day * 7).unwrap(), vec![day]);
+        let projection = calendar_days(&db, &bounds, day * 7).unwrap();
+        assert!(projection.days.is_empty());
+        assert_eq!(projection.material_days, vec![day]);
         assert_eq!(
             calendar_adjacent(&db, day * 2, day * 3, day * 7).unwrap(),
-            (None, Some(day + 9))
+            (None, None)
         );
     }
 

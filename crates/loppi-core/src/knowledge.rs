@@ -1070,6 +1070,10 @@ pub(crate) const PRECISE_VISIBLE: &str = r#"t.state='complete' AND (
           OR (t.target_kind='range' AND EXISTS (SELECT 1 FROM manual_ranges m
             WHERE m.id=t.target_id AND t.target_version=cast(m.revision AS TEXT))))"#;
 
+/// SQLite trim(text) only strips ASCII spaces. Use the Unicode White_Space
+/// set from Rust str::trim for the SQL projections, before paging or counting.
+pub(crate) const TEXT_WHITESPACE: &str = "char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)";
+
 pub fn search(
     db: &Connection,
     query: Option<&str>,
@@ -1157,8 +1161,11 @@ fn search_sql(db: &Connection, query: Option<&str>) -> Result<(String, String), 
     let common_phrase = use_fts && db.query_row(
         "SELECT EXISTS(SELECT 1 FROM search_fts WHERE search_fts MATCH ?1 LIMIT 1 OFFSET 4095)",
         [&search_text], |r|r.get::<_,bool>(0)).map_err(|e|e.to_string())?;
+    // A literal match already proves there is text. Time/person-only reads
+    // need the same guarantee on the correction-maintained projection.
+    let nonblank = format!("trim(sr.text,{TEXT_WHITESPACE})!=''");
     let match_clause = if query.is_none() {
-        "1"
+        nonblank.as_str()
     } else if common_phrase {
         // Both rowids are integers. Unary + keeps the timeline as the outer
         // scan instead of sorting every hit by time. The uncorrelated IN
@@ -4427,6 +4434,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn search_sql_whitespace_matches_rust_trim() {
+        let db = Connection::open_in_memory().unwrap();
+        let sql_chars: String = db
+            .query_row(&format!("SELECT {TEXT_WHITESPACE}"), [], |row| row.get(0))
+            .unwrap();
+        let rust_chars: String = (char::MIN..=char::MAX)
+            .filter(|ch| ch.is_whitespace())
+            .collect();
+        assert_eq!(sql_chars, rust_chars);
     }
 
     #[test]

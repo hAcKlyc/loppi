@@ -570,6 +570,47 @@ export async function core<T extends CoreResponse = CoreResponse>(
 	}
 }
 
+/** A single Core snapshot. The day map and draft resolution can explicitly
+ * opt in to additional material, but it is never part of the record list. */
+export type TimelineDay = {
+	items: TimelineItem[];
+	materials: TimelineItem[];
+	gaps: TimeGap[];
+};
+
+export async function timelineDay(
+	from_ms: number,
+	to_ms: number,
+	scope: "records" | "with-materials" = "records",
+): Promise<TimelineDay> {
+	const {
+		items,
+		materials = [],
+		gaps,
+	} = await core<{
+		type: "timeline";
+		id: string;
+		items: TimelineItem[];
+		materials?: TimelineItem[];
+		gaps: TimeGap[];
+	}>({
+		type: "timeline",
+		from_ms,
+		to_ms,
+		include_materials: scope === "with-materials",
+	});
+	return { items, materials, gaps };
+}
+
+export type CalendarDays = { days: number[]; material_days?: number[] };
+
+export function calendarDays(boundaries: number[]): Promise<CalendarDays> {
+	return core<CalendarDays & { type: "calendar_days"; id: string }>({
+		type: "calendar_days",
+		boundaries,
+	});
+}
+
 type CleanupObservation = {
 	type: "cleanup_result";
 	id: string;

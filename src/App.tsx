@@ -9,18 +9,21 @@ import {
 } from "react";
 import { AgentAccess } from "./AgentAccess";
 import {
+	type CalendarDays,
 	type CloudProvider,
 	type CloudQueue,
 	type CloudTask,
+	calendarDays,
 	core,
 	dayBounds,
 	isEventStale,
 	type Moment,
 	type ReviewItem,
 	type Sources,
-	type TimeGap,
+	type TimelineDay,
 	type TimelineItem,
 	time,
+	timelineDay,
 	userError,
 } from "./api";
 import wordmark from "./assets/brand/wordmark.svg";
@@ -108,11 +111,22 @@ function App() {
 const retryDelays = [250, 500, 750, 1000];
 const transientRead = /^(core_transport|query_timeout|read_busy|db_locked):/;
 
-function withoutLiveSources(items: TimelineItem[]) {
-	if (!items.some((item) => item.recording_sources?.length)) return items;
-	return items.map((item) =>
-		item.recording_sources?.length ? { ...item, recording_sources: [] } : item,
-	);
+const emptyDay: TimelineDay = { items: [], materials: [], gaps: [] };
+
+function withoutLiveSources(day: TimelineDay) {
+	const clear = (rows: TimelineItem[]) =>
+		rows.some((row) => row.recording_sources?.length)
+			? rows.map((row) =>
+					row.recording_sources?.length
+						? { ...row, recording_sources: [] }
+						: row,
+				)
+			: rows;
+	const items = clear(day.items);
+	const materials = clear(day.materials);
+	return items === day.items && materials === day.materials
+		? day
+		: { ...day, items, materials };
 }
 
 function Workspace() {
@@ -162,13 +176,13 @@ function Workspace() {
 		void loadSetup();
 	}, [loadSetup]);
 	const [date, setDate] = useState(() => new Date());
-	const [items, setItems] = useState<TimelineItem[]>([]);
-	const [recordedDays, setRecordedDays] = useState<number[] | null>(null);
+	const [timeline, setTimeline] = useState<TimelineDay>(emptyDay);
+	const { items, materials, gaps } = timeline;
+	const [calendar, setCalendar] = useState<CalendarDays | null>(null);
 	const [adjacentDays, setAdjacentDays] = useState<{
 		newer: number | null;
 		older: number | null;
 	} | null>(null);
-	const [gaps, setGaps] = useState<TimeGap[]>([]);
 	const [dayMoments, setDayMoments] = useState<Moment[]>([]);
 	const [dayMomentsError, setDayMomentsError] = useState("");
 	const [loading, setLoading] = useState(true);
@@ -278,7 +292,7 @@ function Workspace() {
 	const timelineRequest = useRef(0);
 	const selectedDay = useRef(dayBounds(date)[0]);
 	const initialDatePending = useRef(true);
-	useEffect(() => {
+	useLayoutEffect(() => {
 		initialDatePending.current = true;
 		return () => {
 			initialDatePending.current = false;
@@ -313,7 +327,7 @@ function Workspace() {
 		observationFloor.current = floor;
 		setSnapshot((old) => (old && old.sequence > floor ? old : null));
 		setStatusError("");
-		setItems(withoutLiveSources);
+		setTimeline(withoutLiveSources);
 	}, [lifecycle]);
 	const acceptSnapshot = useCallback((next: EntrySnapshot) => {
 		if (
@@ -323,6 +337,10 @@ function Workspace() {
 		)
 			return;
 		acceptedSequence.current = next.sequence;
+		// A recording observation can precede the first sealed block. Resolve
+		// focus before the concurrent history read can navigate away from today.
+		if (next.state?.capture_state === "recording")
+			initialDatePending.current = false;
 		setSnapshot(next);
 		setStatusError("");
 	}, []);
@@ -356,10 +374,9 @@ function Workspace() {
 			previous.getFullYear() !== next.getFullYear() ||
 			previous.getMonth() !== next.getMonth()
 		) {
-			setRecordedDays(null);
+			setCalendar(null);
 		}
-		setItems([]);
-		setGaps([]);
+		setTimeline(emptyDay);
 		setDayMoments([]);
 		setDayMomentsError("");
 		setSelection(null);
@@ -383,7 +400,7 @@ function Workspace() {
 		setSelection({ item, initialAt: draft.at, draftKey: draft.key });
 	};
 	const locateDraft = (draft: DetailDraft) => {
-		const target = items.find(
+		const target = [...items, ...materials].find(
 			(i) => contains(i, draft.at) && sameSource(i.sources, draft.item.sources),
 		);
 		if (target) openDraft(draft, target);
@@ -417,12 +434,7 @@ function Workspace() {
 			try {
 				const [from_ms, to_ms] = dayBounds(date);
 				trace(attempt ? "timeline_retry" : "timeline_request");
-				const response = await core<{
-					type: "timeline";
-					id: string;
-					items: TimelineItem[];
-					gaps: TimeGap[];
-				}>({ type: "timeline", from_ms, to_ms });
+				const response = await timelineDay(from_ms, to_ms, "with-materials");
 				if (request !== timelineRequest.current) {
 					trace("timeline_stale");
 					return;
@@ -430,23 +442,29 @@ function Workspace() {
 				timelineLoaded = true;
 				setRetryRead(null);
 				setTimelineError("");
-				setItems(
+				const day =
 					floor === observationFloor.current
-						? response.items
-						: withoutLiveSources(response.items),
-				);
-				if (response.items.length) initialDatePending.current = false;
-				setTimelineReady(
-					response.items.length > 0 || !initialDatePending.current,
-				);
-				setGaps(response.gaps);
+						? response
+						: withoutLiveSources(response);
+				setTimeline(day);
+				// Only Core records and the user's current work keep today's focus.
+				// Map-only ranges must not mask a previous day of actual records.
+				if (
+					day.items.length ||
+					day.materials.some((item) => item.recording_sources?.length) ||
+					getDrafts().some(
+						(d) => d.at >= from_ms && d.at < to_ms && !draftHidden(d),
+					)
+				)
+					initialDatePending.current = false;
+				setTimelineReady(!initialDatePending.current);
 				setLoading(false);
 				setSelection((currentSelection) => {
 					const current = currentSelection?.item;
 					const preserveEntry = (item: TimelineItem | null) =>
 						item ? { ...currentSelection, item } : null;
 					if (manualSelection.current) {
-						const preferred = response.items.find(
+						const preferred = day.items.find(
 							(next) => next.manual_range_id === manualSelection.current,
 						);
 						manualSelection.current = null;
@@ -468,7 +486,8 @@ function Workspace() {
 						currentPosition.current ??
 						currentSelection?.initialAt ??
 						current.started_ms;
-					const original = response.items.find((next) =>
+					const spans = [...day.items, ...day.materials];
+					const original = spans.find((next) =>
 						current.id
 							? next.id === current.id
 							: current.manual_range_id
@@ -481,7 +500,7 @@ function Workspace() {
 									next.ended_ms >= current.ended_ms,
 					);
 					if (original) return preserveEntry(original);
-					const near = response.items.filter(
+					const near = spans.filter(
 						(next) =>
 							contains(next, at) && sameSource(next.sources, current.sources),
 					);
@@ -554,15 +573,11 @@ function Workspace() {
 					}
 					return null;
 				});
-				const calendarDays = core<{
-					type: "calendar_days";
-					id: string;
-					days: number[];
-				}>({ type: "calendar_days", boundaries: monthBoundaries(date) })
+				const month = calendarDays(monthBoundaries(date))
 					.catch(() => null)
 					.then((available) => {
 						if (available && request === timelineRequest.current)
-							setRecordedDays(available.days);
+							setCalendar(available);
 						return available?.days;
 					});
 				const previousDay = firstDayRead(() =>
@@ -598,8 +613,7 @@ function Workspace() {
 				if (request !== timelineRequest.current) return;
 				if (initialDatePending.current && all) {
 					// The month grid is redundant when adjacency is authoritative.
-					const available =
-						older === undefined ? await calendarDays : undefined;
+					const available = older === undefined ? await month : undefined;
 					if (request !== timelineRequest.current) return;
 					const latest = older ?? available?.[available.length - 1];
 					// A failed adjacency read cannot prove that no older month exists.
@@ -609,7 +623,7 @@ function Workspace() {
 						initialDatePending.current = false;
 					if (
 						fallback &&
-						response.items.length === 0 &&
+						day.items.length === 0 &&
 						all.length === 0 &&
 						latest !== undefined &&
 						latest !== from_ms
@@ -662,15 +676,14 @@ function Workspace() {
 		timelineGeneration.current = cleanupKey;
 		++timelineRequest.current;
 		timelineInFlight.current = null;
-		setItems([]);
-		setGaps([]);
+		setTimeline(emptyDay);
 		setDayMoments([]);
 		setDayMomentsError("");
 		setTimelineReady(false);
 		setTimelineError("");
 		setRetryRead(null);
 		setAdjacentDays(null);
-		setRecordedDays(null);
+		setCalendar(null);
 		setLoading(true);
 	}, [cleanupKey]);
 	const refreshTimeline = useCallback(
@@ -728,9 +741,12 @@ function Workspace() {
 				const [from, to] = dayBounds(date);
 				if (!ranges.some((r) => r.from_ms < to && r.to_ms > from)) return;
 				++timelineRequest.current;
-				setItems((current) =>
-					current.filter((item) => !intersectsCleanup(item, ranges)),
-				);
+				const keep = (item: TimelineItem) => !intersectsCleanup(item, ranges);
+				setTimeline((day) => ({
+					...day,
+					items: day.items.filter(keep),
+					materials: day.materials.filter(keep),
+				}));
 				setDayMoments((current) =>
 					current.filter(
 						(m) =>
@@ -739,7 +755,7 @@ function Workspace() {
 							),
 					),
 				);
-				setRecordedDays(null);
+				setCalendar(null);
 				setAdjacentDays(null);
 				void refreshTimeline(false, true);
 			}),
@@ -963,7 +979,7 @@ function Workspace() {
 			prior &&
 			prior.observation !== recordingObservation &&
 			(prior.observation !== null || state?.capture_state === "recording");
-		if (changed) setItems(withoutLiveSources);
+		if (changed) setTimeline(withoutLiveSources);
 		if (
 			!prior ||
 			prior.day !== day ||
@@ -1578,10 +1594,12 @@ function Workspace() {
 							/>
 						}
 						date={date}
-						recordedDays={recordedDays}
+						recordedDays={calendar?.days ?? null}
+						materialDays={calendar?.material_days}
 						adjacentDays={adjacentDays}
 						recordingState={captureSnapshot?.state ?? null}
 						items={items}
+						materials={materials}
 						gaps={gaps}
 						moments={dayMoments}
 						momentsError={dayMomentsError}

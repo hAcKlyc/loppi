@@ -65,6 +65,7 @@ const root=createRoot(document.getElementById('root'));
 const settle=async(fn=()=>{})=>act(async()=>{await fn();await new Promise(r=>setTimeout(r,0));});
 try {
  await settle(()=>root.render(React.createElement(App)));
+ assert.equal(requests[0].include_materials,true,'map and records come from a single read');
  assert.equal(requests.length,1,'initial status refresh joins the in-flight date read');
  await settle(()=>window.dispatchEvent(new Event('focus')));
  assert.equal(requests.length,1,'focus does not duplicate a same-day read');
@@ -308,7 +309,42 @@ try {
  // A status or live tail from the previous host must not be resurrected by
  // reconnect, a failed install or cancellation of an unconfirmed exit.
  const live={...state,paused_intent:false,capture_state:'recording',microphone_recording:true,microphone_phase:'recording'};
- const tail={...success,items:[{...success.items[0],id:null,title:null,processing_state:'raw_audio',recording_sources:['microphone']}]};
+ const tail={...success,items:[],materials:[{...success.items[0],id:null,title:null,processing_state:'raw_audio',recording_sources:['microphone']}]};
+ const dayWithHistory=(todayRows)=>r=>{
+  if(r.type==='timeline')return r.from_ms===today?todayRows:previousCard;
+  if(r.type==='calendar_adjacent')return {type:r.type,newer_ms:null,older_ms:r.from_ms===today?previousMonth:null};
+ };
+ const unsorted={...tail,materials:tail.materials.map(m=>({...m,recording_sources:[]}))};
+ await start({dayRead:dayWithHistory(unsorted)});
+ assert(card()&&q('.date-today'),'a raw-only day must not hide earlier records');
+ await settle(()=>q('.date-today').click());
+ assert(q('.day-map-event.raw')&&!q('.event-card')&&q('.record-count').textContent==='0','return to material-only today for map access');
+ await start({dayRead:dayWithHistory(tail)});
+ assert(!q('.date-today'),'a live Core tail preserves today even before the status bridge');
+ await start({cached:snapshot(7,live),dayRead:dayWithHistory(unsorted)});
+ assert(!q('.date-today'),'active capture keeps today before the first sealed block');
+ const {putDraft,forgetDraft}=await import('../src/detail-drafts.ts');
+ const {DraftDialogs}=await import('../src/DraftControls.tsx');
+ const original=unsorted.materials[0];
+ const note={at:original.started_ms,key:'raw-draft',item:original,value:'unsaved fixture'};
+ await settle(()=>putDraft(note));
+ let rawReads=0;
+ await start({dayRead:r=>{
+  if(r.type==='timeline') {
+   if(!r.include_materials)return {...unsorted,materials:[]};
+   ++rawReads;
+  }
+  return dayWithHistory(unsorted)(r);
+ }});
+ assert(!q('.date-today') && q('.draft-mark'),'draft overlays the material without losing today');
+ assert(!document.body.textContent.includes(note.value),'no unsaved text on timeline');
+ const beforeLocate=rawReads;
+ let located;
+ await settle(()=>root.render(React.createElement(DraftDialogs,{control:{mode:'list',setMode:()=>{}},open:(_,item)=>{located=item}})));
+ await settle(()=>q('.draft-link').click());
+ assert.equal(rawReads,beforeLocate+1,'draft revalidation explicitly requests map material');
+ assert.deepEqual(located,original,'recover the source of a draft created on map-only material');
+ await settle(()=>forgetDraft(note));
  const withLive={cached:snapshot(7,live),dayRead:r=>r.type==='timeline'?tail:undefined};
  const assertLive=(expected,why)=>{
   assert.equal(!!q('.capture-status.recording'),expected,why+' status');
@@ -368,7 +404,7 @@ try {
  const date=new Date(2020,0,15);
  const source={...success.items[0],id:null,title:null,started_ms:date.getTime()+3000,ended_ms:date.getTime()+6000,processing_state:'fit_retrying',fit_state:'fit_retrying',has_audio:true};
  let selected;
- await settle(()=>root.render(React.createElement(TimelineView,{date,items:[source],gaps:[],moments:[],recordingState:null,loading:false,onSelect:item=>{selected=item}})));
+ await settle(()=>root.render(React.createElement(TimelineView,{date,items:[],materials:[source],gaps:[],moments:[],recordingState:null,loading:false,onSelect:item=>{selected=item}})));
  assert(!q('.event-card'));
  await settle(()=>q('.day-map-event.raw').click());
  assert.deepEqual(selected,source);

@@ -34,7 +34,9 @@ loppi 保存用户的日常声音与现场记录，整理事件、转录和理�
 
 ## 读取已有记录
 
-- 已知日期先 digest，已知话题先 search，再 event/read；按任务取足够材料。search 是词法关键词/短语查询，不能当自然语言语义搜索。
+- 已知日期先用 `context digest` 浏览已建事件。用 `context list` 还可看到手动范围和独立现场记录。事件可能仍在进行，摘要和转录也可能尚未生成。
+- 用 `context search` 按关键词或短语检索，用 `context read` 按时间核实原文。两者都能找回尚未归入事件的转录。列表为空时，先看 `quality` 的覆盖与处理状态。
+- 仅在检查原始素材时使用 `context list --include-materials`，同一页可能混有无文字的录音范围。`timeline --include-materials` 把额外范围单列在 `materials` 中。
 - context 日期可用 today、yesterday 或 YYYY-MM-DD；绝对范围用带偏移的 RFC3339；范围通常为左闭右开。根管理命令的 `*_ms` 使用 Unix 毫秒，具体限制读 help。
 - 分页继续使用返回的 next_cursor，保留原查询条件。片段分页不是完整引文。引用过期时重新定位当前内容，不把不同版本拼接成原话。
 - context people 解析的是发言人身份；person 过滤不表示正文提及该名字。图像摘要不是截图逐字原文。

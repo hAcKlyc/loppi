@@ -6,14 +6,77 @@ import os
 from pathlib import Path
 import selectors
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
+import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 CLI = ROOT / "target/debug/loppi"
 CORE = ROOT / "target/debug/loppi-core"
+
+
+def check_record_outputs(data, cli, rpc):
+    """Run through the shipped transports on a disposable, non-recording Core."""
+    start, end = 1704067200000, 1704070800000
+    span = {"from": "2024-01-01T00:00:00Z", "to": "2024-01-01T01:00:00Z"}
+    bounds = ["--from", span["from"], "--to", span["to"]]
+
+    def records(*, materials=False):
+        # Consume both transports independently, including the last page.
+        args = {"time": span, "limit": 100 if materials else 1}
+        command = ["context", "list", *bounds, "--limit", str(args["limit"])]
+        if materials:
+            args["include_materials"] = True
+            command.append("--include-materials")
+        rows, cursor = [], None
+        for _ in range(32):
+            result = rpc("tools/call", {"name": "loppi_list_context", "arguments": args})
+            mcp = result["result"]["structuredContent"]
+            reply = cli(*command, *(["--cursor",cursor] if cursor else []))
+            assert mcp["ok"] and reply["data"] == mcp["data"]
+            assert reply["page"]["has_more"] == mcp["page"]["has_more"]
+            rows.extend(reply["data"]["items"])
+            if not reply["page"]["has_more"]:
+                return rows
+            assert reply["data"]["items"]
+            args["cursor"] = mcp["page"]["next_cursor"]
+            cursor = reply["page"]["next_cursor"]
+            if not materials:
+                mismatch = cli(*command, "--cursor", cursor, "--include-materials", code=5)
+                assert mismatch["error"]["code"] == "cursor_stale"
+        raise AssertionError("missing end of record list")
+
+    # A fixed date avoids midnight races. No sample audio, tasks or private data.
+    db = sqlite3.connect((data / "loppi.sqlite").resolve().as_uri() + "?mode=rw", uri=True)
+    try:
+        with db:
+            for i in range(232):
+                db.execute("""INSERT INTO coarse_segments VALUES
+                    (?,'synthetic','test','microphone',?,?,'fixture evidence','fixture')""",
+                    (str(uuid.uuid4()), start+i*10000, start+i*10000+1000))
+        assert records() == []
+        assert len(records(materials=True)) == 232
+        assert cli("context", "search", "fixture", *bounds)["data"]["items"]
+        assert cli("context", "read", *bounds)["data"]["items"]
+        ids = [str(uuid.uuid4()), str(uuid.uuid4())]
+        with db:
+            for i, event in enumerate(ids, 230):
+                db.execute("""INSERT INTO named_events(id,started_ms,ended_ms,title,source_mask,
+                    revision,origin,boundary_locked,title_locked,asr_required,created_ms)
+                    VALUES(?,?,?,'fixture event',1,1,'manual',1,1,0,0)""",
+                    (event, start+i*10000, start+i*10000+1000))
+        assert [v["event_id"] for v in records()] == ids
+        assert [v["event_id"] for v in cli("context","digest",*bounds)["data"]["events"]] == ids
+        plain = cli("timeline", str(start), str(end))
+        mapped = cli("timeline", str(start), str(end), "--include-materials")
+        assert "materials" not in plain and plain["items"] == mapped["items"]
+        assert {v["id"] for v in plain["items"]} == set(ids)
+        assert len(mapped["materials"]) == 230
+    finally:
+        db.close()
 
 
 def main():
@@ -176,6 +239,7 @@ def main():
             invalid = rpc("tools/call", {"name": "loppi_read_context", "arguments": {}})["result"]
             assert invalid["isError"] is True
             assert invalid["structuredContent"]["error"]["code"] == "invalid_argument"
+            check_record_outputs(data, cli, rpc)
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 assert all(v["ok"] for v in pool.map(lambda _: cli("context", "list"), range(12)))
             after = cli("status")["state"]

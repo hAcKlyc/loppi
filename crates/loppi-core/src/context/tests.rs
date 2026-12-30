@@ -832,7 +832,11 @@ fn list_history_scale() {
     let mut failed = false;
     for days in [1_i64, 7, 30] {
         let time = json!({"from":api::timestamp(end-days*86_400_000),"to":api::timestamp(end)});
-        let q = Query::parse("list", json!({"time":time,"limit":1})).unwrap();
+        let q = Query::parse(
+            "list",
+            json!({"time":time,"include_materials":true,"limit":1}),
+        )
+        .unwrap();
         let mut samples = Vec::new();
         let mut errors = 0;
         for i in 0..205 {
@@ -854,9 +858,13 @@ fn list_history_scale() {
         }
         let mut sorted = samples.clone();
         sorted.sort_by(f64::total_cmp);
-        let reference = run(&store.db, "list", json!({"time":time,"limit":100}));
+        let reference = run(
+            &store.db,
+            "list",
+            json!({"time":time,"include_materials":true,"limit":100}),
+        );
         assert_eq!(reference["page"]["has_more"], false);
-        let mut args = json!({"time":time,"limit":1});
+        let mut args = json!({"time":time,"include_materials":true,"limit":1});
         let mut combined = Vec::new();
         let pagination = std::time::Instant::now();
         loop {
@@ -902,7 +910,15 @@ fn list_slices_keep_boundaries_cursor_and_live_order() {
             .unwrap();
         }
     }
-    let full = run(&db, "list", json!({"time":time,"limit":100}));
+    let records = run(&db, "list", json!({"time":time,"limit":100}));
+    let rows = records["data"]["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 9);
+    assert_eq!(rows.iter().filter(|r| r["kind"] == "mark").count(), 8);
+    let full = run(
+        &db,
+        "list",
+        json!({"time":time,"include_materials":true,"limit":100}),
+    );
     let expected = full["data"]["items"].as_array().unwrap();
     assert_eq!(
         expected
@@ -913,7 +929,7 @@ fn list_slices_keep_boundaries_cursor_and_live_order() {
     );
     assert_eq!(expected.iter().filter(|v| v["kind"] == "mark").count(), 8);
     assert!(expected.iter().any(|v| v["kind"] == "unorganized_range"));
-    let mut args = json!({"time":time,"limit":1});
+    let mut args = json!({"time":time,"include_materials":true,"limit":1});
     let mut seen = Vec::new();
     loop {
         let reply = run(&db, "list", args.clone());
@@ -927,10 +943,18 @@ fn list_slices_keep_boundaries_cursor_and_live_order() {
         assert!(seen.len() <= expected.len());
     }
     assert_eq!(seen, *expected);
-    let tagged = run(&db, "list", json!({"time":time,"tag_id":Uuid::new_v4()}));
+    let tagged = run(
+        &db,
+        "list",
+        json!({"time":time,"include_materials":true,"tag_id":Uuid::new_v4()}),
+    );
     assert!(tagged["data"]["items"].as_array().unwrap().is_empty());
 
-    let page = run(&db, "list", json!({"time":time,"limit":1}));
+    let page = run(
+        &db,
+        "list",
+        json!({"time":time,"include_materials":true,"limit":1}),
+    );
     let token = page["page"]["next_cursor"].as_str().unwrap();
     let mut cursor: Cursor = decode(token).unwrap();
     let expires = cursor.expires;
@@ -941,7 +965,11 @@ fn list_slices_keep_boundaries_cursor_and_live_order() {
         params![new.to_string(), from + 2 * DAY + 1234],
     )
     .unwrap();
-    let next = run(&db, "list", json!({"time":time,"limit":100,"cursor":token}));
+    let next = run(
+        &db,
+        "list",
+        json!({"time":time,"include_materials":true,"limit":100,"cursor":token}),
+    );
     assert!(
         next["data"]["items"]
             .as_array()
@@ -951,12 +979,17 @@ fn list_slices_keep_boundaries_cursor_and_live_order() {
     );
     db.execute("DELETE FROM moments WHERE id=?1", [new.to_string()])
         .unwrap();
-    let changed = run(&db, "list", json!({"time":time,"limit":100,"cursor":token}));
+    let changed = run(
+        &db,
+        "list",
+        json!({"time":time,"include_materials":true,"limit":100,"cursor":token}),
+    );
     assert_eq!(changed["data"]["items"], json!(&expected[1..]));
     cursor.expires = api::now_ms() - 1;
     for invalid in [
-        json!({"time":time,"cursor":encode(&cursor)}),
-        json!({"time":time,"cursor":token,"sources":"system"}),
+        json!({"time":time,"include_materials":true,"cursor":encode(&cursor)}),
+        json!({"time":time,"include_materials":true,"cursor":token,"sources":"system"}),
+        json!({"time":time,"cursor":token}),
     ] {
         let q = Query::parse("list", invalid).unwrap();
         assert_eq!(query(&db, &q, Uuid::nil())["error"]["code"], "cursor_stale");
@@ -971,7 +1004,11 @@ fn list_handles_short_regular_and_long_local_day_without_shifting_selectors() {
         let to = from + hours * 3_600_000;
         speech(&db, from - 1, to + 1, "crosses both ends");
         let time = json!({"from":api::timestamp(from),"to":api::timestamp(to)});
-        let result = run(&db, "list", json!({"time":time,"limit":1}));
+        let result = run(
+            &db,
+            "list",
+            json!({"time":time,"include_materials":true,"limit":1}),
+        );
         assert_eq!(
             result["data"]["items"][0]["matched_from"],
             api::timestamp(from)
@@ -985,7 +1022,7 @@ fn list_handles_short_regular_and_long_local_day_without_shifting_selectors() {
             let next = run(
                 &db,
                 "list",
-                json!({"time":time,"cursor":result["page"]["next_cursor"]}),
+                json!({"time":time,"include_materials":true,"cursor":result["page"]["next_cursor"]}),
             );
             assert_eq!(
                 next["data"]["items"][0]["matched_from"],
@@ -994,4 +1031,129 @@ fn list_handles_short_regular_and_long_local_day_without_shifting_selectors() {
             assert_eq!(next["data"]["items"][0]["matched_to"], api::timestamp(to));
         }
     }
+}
+
+#[test]
+fn record_projection_precedes_paging_and_preserves_independent_evidence() {
+    let db = db();
+    let range = json!({"from":api::timestamp(0),"to":api::timestamp(1_000_000)});
+    for i in 0..232 {
+        let start = i * 4000;
+        db.execute(
+            "INSERT INTO audio_blocks(id,session_id,source,started_ms,ended_ms,sample_start,
+                frames,bytes,media_path,retention_decision,analysis_state,speech_active)
+             VALUES(?1,'session','microphone',?2,?2+2000,?2,96000,100,?1,'retain','complete',1)",
+            params![Uuid::new_v4().to_string(), start],
+        )
+        .unwrap();
+    }
+    let list = |extra: Value| {
+        let mut args = extra;
+        args["time"] = range.clone();
+        run(&db, "list", args)
+    };
+    let empty = list(json!({}));
+    assert_eq!(empty["data"]["items"], json!([]));
+    assert_eq!(empty["page"]["has_more"], false);
+    assert_eq!(empty["quality"]["retained_audio_blocks"], 232);
+    assert_eq!(
+        list(json!({"include_materials":true}))["data"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        20
+    );
+    let evidence = speech(&db, 50, 1500, "未整理的独立原文");
+    assert_eq!(list(json!({}))["data"]["items"], json!([]));
+    assert_eq!(
+        run(&db, "search", json!({"query":"独立原文"}))["data"]["items"][0]["item_id"],
+        evidence.to_string()
+    );
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    for (id, start, origin) in [(first, 880000, "automatic"), (second, 924000, "manual")] {
+        db.execute("INSERT INTO named_events(id,started_ms,ended_ms,title,source_mask,revision,origin,boundary_locked,title_locked,asr_required,created_ms)
+            VALUES(?1,?2,?2+2000,'测试',1,1,?3,1,1,0,0)",params![id.to_string(), start, origin]).unwrap();
+    }
+    let v = list(json!({"limit":1}));
+    assert_eq!(v["data"]["items"][0]["event_id"], first.to_string());
+    let next = list(json!({"cursor":v["page"]["next_cursor"],"limit":1}));
+    assert_eq!(next["data"]["items"][0]["event_id"], second.to_string());
+    assert_eq!(next["page"]["has_more"], false);
+    assert_eq!(
+        list(json!({"sources":"system"}))["data"]["items"],
+        json!([])
+    );
+    let digest = run(&db, "digest", json!({"time":range}));
+    assert_eq!(digest["data"]["events"].as_array().unwrap().len(), 2);
+    let manual = Uuid::new_v4();
+    db.execute(
+        "INSERT INTO manual_ranges VALUES(?1,4000,6000,1,1)",
+        [manual.to_string()],
+    )
+    .unwrap();
+    for at in [9000, 11000] {
+        db.execute(
+            "INSERT INTO moments(id,kind,anchor_ms,created_ms) VALUES(?1,'mark',?2,?2)",
+            params![Uuid::new_v4().to_string(), at],
+        )
+        .unwrap();
+    }
+    let listed = list(json!({}));
+    let rows = listed["data"]["items"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        5,
+        "one hand-picked range, two marks, two events"
+    );
+    assert_eq!(rows[0]["manual_range_id"], manual.to_string());
+    assert_eq!(rows.iter().filter(|v| v["kind"] == "mark").count(), 2);
+    let public = crate::events::project_timeline(&db, 0, 1_000_000, false).unwrap();
+    let map = crate::events::project_timeline(&db, 0, 1_000_000, true).unwrap();
+    assert_eq!(public.items.len(), 5);
+    assert!(public.materials.is_empty());
+    assert_eq!(map.materials.len(), 228);
+    assert_eq!(json!(public.items), json!(map.items));
+    db.execute("UPDATE named_events SET deleted_ms=1", [])
+        .unwrap();
+    assert_eq!(
+        list(json!({}))["data"]["items"].as_array().unwrap().len(),
+        3
+    );
+    assert_eq!(
+        run(&db, "digest", json!({"time":range}))["data"]["events"],
+        json!([])
+    );
+}
+
+#[test]
+fn blank_precise_cannot_displace_fallback_and_correction_can_restore_it() {
+    let mut db = db();
+    let (eid, sid) = fixture(&db);
+    speech(&db, 5, 10, "　\n\t");
+    let pid = precise(&db, eid, "event", 1000, 10000, " \r\n　");
+    let args = json!({"selector":{"event_id":eid},"limit":1});
+    let read = run(&db, "read", args.clone());
+    assert_eq!(read["quality"]["coarse_segments"], 1);
+    assert_eq!(read["quality"]["precise_segments"], 0);
+    assert_eq!(read["data"]["items"][0]["item_id"], sid.to_string());
+    assert_eq!(read["data"]["items"][0]["overlaps_precise"], false);
+    assert_eq!(read["page"]["has_more"], false);
+    let detail = crate::events::event_detail(&db, eid, 0, 1).unwrap();
+    assert_eq!(detail.coarse_segments[0].id, sid);
+    assert!(detail.precise_segments.is_empty());
+    let tx = db.transaction().unwrap();
+    crate::knowledge::correct_text(&tx, pid, "修订原文", 100).unwrap();
+    tx.commit().unwrap();
+    let read = run(&db, "read", args);
+    assert_eq!(read["quality"]["precise_segments"], 1);
+    assert_eq!(read["data"]["items"][0]["item_id"], pid.to_string());
+    assert_eq!(read["data"]["items"][0]["text"], "修订原文");
+    assert_eq!(
+        crate::events::event_detail(&db, eid, 0, 1)
+            .unwrap()
+            .precise_segments[0]
+            .id,
+        pid
+    );
 }

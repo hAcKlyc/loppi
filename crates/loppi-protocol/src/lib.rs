@@ -26,7 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u32 = 31;
+pub const PROTOCOL_VERSION: u32 = 32;
 const MAX_RESPONSE_BYTES: u64 = 48 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +156,9 @@ pub enum Request {
     Timeline {
         from_ms: i64,
         to_ms: i64,
+        /// Request additional non-record ranges for the audio map or manual inspection.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_materials: bool,
     },
     CalendarDays {
         boundaries: Vec<i64>,
@@ -949,12 +952,18 @@ pub enum Response {
     },
     Timeline {
         id: Uuid,
+        /// Durable records only. Never mix the opt-in map ranges into this list.
         items: Vec<TimelineItem>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        materials: Vec<TimelineItem>,
         gaps: Vec<TimeGap>,
     },
     CalendarDays {
         id: Uuid,
         days: Vec<i64>,
+        /// Days with map material but no durable records.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        material_days: Vec<i64>,
     },
     CalendarAdjacent {
         id: Uuid,
@@ -1805,6 +1814,35 @@ mod tests {
         );
     }
     #[test]
+    fn timeline_materials_are_opt_in_and_empty_collections_are_omitted() {
+        let wire = serde_json::json!({"type":"timeline","from_ms":0,"to_ms":1000});
+        let request: Request = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            request,
+            Request::Timeline {
+                include_materials: false,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+        let explicit = Request::Timeline {
+            from_ms: 0,
+            to_ms: 1000,
+            include_materials: true,
+        };
+        assert_eq!(
+            serde_json::to_value(explicit).unwrap()["include_materials"],
+            true
+        );
+        for wire in [
+            serde_json::json!({"type":"timeline","id":Uuid::new_v4(),"items":[],"gaps":[]}),
+            serde_json::json!({"type":"calendar_days","id":Uuid::new_v4(),"days":[]}),
+        ] {
+            let response: Response = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(response).unwrap(), wire);
+        }
+    }
+    #[test]
     fn calendar_projection_roundtrips_without_changing_timeline_requests() {
         let request = Request::CalendarDays {
             boundaries: vec![0, 86_400_000],
@@ -1817,10 +1855,13 @@ mod tests {
         let response = Response::CalendarDays {
             id: Uuid::new_v4(),
             days: vec![0],
+            material_days: vec![86_400_000],
         };
-        assert!(
-            matches!(serde_json::from_value::<Response>(serde_json::to_value(response).unwrap()).unwrap(), Response::CalendarDays { days, .. } if days == vec![0])
-        );
+        assert!(matches!(
+            serde_json::from_value::<Response>(serde_json::to_value(response).unwrap()).unwrap(),
+            Response::CalendarDays { days, material_days, .. }
+                if days == vec![0] && material_days == vec![86_400_000]
+        ));
         let request = Request::CalendarAdjacent {
             from_ms: 0,
             to_ms: 82_800_000,

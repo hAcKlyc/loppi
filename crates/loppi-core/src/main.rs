@@ -3860,10 +3860,17 @@ fn handle_request(
                 shared.logs.emit(envelope.client, envelope.id, event);
                 response
             }
-            Request::Timeline { from_ms, to_ms } => {
+            Request::Timeline {
+                from_ms,
+                to_ms,
+                include_materials,
+            } => {
                 let result = (|| {
                     let reader = shared.readers.snapshot()?;
-                    let mut items = events::timeline(&reader, from_ms, to_ms)?;
+                    let events::TimelineProjection {
+                        mut items,
+                        mut materials,
+                    } = events::project_timeline(&reader, from_ms, to_ms, include_materials)?;
                     let now = now_ms()?;
                     let state = shared.service_state()?;
                     let mut active = Vec::new();
@@ -3876,9 +3883,13 @@ fn handle_request(
                         }
                     }
                     events::mark_recording_items(&reader, &mut items, &active, now)?;
+                    if !materials.is_empty() {
+                        events::mark_recording_items(&reader, &mut materials, &active, now)?;
+                    }
                     Ok(Response::Timeline {
                         id: envelope.id,
                         items,
+                        materials,
                         gaps: events::timeline_gaps(&reader, from_ms, to_ms, now)?,
                     })
                 })();
@@ -3886,9 +3897,11 @@ fn handle_request(
             }
             Request::CalendarDays { boundaries } => {
                 let result = shared.readers.snapshot().and_then(|db| {
+                    let calendar = events::calendar_days(&db, &boundaries, now_ms()?)?;
                     Ok(Response::CalendarDays {
                         id: envelope.id,
-                        days: events::calendar_days(&db, &boundaries, now_ms()?)?,
+                        days: calendar.days,
+                        material_days: calendar.material_days,
                     })
                 });
                 read_response(envelope.id, result)

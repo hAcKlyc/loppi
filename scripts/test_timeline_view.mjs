@@ -52,7 +52,7 @@ test('monthly boundaries respect leap years and year boundaries', () => {
 });
 test('only newest matching live card glows; pause, errors, history and other sources do not', () => {
   const date=new Date(2026,9,17), now=date.getTime()+18*3600000;
-  const live={...item,started_ms:now-10000,recording_sources:['microphone']};
+  const live={...item,sources:'microphone',started_ms:now-10000,recording_sources:['microphone']};
   const state={capture_state:'recording',paused_intent:false,storage_paused:false,microphone_phase:'recording',microphone_recording:true,system_phase:'idle',system_recording:false};
   assert.equal(liveCard([live],state,date,now),live);
   assert.equal(liveCard([live],{...state,paused_intent:true},date,now),null);
@@ -61,6 +61,13 @@ test('only newest matching live card glows; pause, errors, history and other sou
   assert.equal(liveCard([{...live,recording_sources:['system']}],state,date,now),null);
   assert.equal(liveCard([live,{...live,started_ms:now,recording_sources:[]}],state,date,now),null);
   assert.equal(liveCard([live,{...live,started_ms:now,processing_state:'moment_only',recording_sources:[]}],state,date,now),live,'an unsealed-tail mark must not hide the active audio card');
+  const event={...live,id:'system-event',sources:'system',recording_sources:[]};
+  assert.equal(liveCard([event,live],state,date,now),live,'an equally recent event on the other track does not mask an active material');
+  assert.equal(liveCard([live,event],state,date,now),live,'the active track is independent of projection order');
+  const later={...event,started_ms:now-9000,ended_ms:now-3000};
+  assert.equal(liveCard([later,live],state,date,now),live);
+  assert.equal(liveCard([live,later],state,date,now),live);
+  assert.equal(liveCard([live,{...later,sources:'both'}],state,date,now),null);
 });
 
 test('saved moments are timestamp overlays, not a third audio row or a changed recording span', async () => {
@@ -74,7 +81,7 @@ test('saved moments are timestamp overlays, not a third audio row or a changed r
     const live={...item,title:null,started_ms:start,ended_ms:now-1000,sources:'microphone',processing_state:'pending_fit',recording_sources:['microphone']};
     const state={capture_state:'recording',paused_intent:false,storage_paused:false,microphone_phase:'recording',microphone_recording:true};
     const marks=['mark','comment','screenshot'].map((kind,index)=>({id:kind,kind,anchor_ms:start+(index+1)*60000}));
-    const props={date,items:[live],gaps:[],recordingState:state,loading:false,hideCoarse:true};
+    const props={date,items:[],materials:[live],gaps:[],recordingState:state,loading:false,hideCoarse:true};
     const render=moments=>renderToStaticMarkup(createElement(TimelineView,{...props,moments}));
     const before=render([]), after=render(marks);
     assert.equal((after.match(/class="day-map-row"/g)||[]).length,2);
@@ -100,7 +107,7 @@ test('rendered live cards name the ongoing recording and use an open time range'
     const date=new Date(), now=date.getTime();
     const live={...item,title:null,started_ms:now-10000,ended_ms:now,processing_state:'pending_fit',sources:'microphone',recording_sources:['microphone']};
     const state={capture_state:'recording',paused_intent:false,storage_paused:false,microphone_phase:'recording',microphone_recording:true};
-    const render=(recordingState,entry=live)=>renderToStaticMarkup(createElement(TimelineView,{date,items:[entry],gaps:[],moments:[],recordingState,loading:false,hideCoarse:false}));
+    const render=(recordingState,entry=live)=>renderToStaticMarkup(createElement(TimelineView,{date,items:entry.id?[entry]:[],materials:entry.id?[]:[entry],gaps:[],moments:[],recordingState,loading:false,hideCoarse:false}));
     assert.match(render(state), /<h3>实时记录内容<\/h3>/);
     assert.match(render(state), /至今/);
     const statusLabels=html=>[...html.matchAll(/<span class="event-card-state[^"]*"[^>]*>(.*?)<\/span>/g)].map(match=>match[1]);
@@ -161,7 +168,7 @@ test('unconfirmed materials are map targets without becoming cards', async () =>
     const date=new Date(2020,0,15), start=date.getTime()+16*3600000;
     for(const processing_state of ['fit_failed','fit_retrying','fit_credentials_unavailable','raw_audio']) {
       const failed={...item,id:null,manual_range_id:null,title:null,sources:'microphone',started_ms:start,ended_ms:start+900000,processing_state,local_analysis_failures:processing_state==='raw_audio'?1:undefined,recording_sources:[]};
-      const html=renderToStaticMarkup(createElement(TimelineView,{date,items:[failed],gaps:[],moments:[],recordingState:null,loading:false,hideCoarse:true}));
+      const html=renderToStaticMarkup(createElement(TimelineView,{date,items:[],materials:[failed],gaps:[],moments:[],recordingState:null,loading:false,hideCoarse:true}));
       assert.equal(buttonsWithClass(html,'event-card').length,0);
       assert.equal(buttonsWithClass(html,'day-map-event').length,1);
       assert.match(html,/16:00/);
@@ -210,7 +217,7 @@ test('only live material contributes a card while both periods remain on the map
     const live={...item,title:null,started_ms:now-10000,ended_ms:now,processing_state:'pending_fit',sources:'microphone',recording_sources:['microphone']};
     const history={...live,started_ms:now-30000,ended_ms:now-20000,recording_sources:[],preview:{...item.preview,text:'历史粗转摘录'}};
     const state={capture_state:'recording',paused_intent:false,storage_paused:false,microphone_phase:'recording',microphone_recording:true};
-    const render=(recordingState,selected=date)=>renderToStaticMarkup(createElement(TimelineView,{date:selected,items:selected===date?[history,live]:[],gaps:[],moments:[],recordingState,loading:false}));
+    const render=(recordingState,selected=date)=>renderToStaticMarkup(createElement(TimelineView,{date:selected,items:[],materials:selected===date?[history,live]:[],gaps:[],moments:[],recordingState,loading:false}));
     const active=render(state);
     assert.match(active, /<h3>实时记录内容<\/h3>/);
     assert.match(active, /至今/);
@@ -240,7 +247,7 @@ test('only confirmed events, manual ranges, live and saved moments appear as car
     const entries=[make(1,'实时摘录',{recording_sources:['microphone']}),make(2,'普通待整理素材'),make(3,'命名原文',{id:'named',title:'命名事件',summary:'事件摘要'}),make(4,'手动范围摘录',{manual_range_id:'range'}),make(5,'失败原文',{processing_state:'fit_failed'}),make(6,'本地失败原文',{processing_state:'raw_audio',local_analysis_failures:2}),make(7,'',{preview:null,processing_state:'moment_only'}),make(8,'',{preview:null})];
     const state={capture_state:'recording',paused_intent:false,storage_paused:false,microphone_phase:'recording',microphone_recording:true};
     const moments=[{id:'note',kind:'comment',anchor_ms:entries[6].started_ms+1000,text:'保留的现场笔记'}];
-    const render=recordingState=>renderToStaticMarkup(createElement(TimelineView,{date,items:entries,gaps:[],moments,recordingState,loading:false,hideCoarse:true}));
+    const render=recordingState=>renderToStaticMarkup(createElement(TimelineView,{date,items:[entries[2],entries[3],entries[6]],materials:[entries[0],entries[1],entries[4],entries[5],entries[7]],gaps:[],moments,recordingState,loading:false,hideCoarse:true}));
     const html=render(state);
     assert.doesNotMatch(html,/coarse-filter|显示粗转|隐藏粗转/);
     assert.match(html,/create-event/);
@@ -265,20 +272,20 @@ test('raw-only, mixed, incomplete and text-only days keep truthful counts and pl
     const date=new Date(2020,0,15), start=date.getTime()+9*3600000;
     const rows=['both','system','microphone'].map((sources,i)=>({...item,preview:null,sources,started_ms:start+i*600000,ended_ms:start+i*600000+300000,processing_state:'raw_audio',has_audio:true}));
     const render=(items,extra={})=>renderToStaticMarkup(createElement(TimelineView,{date,items,moments:[],gaps:[],recordingState:null,loading:false,hideCoarse:true,...extra}));
-    const raw=render(rows);
+    const raw=render([],{materials:rows});
     assert.match(raw,/record-count">0/);
     assert.equal(buttonsWithClass(raw, 'event-card').length,0);
     assert.equal(buttonsWithClass(raw, 'day-map-event').length,4);
     assert.match(raw,/暂无已确认事件/);
     const screenshot=Array.from({length:232},(_,i)=>({...rows[2],started_ms:start+i*60000,ended_ms:start+i*60000+3000,fit_state:'fit_retrying',processing_state:'fit_retrying'}));
-    const retrying=render(screenshot);
+    const retrying=render([],{materials:screenshot});
     assert.match(retrying,/record-count">0/);
     assert.equal(buttonsWithClass(retrying,'event-card').length,0);
     assert.equal(buttonsWithClass(retrying,'day-map-event').length,232);
     assert.doesNotMatch(retrying,/整理异常|暂无文字摘录|这一天没有记录/);
     const named={...rows[1],id:'e1',title:'讨论',processing_state:'transcribed'};
     const text={...rows[2],has_audio:false,preview:item.preview,processing_state:'unorganized',audio_coverage:[{source:'microphone',reasons:['cleared_audio'],duration_ms:300000,interval_count:1}]};
-    const mixed=render([...rows.slice(0,2),named,text]);
+    const mixed=render([named],{materials:[...rows.slice(0,2),text]});
     assert.match(mixed,/record-count">1/);
     assert.match(mixed,/讨论/);
     assert.equal(buttonsWithClass(mixed,'day-map-event').length,5);

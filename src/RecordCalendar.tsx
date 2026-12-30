@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { core } from "./api";
+import { calendarDays } from "./api";
 import { Icon, IconButton, SurfaceButton } from "./Controls";
 import { LoadingSkeleton } from "./LoadingState";
 import { monthBoundaries } from "./timeline-view";
@@ -7,16 +7,24 @@ import { monthBoundaries } from "./timeline-view";
 type Props = {
 	date: Date;
 	days: number[] | null;
+	materialDays?: number[];
 	onDate: (date: Date) => void;
 	onClose: (restoreFocus?: boolean) => void;
 };
-export function RecordCalendar({ date, days, onDate, onClose }: Props) {
+export function RecordCalendar({
+	date,
+	days,
+	materialDays,
+	onDate,
+	onClose,
+}: Props) {
 	const [month, setMonth] = useState(
 		() => new Date(date.getFullYear(), date.getMonth(), 1),
 	);
 	const [result, setResult] = useState<{
 		month: number;
 		days: number[] | null;
+		materialDays?: number[];
 		error?: boolean;
 	} | null>(null);
 	const root = useRef<HTMLDivElement>(null);
@@ -24,6 +32,7 @@ export function RecordCalendar({ date, days, onDate, onClose }: Props) {
 	const start = month.getTime();
 	const loading = result?.month !== start;
 	const available = result?.month === start ? result.days : null;
+	const materials = result?.month === start ? result.materialDays : undefined;
 	const currentMonth = new Date(
 		date.getFullYear(),
 		date.getMonth(),
@@ -32,28 +41,32 @@ export function RecordCalendar({ date, days, onDate, onClose }: Props) {
 	useEffect(() => {
 		let cancelled = false;
 		if (start === currentMonth && days !== null) {
-			setResult({ month: start, days });
+			setResult({ month: start, days, materialDays });
 			return;
 		}
-		void core<{ type: "calendar_days"; id: string; days: number[] }>({
-			type: "calendar_days",
-			boundaries: monthBoundaries(new Date(start)),
-		})
+		void calendarDays(monthBoundaries(new Date(start)))
 			.then((response) => {
-				if (!cancelled) setResult({ month: start, days: response.days });
+				if (!cancelled)
+					setResult({
+						month: start,
+						days: response.days,
+						materialDays: response.material_days,
+					});
 			})
 			.catch(() => {
 				if (!cancelled)
 					setResult((current) => ({
 						month: start,
 						days: current?.month === start ? current.days : null,
+						materialDays:
+							current?.month === start ? current.materialDays : undefined,
 						error: true,
 					}));
 			});
 		return () => {
 			cancelled = true;
 		};
-	}, [start, currentMonth, days]);
+	}, [start, currentMonth, days, materialDays]);
 	useEffect(() => {
 		const anchor = root.current?.parentElement;
 		if (!anchor) return;
@@ -111,7 +124,7 @@ export function RecordCalendar({ date, days, onDate, onClose }: Props) {
 			ref={root}
 			className="calendar-popover"
 			role="dialog"
-			aria-label="选择有记录的日期"
+			aria-label="选择日期"
 			tabIndex={-1}
 		>
 			<div className="calendar-month-heading">
@@ -159,7 +172,8 @@ export function RecordCalendar({ date, days, onDate, onClose }: Props) {
 									? "selected"
 									: ""
 							}
-							aria-label={`${month.getFullYear()}年${month.getMonth() + 1}月${index + 1}日`}
+							data-material={materials?.includes(day) || undefined}
+							aria-label={`${month.getFullYear()}年${month.getMonth() + 1}月${index + 1}日${materials?.includes(day) ? "，仅有素材" : ""}`}
 							aria-current={day === todayStart ? "date" : undefined}
 							aria-pressed={
 								day ===
@@ -170,7 +184,9 @@ export function RecordCalendar({ date, days, onDate, onClose }: Props) {
 								).getTime()
 							}
 							disabled={
-								loading || day > todayStart || !available?.includes(day)
+								loading ||
+								day > todayStart ||
+								(!available?.includes(day) && !materials?.includes(day))
 							}
 							onClick={() => {
 								onDate(new Date(day));
@@ -184,6 +200,8 @@ export function RecordCalendar({ date, days, onDate, onClose }: Props) {
 			)}
 			{loading ? null : result?.error ? (
 				<p role="status">日期加载失败，请重新打开日历</p>
+			) : materials?.length ? (
+				<p>空心日期仅有素材，可在分布图中查看</p>
 			) : available?.length === 0 ? (
 				<p>本月暂无记录</p>
 			) : null}
