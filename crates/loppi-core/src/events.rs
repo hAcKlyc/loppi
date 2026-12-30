@@ -5492,8 +5492,9 @@ mod tests {
             .skip(1)
             .map(|block| serde_json::from_str(block.split_once("\n```").unwrap().0).unwrap())
             .collect();
-        let [schema, point, update, compress] = blocks.as_slice() else {
-            panic!("expected the output schema and three incremental edit examples");
+        let schema: Value = serde_json::from_str(include_str!("events/fit_schema.json")).unwrap();
+        let [point, update, compress] = blocks.as_slice() else {
+            panic!("expected three incremental edit examples");
         };
         for (example, kind) in [
             (point, "point"),

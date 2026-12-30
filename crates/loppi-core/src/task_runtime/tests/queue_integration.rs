@@ -265,7 +265,7 @@ fn attempt(shared: &Arc<CoreState>, task: &events::CloudTask, mode: &str) -> Att
                 Value::Null,
                 Instant::now() + Duration::from_secs(150),
                 &meter,
-                false,
+                "verification",
                 &format!("http://{addr}/chat"),
             ) {
                 Ok(v) => {
@@ -574,7 +574,7 @@ fn successful_fit(shared: &CoreState, task: &events::CloudTask, input: &str, sta
             "title":"fixture","sources":"microphone","transcribe":false,"merge_with_event_id":null}]});
         let body = format!(
             "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-            json!({"choices":[{"delta":{"content":event.to_string()},"finish_reason":"stop"}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"fit","type":"function","function":{"name":"submit_event_fit","arguments":event.to_string()}}]},"finish_reason":"tool_calls"}]}),
             json!({"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1,"prompt_cache_hit_tokens":0}})
         );
         write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
@@ -587,7 +587,7 @@ fn successful_fit(shared: &CoreState, task: &events::CloudTask, input: &str, sta
         Value::String(input.to_owned()),
         Instant::now() + Duration::from_secs(8),
         &meter,
-        false,
+        "candidate",
         &url,
     )
     .unwrap();

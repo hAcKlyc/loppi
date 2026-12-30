@@ -188,3 +188,9 @@ CLI 的 `transcribe-range` 返回 `range_id` 和 `tasks`；每条任务有可用
 - S2 可用 `python3 -B scripts/verify_continuous_recycling.py "$CORE"` 检查双路合成 Opus 经 Journal 入库及清理。默认 30 分钟。短跑只验证夹具能否运转。
 - S3 先完成 macOS debug 和开发包构建。执行 `python3 -B scripts/verify_synthetic_capture.py build --optimized-hash`，再把构建参数换成 `pressure`、`resident`、`episode`、`heal`、`voice` 或 `warning` 分别测量。使用 `python3 -B scripts/verify_synthetic_capture_coverage.py new-window --seconds 180` 复查预登记短窗。单路故障注入先用 `build-faults`，再用 `cycles`、`delays`。不触碰现场声音，保留实钟与生产处理链。具体命令和证据见[短时记录](../research/2026-12-27-0.1.31-mac-integration.md)。
 - S4 从 `cargo test --locked -p loppi-core --no-run` 的输出取本次测试可执行文件，传给 `python3 -B scripts/verify_queue_integration.py --broker "$TEST_BIN"`。另加 `--ipc-only` 单测 IPC。使用测试用户界面桥接与本地传输，不能据此确认外部计费。
+
+## Grain 回归与模型对照
+
+用 `cargo test --locked -p loppi-core cloud::` 运行含真实 Grain 的离线用例。检查工具名、分片、重复键、未提交和中断，也要确认预览、超时与用量。业务成功以目标发布记录为准。框架已停止只说明这一轮结束。
+
+迁移对照见[离线准备与显式付费回放](../../scripts/grain_eval/README.md)。用相同业务输入比较两侧首发与最终有效交付。旧版无工具调用率，不能把两组格式合格率相减当成工具选择率。

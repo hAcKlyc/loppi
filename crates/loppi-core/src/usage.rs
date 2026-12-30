@@ -1037,7 +1037,7 @@ mod transport_tests {
                     store: &store,
                     task: task.clone(),
                 },
-                false,
+                "verification",
                 &endpoint,
             )
             .unwrap_err();
@@ -1094,7 +1094,7 @@ mod transport_tests {
                     store: &store,
                     task: task.clone(),
                 },
-                false,
+                "verification",
                 &format!("http://{closed_addr}/test"),
             )
             .unwrap_err();
@@ -1162,7 +1162,7 @@ mod transport_tests {
                     store: &store,
                     task: t,
                 },
-                false,
+                "verification",
                 &endpoint,
             )
         };

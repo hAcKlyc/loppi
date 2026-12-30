@@ -1,5 +1,6 @@
 //! Supplier adapters. Network calls run outside the Store lock. No request or
 //! response body, credential, or transcript is written to diagnostic logs.
+mod grain;
 use crate::usage::Meter;
 use base64::Engine;
 use loppi_protocol::CloudProvider;
@@ -357,6 +358,7 @@ fn streamed_chat(
     let mut data = String::new();
     let mut content = String::new();
     let mut finish = Value::Null;
+    let mut tool = grain::ToolDelta::default();
     loop {
         line.clear();
         let count = reader.read_line(&mut line).map_err(|e| {
@@ -389,11 +391,12 @@ fn streamed_chat(
                     return Err("provider_incomplete_output".to_owned().into());
                 }
                 return Ok(
-                    json!({"choices":[{"message":{"content":content},"finish_reason":finish}],"usage":std::mem::take(observed_usage)}),
+                    json!({"choices":[{"message":{"content":content, "tool_calls":tool.finish()},"finish_reason":finish}],"usage":std::mem::take(observed_usage)}),
                 );
             }
             let chunk: Value =
                 serde_json::from_str(&data).map_err(|_| "provider_invalid_json".to_owned())?;
+            tool.push(&chunk);
             if let Some(delta) = chunk
                 .pointer("/choices/0/delta/content")
                 .and_then(Value::as_str)
@@ -457,6 +460,7 @@ Example output:
 
 pub fn verify_llm(key: &str, model: &str, meter: &dyn Meter) -> Result<(), String> {
     let result = chat(
+        "verification",
         key,
         model,
         VERIFY_SYSTEM,
@@ -472,6 +476,7 @@ pub fn verify_llm(key: &str, model: &str, meter: &dyn Meter) -> Result<(), Strin
 }
 
 pub fn chat(
+    kind: &str,
     key: &str,
     model: &str,
     system: &str,
@@ -479,15 +484,16 @@ pub fn chat(
     deadline: Instant,
     meter: &dyn Meter,
 ) -> Result<Value, Failure> {
-    chat_content(
+    run_query(
+        kind,
         key,
         model,
         system,
-        json!(user),
+        user,
         deadline,
         meter,
-        true,
         DEEPSEEK_URL,
+        None,
     )
 }
 
@@ -498,15 +504,16 @@ pub fn describe_image(
     deadline: Instant,
     meter: &dyn Meter,
 ) -> Result<Value, Failure> {
-    chat_content(
+    run_query(
+        "screenshot",
         key,
         model,
         crate::moments::IMAGE_SYSTEM,
-        image_content(png_base64),
+        png_base64,
         deadline,
         meter,
-        false,
         DEEPSEEK_URL,
+        None,
     )
 }
 
@@ -519,28 +526,107 @@ pub fn chat_markdown(
     meter: &dyn Meter,
     on_content: &mut dyn FnMut(&str),
 ) -> Result<String, Failure> {
-    let (id, response) = chat_response(
+    match run_query(
+        "workflow",
         key,
         model,
         system,
-        json!(user),
+        user,
         deadline,
         meter,
-        true,
         DEEPSEEK_URL,
         Some(on_content),
-    )?;
-    observe_usage(meter, meter.llm_response(&id, &response));
-    Ok(complete_chat_content(&response)?.to_owned())
+    )? {
+        Value::String(text) if !text.trim().is_empty() => Ok(text),
+        _ => Err("provider_missing_content".to_owned().into()),
+    }
 }
 
 fn image_content(png_base64: &str) -> Value {
     json!([
-        {"type":"text","text":"请输出这张截图的摘要和完整 Markdown 文字转录。"},
+        {"type":"text","text":"请用工具提交这张截图的摘要和完整 Markdown 文字转录。"},
         {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{png_base64}"),"detail":"original"}}
     ])
 }
 
+fn run_query(
+    kind: &str,
+    key: &str,
+    model: &str,
+    system: &str,
+    user: &str,
+    deadline: Instant,
+    meter: &dyn Meter,
+    endpoint: &str,
+    on_content: Option<&mut dyn FnMut(&str)>,
+) -> Result<Value, Failure> {
+    if model != "deepseek-flash" {
+        return Err("model_unsupported".to_owned().into());
+    }
+    grain::run(kind, model, system, user, |mut body| {
+        let thinking = body["thinking"]["type"] == "enabled";
+        if thinking {
+            body["reasoning_effort"] = json!("low");
+            // Explicit paid replay may compare reasoning effort without changing
+            // production requests or reading a credential outside Core.
+            #[cfg(test)]
+            if std::env::var("LOPPI_REAL_UNDERSTANDING_ALLOW").as_deref() == Ok("1") {
+                if let Ok(effort) = std::env::var("LOPPI_REAL_UNDERSTANDING_EFFORT") {
+                    assert!(matches!(effort.as_str(), "low" | "high"));
+                    body["reasoning_effort"] = json!(effort);
+                }
+            }
+        }
+        remaining(deadline)?;
+        let mut usage_id = String::new();
+        let mut flight = None;
+        if offline_test() && endpoint == DEEPSEEK_URL {
+            return Err("test_offline".to_owned().into());
+        }
+        let headers_started = Instant::now();
+        let response = chat_http().and_then(|client| {
+            client.send(
+                endpoint,
+                key,
+                body.to_string(),
+                deadline,
+                Some((meter, model, &mut usage_id, &mut flight)),
+            )
+        });
+        let headers_ms = headers_started.elapsed().as_millis() as u64;
+        let body_started = Instant::now();
+        let response = metered_result(
+            meter,
+            &usage_id,
+            response
+                .map_err(|mut error| {
+                    error.context.cause = Some("response_headers".into());
+                    error.context.headers_ms = Some(headers_ms);
+                    error
+                })
+                .and_then(|response| {
+                    let mut usage = Value::Null;
+                    let result = streamed_chat(response, deadline, on_content, &mut usage);
+                    if result.is_err() && !usage.is_null() {
+                        observe_usage(
+                            meter,
+                            meter.llm_response(&usage_id, &json!({"usage":usage})),
+                        );
+                    }
+                    result.map_err(|mut error| {
+                        error.context.headers_ms = Some(headers_ms);
+                        error.context.body_ms = Some(body_started.elapsed().as_millis() as u64);
+                        error
+                    })
+                }),
+        )?;
+        observe_usage(meter, meter.llm_response(&usage_id, &response));
+        Ok(response)
+    })
+}
+
+// Local HTTP fixtures exercise the same single-turn adapter as production.
+#[cfg(test)]
 pub(crate) fn chat_content(
     key: &str,
     model: &str,
@@ -548,97 +634,20 @@ pub(crate) fn chat_content(
     user: Value,
     deadline: Instant,
     meter: &dyn Meter,
-    thinking: bool,
+    kind: &str,
     endpoint: &str,
 ) -> Result<Value, Failure> {
-    let (id, response) = chat_response(
-        key, model, system, user, deadline, meter, thinking, endpoint, None,
-    )?;
-    parse_metered_chat_content(meter, &id, &response)
-}
-
-fn chat_response(
-    key: &str,
-    model: &str,
-    system: &str,
-    user: Value,
-    deadline: Instant,
-    meter: &dyn Meter,
-    thinking: bool,
-    endpoint: &str,
-    on_content: Option<&mut dyn FnMut(&str)>,
-) -> Result<(String, Value), Failure> {
-    let mut body = json!({
-        "model": model,
-        "thinking": {"type": if thinking { "enabled" } else { "disabled" }},
-        "stream": true,
-        "stream_options": {"include_usage":true},
-        "messages": [
-            {"role":"system","content":system},
-            {"role":"user","content":user}
-        ]
-    });
-    if on_content.is_none() {
-        body["response_format"] = json!({"type":"json_object"});
-    }
-    // Window fitting must reconcile old facts with corrections in one call.
-    // Low effort enables that reasoning without changing screenshot requests.
-    if thinking {
-        body["reasoning_effort"] = json!("low");
-        // Explicit paid replay may compare reasoning effort without changing
-        // production requests or reading a credential outside Core.
-        #[cfg(test)]
-        if std::env::var("LOPPI_REAL_UNDERSTANDING_ALLOW").as_deref() == Ok("1") {
-            if let Ok(effort) = std::env::var("LOPPI_REAL_UNDERSTANDING_EFFORT") {
-                assert!(matches!(effort.as_str(), "low" | "high"));
-                body["reasoning_effort"] = json!(effort);
-            }
-        }
-    }
-    remaining(deadline)?;
-    let mut usage_id = String::new();
-    let mut flight = None;
-    if offline_test() && endpoint == DEEPSEEK_URL {
-        return Err("test_offline".to_owned().into());
-    }
-    let headers_started = Instant::now();
-    let response = chat_http().and_then(|client| {
-        client.send(
-            endpoint,
-            key,
-            body.to_string(),
-            deadline,
-            Some((meter, model, &mut usage_id, &mut flight)),
-        )
-    });
-    let headers_ms = headers_started.elapsed().as_millis() as u64;
-    let body_started = Instant::now();
-    let response = metered_result(
+    run_query(
+        kind,
+        key,
+        model,
+        system,
+        user.as_str().unwrap_or_default(),
+        deadline,
         meter,
-        &usage_id,
-        response
-            .map_err(|mut error| {
-                error.context.cause = Some("response_headers".into());
-                error.context.headers_ms = Some(headers_ms);
-                error
-            })
-            .and_then(|response| {
-                let mut usage = Value::Null;
-                let result = streamed_chat(response, deadline, on_content, &mut usage);
-                if result.is_err() && !usage.is_null() {
-                    observe_usage(
-                        meter,
-                        meter.llm_response(&usage_id, &json!({"usage":usage})),
-                    );
-                }
-                result.map_err(|mut error| {
-                    error.context.headers_ms = Some(headers_ms);
-                    error.context.body_ms = Some(body_started.elapsed().as_millis() as u64);
-                    error
-                })
-            }),
-    )?;
-    Ok((usage_id, response))
+        endpoint,
+        None,
+    )
 }
 
 fn observe_usage(meter: &dyn Meter, result: Result<(), String>) {
@@ -649,6 +658,7 @@ fn observe_usage(meter: &dyn Meter, result: Result<(), String>) {
     }
 }
 
+#[cfg(test)]
 fn parse_metered_chat_content(
     meter: &dyn Meter,
     id: &str,
@@ -688,8 +698,16 @@ fn complete_chat_content(response: &Value) -> Result<&str, Failure> {
         .ok_or_else(|| "provider_missing_content".to_owned().into())
 }
 
+#[cfg(test)]
 pub(crate) fn parse_chat_content(response: &Value) -> Result<Value, Failure> {
     let content = complete_chat_content(response)?;
+    decode_json(content, loppi_protocol::OutputFinishReason::Stop)
+}
+
+fn decode_json(
+    content: &str,
+    reason: loppi_protocol::OutputFinishReason,
+) -> Result<Value, Failure> {
     serde_json::from_str::<UniqueJson>(content)
         .map(|value| value.0)
         .map_err(|error| {
@@ -704,7 +722,7 @@ pub(crate) fn parse_chat_content(response: &Value) -> Result<Value, Failure> {
                 code: code.into(),
                 retry_after_ms: None,
                 context: loppi_protocol::LogContext {
-                    finish_reason: Some(loppi_protocol::OutputFinishReason::Stop),
+                    finish_reason: Some(reason),
                     json_line: Some(error.line()),
                     json_column: Some(error.column()),
                     output_bytes: Some(content.len()),
@@ -1262,13 +1280,17 @@ mod tests {
                         .unwrap()
                         .starts_with("data:image/png;base64,")
                 );
-                assert_eq!(request["response_format"]["type"], "json_object");
+                assert!(request.get("response_format").is_none());
+                assert_eq!(
+                    request["tool_choice"]["function"]["name"],
+                    "submit_screenshot"
+                );
                 assert_eq!(request["thinking"]["type"], "disabled");
                 assert!(request.get("reasoning_effort").is_none());
                 assert_eq!(request["stream"], true);
                 let response = format!(
                     "data: {}\n\ndata: {}\n\ndata: {}\n\n{}",
-                    json!({"choices":[{"finish_reason":"stop","delta":{"content":json!({"summary":"测试图摘要","transcript":"# Hello\n\n完整转录"}).to_string()}}]}),
+                    json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{"index":0,"id":"call1","type":"function","function":{"name":"submit_screenshot","arguments":json!({"summary":"测试图摘要","transcript":"# Hello\n\n完整转录"}).to_string()}}]}}]}),
                     json!({"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":10}}),
                     json!({"choices":[],"usage":{"prompt_tokens":100_000_001}}),
                     if completes { "data: [DONE]\n\n" } else { "" },
@@ -1351,10 +1373,10 @@ mod tests {
             "fake-test-key",
             &task.model_id,
             moments::IMAGE_SYSTEM,
-            image_content(&png),
+            json!(png),
             Instant::now() + Duration::from_secs(5),
             &meter,
-            false,
+            "screenshot",
             &endpoint,
         )
         .unwrap();
@@ -1368,10 +1390,10 @@ mod tests {
             "fake-test-key",
             &task.model_id,
             moments::IMAGE_SYSTEM,
-            image_content(&png),
+            json!(png),
             Instant::now() + Duration::from_secs(5),
             &meter,
-            false,
+            "screenshot",
             &endpoint,
         )
         .unwrap_err();
@@ -1446,7 +1468,7 @@ mod tests {
                 Value::Null,
                 Instant::now() + Duration::from_secs(5),
                 &meter,
-                false,
+                "verification",
                 &endpoint,
             )
             .unwrap_err()

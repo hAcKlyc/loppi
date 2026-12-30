@@ -1,0 +1,110 @@
+{
+  "type": "object",
+  "required": [
+    "start_ms",
+    "end_ms",
+    "summary",
+    "topics",
+    "key_points",
+    "mentioned_objects"
+  ],
+  "properties": {
+    "start_ms": {
+      "type": "integer"
+    },
+    "end_ms": {
+      "type": "integer"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "tag_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true
+    },
+    "summary": {
+      "type": "string"
+    },
+    "topics": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "key_points": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/point"
+      }
+    },
+    "mentioned_objects": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/object"
+      }
+    }
+  },
+  "$defs": {
+    "indices": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "uniqueItems": true
+    },
+    "point": {
+      "type": "object",
+      "required": [
+        "text",
+        "evidence_indices"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence_indices": {
+          "$ref": "#/$defs/indices",
+          "minItems": 1
+        }
+      }
+    },
+    "object": {
+      "type": "object",
+      "required": [
+        "name",
+        "type",
+        "context",
+        "evidence_indices"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "context": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence_indices": {
+          "$ref": "#/$defs/indices",
+          "minItems": 1
+        }
+      }
+    }
+  },
+  "additionalProperties": false
+}

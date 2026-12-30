@@ -2092,6 +2092,7 @@ fn process_cloud_task(
             let provider_input =
                 serde_json::to_string(&request).map_err(|error| error.to_string())?;
             let output = cloud::chat(
+                &task.target_kind,
                 &key,
                 &task.model_id,
                 &system,
@@ -3641,9 +3642,7 @@ fn handle_request(
                     loppi_protocol::CloudProvider::Asr => "bigmodel".to_owned(),
                 };
                 let allowed = match provider {
-                    loppi_protocol::CloudProvider::Llm => {
-                        matches!(chosen.as_str(), "deepseek-flash" | "deepseek-v4-pro")
-                    }
+                    loppi_protocol::CloudProvider::Llm => chosen == "deepseek-flash",
                     loppi_protocol::CloudProvider::Asr => chosen == "bigmodel",
                 };
                 let _outbound = shared

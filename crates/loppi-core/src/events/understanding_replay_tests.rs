@@ -223,6 +223,7 @@ fn real_understanding_replay() {
         );
         let requested = Instant::now();
         let response = crate::cloud::chat(
+            "candidate",
             &key,
             model,
             &prompt,
@@ -447,6 +448,7 @@ fn live_vocabulary_acceptance() {
         )
         .unwrap();
     let output = crate::cloud::chat(
+        "event",
         &key(CloudProvider::Llm),
         &model,
         rebuild::SYSTEM,

@@ -1,0 +1,397 @@
+{
+  "device": "Apple M5 24 GiB macOS 26.6.2 arm64",
+  "rustc": "1.98.1",
+  "flags": "release opt-level=s strip=true codegen-units=1 lto=thin",
+  "sampling": "Separate clocks: Python perf_counter_ns before spawn through exit, macOS /usr/bin/time -l on second process for peak memory. Warm up once per case, then rotate 11 trials. Synthetic model, two tools.",
+  "trials": {
+    "empty": [
+      {
+        "spawn_to_exit_ms": 2.566833,
+        "peak_memory_bytes": 999712,
+        "rss_peak_bytes": 1490944
+      },
+      {
+        "spawn_to_exit_ms": 1.670833,
+        "peak_memory_bytes": 999712,
+        "rss_peak_bytes": 1490944
+      },
+      {
+        "spawn_to_exit_ms": 1.555667,
+        "peak_memory_bytes": 999712,
+        "rss_peak_bytes": 1490944
+      },
+      {
+        "spawn_to_exit_ms": 1.614292,
+        "peak_memory_bytes": 999712,
+        "rss_peak_bytes": 1490944
+      },
+      {
+        "spawn_to_exit_ms": 2.313375,
+        "peak_memory_bytes": 999712,
+        "rss_peak_bytes": 1490944
+      },
+      {
+        "spawn_to_exit_ms": 1.486,
+        "peak_memory_bytes": 999712,
+        "rss_peak_bytes": 1490944
+      },
+      {
+        "spawn_to_exit_ms": 1.5385,
+        "peak_memory_bytes": 999712,
+        "rss_peak_bytes": 1490944
+      },
+      {
+        "spawn_to_exit_ms": 1.583042,
+        "peak_memory_bytes": 999712,
+        "rss_peak_bytes": 1490944
+      },
+      {
+        "spawn_to_exit_ms": 1.495542,
+        "peak_memory_bytes": 999712,
+        "rss_peak_bytes": 1490944
+      },
+      {
+        "spawn_to_exit_ms": 1.450875,
+        "peak_memory_bytes": 999712,
+        "rss_peak_bytes": 1490944
+      },
+      {
+        "spawn_to_exit_ms": 1.438208,
+        "peak_memory_bytes": 999712,
+        "rss_peak_bytes": 1490944
+      }
+    ],
+    "grain": [
+      {
+        "spawn_to_exit_ms": 2.459834,
+        "peak_memory_bytes": 1081632,
+        "rss_peak_bytes": 1966080
+      },
+      {
+        "spawn_to_exit_ms": 1.848833,
+        "peak_memory_bytes": 1081632,
+        "rss_peak_bytes": 1966080
+      },
+      {
+        "spawn_to_exit_ms": 1.789333,
+        "peak_memory_bytes": 1081632,
+        "rss_peak_bytes": 1966080
+      },
+      {
+        "spawn_to_exit_ms": 1.608333,
+        "peak_memory_bytes": 1081632,
+        "rss_peak_bytes": 1966080
+      },
+      {
+        "spawn_to_exit_ms": 1.767333,
+        "peak_memory_bytes": 1081632,
+        "rss_peak_bytes": 1966080
+      },
+      {
+        "spawn_to_exit_ms": 1.755125,
+        "peak_memory_bytes": 1081632,
+        "rss_peak_bytes": 1966080
+      },
+      {
+        "spawn_to_exit_ms": 1.699083,
+        "peak_memory_bytes": 1081632,
+        "rss_peak_bytes": 1966080
+      },
+      {
+        "spawn_to_exit_ms": 1.749167,
+        "peak_memory_bytes": 1081632,
+        "rss_peak_bytes": 1966080
+      },
+      {
+        "spawn_to_exit_ms": 1.793584,
+        "peak_memory_bytes": 1081632,
+        "rss_peak_bytes": 1966080
+      },
+      {
+        "spawn_to_exit_ms": 1.665791,
+        "peak_memory_bytes": 1081632,
+        "rss_peak_bytes": 1966080
+      },
+      {
+        "spawn_to_exit_ms": 1.516791,
+        "peak_memory_bytes": 1081632,
+        "rss_peak_bytes": 1966080
+      }
+    ],
+    "grain-resume": [
+      {
+        "spawn_to_exit_ms": 2.417166,
+        "peak_memory_bytes": 1098016,
+        "rss_peak_bytes": 2015232
+      },
+      {
+        "spawn_to_exit_ms": 2.143166,
+        "peak_memory_bytes": 1098016,
+        "rss_peak_bytes": 2015232
+      },
+      {
+        "spawn_to_exit_ms": 1.704333,
+        "peak_memory_bytes": 1114400,
+        "rss_peak_bytes": 2031616
+      },
+      {
+        "spawn_to_exit_ms": 1.5665,
+        "peak_memory_bytes": 1081632,
+        "rss_peak_bytes": 1998848
+      },
+      {
+        "spawn_to_exit_ms": 1.880167,
+        "peak_memory_bytes": 1081632,
+        "rss_peak_bytes": 1998848
+      },
+      {
+        "spawn_to_exit_ms": 1.673375,
+        "peak_memory_bytes": 1098016,
+        "rss_peak_bytes": 2015232
+      },
+      {
+        "spawn_to_exit_ms": 1.702917,
+        "peak_memory_bytes": 1098016,
+        "rss_peak_bytes": 2015232
+      },
+      {
+        "spawn_to_exit_ms": 1.751917,
+        "peak_memory_bytes": 1081632,
+        "rss_peak_bytes": 1998848
+      },
+      {
+        "spawn_to_exit_ms": 1.86675,
+        "peak_memory_bytes": 1081632,
+        "rss_peak_bytes": 1998848
+      },
+      {
+        "spawn_to_exit_ms": 1.615209,
+        "peak_memory_bytes": 1081632,
+        "rss_peak_bytes": 1998848
+      },
+      {
+        "spawn_to_exit_ms": 1.646875,
+        "peak_memory_bytes": 1114400,
+        "rss_peak_bytes": 2031616
+      }
+    ],
+    "clark": [
+      {
+        "spawn_to_exit_ms": 2.042875,
+        "peak_memory_bytes": 1212704,
+        "rss_peak_bytes": 2113536
+      },
+      {
+        "spawn_to_exit_ms": 2.03825,
+        "peak_memory_bytes": 1212704,
+        "rss_peak_bytes": 2113536
+      },
+      {
+        "spawn_to_exit_ms": 1.874875,
+        "peak_memory_bytes": 1212704,
+        "rss_peak_bytes": 2113536
+      },
+      {
+        "spawn_to_exit_ms": 2.20675,
+        "peak_memory_bytes": 1245472,
+        "rss_peak_bytes": 2146304
+      },
+      {
+        "spawn_to_exit_ms": 2.280292,
+        "peak_memory_bytes": 1229088,
+        "rss_peak_bytes": 2129920
+      },
+      {
+        "spawn_to_exit_ms": 1.694,
+        "peak_memory_bytes": 1212704,
+        "rss_peak_bytes": 2113536
+      },
+      {
+        "spawn_to_exit_ms": 1.589542,
+        "peak_memory_bytes": 1229088,
+        "rss_peak_bytes": 2129920
+      },
+      {
+        "spawn_to_exit_ms": 1.654792,
+        "peak_memory_bytes": 1229088,
+        "rss_peak_bytes": 2129920
+      },
+      {
+        "spawn_to_exit_ms": 1.771375,
+        "peak_memory_bytes": 1229088,
+        "rss_peak_bytes": 2129920
+      },
+      {
+        "spawn_to_exit_ms": 1.740375,
+        "peak_memory_bytes": 1212704,
+        "rss_peak_bytes": 2113536
+      },
+      {
+        "spawn_to_exit_ms": 1.804291,
+        "peak_memory_bytes": 1229088,
+        "rss_peak_bytes": 2129920
+      }
+    ]
+  },
+  "summary": {
+    "empty": {
+      "spawn_to_exit_ms": 1.555667,
+      "peak_memory_bytes": 999712,
+      "rss_peak_bytes": 1490944,
+      "bytes": 322928
+    },
+    "grain": {
+      "spawn_to_exit_ms": 1.755125,
+      "peak_memory_bytes": 1081632,
+      "rss_peak_bytes": 1966080,
+      "bytes": 778208
+    },
+    "grain-resume": {
+      "spawn_to_exit_ms": 1.704333,
+      "peak_memory_bytes": 1098016,
+      "rss_peak_bytes": 2015232,
+      "bytes": 778208
+    },
+    "clark": {
+      "spawn_to_exit_ms": 1.804291,
+      "peak_memory_bytes": 1229088,
+      "rss_peak_bytes": 2129920,
+      "bytes": 836256
+    }
+  },
+  "cargo_tree": {
+    "base": {
+      "total": 207,
+      "added": [],
+      "removed": []
+    },
+    "grain": {
+      "total": 217,
+      "added": [
+        "async-trait v0.1.95",
+        "futures v0.3.34",
+        "futures-executor v0.3.34",
+        "futures-io v0.3.34",
+        "futures-macro v0.3.34",
+        "futures-sink v0.3.34",
+        "grain-agent-core v0.0.1-beta3",
+        "thiserror v2.0.21",
+        "thiserror-impl v2.0.21",
+        "tokio-macros v2.7.2",
+        "tokio-util v0.7.19"
+      ],
+      "removed": [
+        "getrandom v0.3.4"
+      ]
+    },
+    "clark": {
+      "total": 226,
+      "added": [
+        "async-trait v0.1.95",
+        "clark-agent v0.4.0",
+        "dyn-clone v1.0.20",
+        "futures v0.3.34",
+        "futures-executor v0.3.34",
+        "futures-io v0.3.34",
+        "futures-macro v0.3.34",
+        "futures-sink v0.3.34",
+        "hashbrown v0.12.3",
+        "indexmap v1.9.3",
+        "schemars v0.8.22",
+        "schemars_derive v0.8.22",
+        "serde_derive_internals v0.29.1",
+        "sha1_smol v1.0.1",
+        "syn v2.0.119",
+        "thiserror v2.0.21",
+        "thiserror-impl v2.0.21",
+        "tokio-macros v2.7.2",
+        "tokio-util v0.7.19",
+        "tracing-attributes v0.1.31"
+      ],
+      "removed": [
+        "getrandom v0.3.4"
+      ]
+    },
+    "yo": {
+      "total": 232,
+      "added": [
+        "async-trait v0.1.95",
+        "chacha20 v0.10.2",
+        "eventsource-stream v0.2.3",
+        "futures v0.3.34",
+        "futures-executor v0.3.34",
+        "futures-io v0.3.34",
+        "futures-macro v0.3.34",
+        "futures-sink v0.3.34",
+        "futures-timer v3.0.4",
+        "kameleoon-reqwest-eventsource v0.6.2",
+        "mime v0.3.17",
+        "minimal-lexical v0.2.1",
+        "nom v7.1.3",
+        "rand v0.10.5",
+        "rand_core v0.10.1",
+        "syn v2.0.119",
+        "thiserror v1.0.69",
+        "thiserror v2.0.21",
+        "thiserror-impl v1.0.69",
+        "thiserror-impl v2.0.21",
+        "tokio-macros v2.7.2",
+        "tokio-stream v0.1.19",
+        "tokio-util v0.7.19",
+        "tracing-attributes v0.1.31",
+        "web-time v1.1.0",
+        "yoagent v0.28.4"
+      ],
+      "removed": [
+        "getrandom v0.3.4"
+      ]
+    },
+    "rig": {
+      "total": 238,
+      "added": [
+        "async-stream v0.3.6",
+        "async-stream-impl v0.3.6",
+        "dyn-clone v1.0.20",
+        "futures v0.3.34",
+        "futures-executor v0.3.34",
+        "futures-io v0.3.34",
+        "futures-macro v0.3.34",
+        "futures-sink v0.3.34",
+        "futures-timer v3.0.4",
+        "glob v0.3.4",
+        "mime v0.3.17",
+        "mime_guess v2.0.5",
+        "ordered-float v5.5.1",
+        "pin-project v1.2.0",
+        "pin-project-internal v1.2.0",
+        "ref-cast v1.0.27",
+        "ref-cast-impl v1.0.27",
+        "rig-agent v0.47.2",
+        "rig-core v0.47.2",
+        "rig-http v0.47.2",
+        "rig-memory v0.47.2",
+        "schemars v1.2.2",
+        "schemars_derive v1.2.2",
+        "serde_derive_internals v0.30.0",
+        "serde_path_to_error v0.1.20",
+        "syn v2.0.119",
+        "thiserror v2.0.21",
+        "thiserror-impl v2.0.21",
+        "tracing-attributes v0.1.31",
+        "tracing-futures v0.2.5",
+        "unicase v2.10.0",
+        "web-time v1.1.0"
+      ],
+      "removed": [
+        "getrandom v0.3.4"
+      ]
+    }
+  },
+  "scenarios": [
+    "grain-agent-core calls=2 tools=[\"lookup\", \"propose\"] status=pending mode=continuous",
+    "grain-agent-core calls=2 tools=[\"lookup\", \"propose\"] status=pending mode=resume",
+    "clark-agent calls=2 tools=[\"lookup\", \"propose\"] status=pending",
+    "grain-agent-core calls=1 tools=[lookup] status=stopped",
+    "empty response: attempted 3 provider calls, mock host cancelled"
+  ]
+}
