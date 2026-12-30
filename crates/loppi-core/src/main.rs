@@ -2084,10 +2084,10 @@ fn process_cloud_task(
             };
             let key = active_cloud_credential(shared, task.provider)?;
             let meter = usage::Recorder::task(shared, task)?;
-            let base_system = if task.target_kind == "event" {
-                events::rebuild::SYSTEM
-            } else {
-                events::FIT_SYSTEM
+            let base_system = match task.target_kind.as_str() {
+                "event" => events::rebuild::SYSTEM,
+                "reorganization" => events::reorganization::SYSTEM,
+                _ => events::FIT_SYSTEM,
             };
             let system = events::workflow::classification_system(base_system, &request);
             if let Some(object) = request.as_object_mut() {

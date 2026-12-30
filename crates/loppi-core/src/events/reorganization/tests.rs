@@ -572,7 +572,7 @@ fn real_model_reorganization() {
             "reorganization",
             &key,
             &model,
-            FIT_SYSTEM,
+            super::SYSTEM,
             &sent,
             Instant::now() + Duration::from_secs(180),
             &meter,

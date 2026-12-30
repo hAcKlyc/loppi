@@ -3,6 +3,12 @@ use super::*;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
+pub const SYSTEM: &str = concat!(
+    include_str!("reorganization_prompt.txt"),
+    "\n",
+    include_str!("fit_prompt.txt")
+);
+
 pub fn init(db: &Connection) -> Result<(), String> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS event_reorganization_requests (
         id TEXT PRIMARY KEY,title TEXT NOT NULL,started_ms INTEGER NOT NULL,ended_ms INTEGER NOT NULL,

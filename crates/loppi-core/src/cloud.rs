@@ -544,7 +544,7 @@ pub fn chat_markdown(
 
 fn image_content(png_base64: &str) -> Value {
     json!([
-        {"type":"text","text":"请用工具提交这张截图的摘要和完整 Markdown 文字转录。"},
+        {"type":"text","text":"转录这张截图。"},
         {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{png_base64}"),"detail":"original"}}
     ])
 }

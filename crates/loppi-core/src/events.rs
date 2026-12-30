@@ -4047,7 +4047,11 @@ fn same_fit_content(sent: &serde_json::Value, current: &serde_json::Value) -> bo
             .filter(|(key, _)| key.as_str() != "classification"))
 }
 
-pub const FIT_SYSTEM: &str = include_str!("events/fit_prompt.txt");
+pub const FIT_SYSTEM: &str = concat!(
+    include_str!("events/candidate_prompt.txt"),
+    "\n",
+    include_str!("events/fit_prompt.txt")
+);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FitObservation {

@@ -146,9 +146,13 @@ fn tool(kind: &str) -> Result<Option<Arc<dyn AgentTool>>, Failure> {
                     .as_object_mut()
                     .unwrap()
                     .remove("retire_event_ids");
+                schema["$defs"]["event"]["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("event_id");
                 (
                     "submit_event_fit",
-                    "提交当前窗口全部事件和增量，无事件也要提交。",
+                    "提交本窗全部可辨认的活动。续接用 merge_with_event_id，无新增内容也要提交活动范围。",
                     schema,
                 )
             } else {
@@ -168,7 +172,7 @@ fn tool(kind: &str) -> Result<Option<Arc<dyn AgentTool>>, Failure> {
         ),
         "screenshot" => (
             "submit_screenshot",
-            "提交截图摘要和完整 Markdown 文字。",
+            "提交截图转录和摘要。",
             json!({
                 "type":"object","properties":{"summary":{"type":"string","minLength":1},"transcript":{"type":"string"}},
                 "additionalProperties":false,"required":["summary","transcript"]
@@ -443,6 +447,28 @@ mod tests {
 
     fn end(calls: Value, reason: &str) -> Value {
         json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":reason}]})
+    }
+
+    #[test]
+    fn automatic_fit_has_no_manual_reorganization_instructions_or_fields() {
+        let automatic = tool("candidate").unwrap().unwrap();
+        let manual = tool("reorganization").unwrap().unwrap();
+        for (tool, system, is_manual) in [
+            (automatic, crate::events::FIT_SYSTEM, false),
+            (manual, crate::events::reorganization::SYSTEM, true),
+        ] {
+            let schema = &tool.definition().parameters;
+            assert_eq!(system.contains("user_instruction"), is_manual);
+            assert_eq!(system.contains("retire_event_ids"), is_manual);
+            assert_eq!(
+                schema["properties"]["retire_event_ids"].is_object(),
+                is_manual
+            );
+            let event = &schema["$defs"]["event"]["properties"];
+            assert_eq!(event["event_id"].is_object(), is_manual);
+            assert!(event["merge_with_event_id"].is_object());
+            assert!(system.contains("confirmed_ranges"));
+        }
     }
 
     #[test]
