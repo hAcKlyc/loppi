@@ -487,7 +487,12 @@ pub fn export(
             "events.jsonl",
             "SELECT e.id,e.started_ms,e.ended_ms,e.title,e.source_mask,e.revision
            FROM named_events e WHERE e.deleted_ms IS NULL AND e.started_ms<?2
-           AND e.ended_ms>?1 AND e.source_mask&?3!=0 AND EXISTS(
+           AND e.ended_ms>?1 AND e.source_mask&?3!=0 AND (
+             (e.started_ms>=?1 AND e.ended_ms<=?2 AND e.source_mask&?3=e.source_mask
+               AND NOT EXISTS(SELECT 1 FROM clear_ranges c WHERE c.mode='all_data'
+                 AND c.committed_ms>=e.created_ms AND c.source_mask&e.source_mask!=0
+                 AND c.from_ms<e.ended_ms AND c.to_ms>e.started_ms))
+             OR EXISTS(
              SELECT 1 FROM audio_blocks b WHERE b.media_path IS NOT NULL
                AND b.started_ms<?2 AND b.ended_ms>?1
                AND b.started_ms<e.ended_ms AND b.ended_ms>e.started_ms
@@ -501,7 +506,7 @@ pub fn export(
                WHERE t.state='complete' AND p.started_ms<?2 AND p.ended_ms>?1
                AND p.started_ms<e.ended_ms AND p.ended_ms>e.started_ms
                AND ((p.source='microphone' AND e.source_mask&?3&1!=0)
-                 OR (p.source='system' AND e.source_mask&?3&2!=0)))
+                 OR (p.source='system' AND e.source_mask&?3&2!=0))))
            ORDER BY e.started_ms,e.id",
             start,
             end,

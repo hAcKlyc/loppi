@@ -29,6 +29,7 @@ type Props = {
 	onPeopleRetry?: () => void;
 	localSpeakers: LocalSpeaker[];
 	currentGroup: string | null;
+	canApplyGroup: boolean;
 	personId: string | null;
 	confirmed: boolean;
 	onClose: () => void;
@@ -44,6 +45,7 @@ export function SpeakerPicker({
 	onPeopleRetry,
 	localSpeakers,
 	currentGroup,
+	canApplyGroup,
 	personId,
 	confirmed,
 	onClose,
@@ -59,7 +61,8 @@ export function SpeakerPicker({
 	const [choice, setChoice] = useState<SpeakerChoice | null>(
 		personId ? { kind: "existing", personId } : null,
 	);
-	const [entire, setEntire] = useState(true);
+	const [useGroup, setUseGroup] = useState(canApplyGroup);
+	const entire = canApplyGroup && useGroup;
 	const [saving, setSaving] = useState<SpeakerAction["kind"] | null>(null);
 	const pending = saving !== null;
 	const [error, setError] = useState("");
@@ -94,7 +97,8 @@ export function SpeakerPicker({
 							s.anonymous &&
 							s.group_id !== currentGroup,
 					)
-				: choice?.kind === "existing" &&
+				: peopleReady &&
+					choice?.kind === "existing" &&
 					people.some((person) => person.id === choice.personId);
 
 	useLayoutEffect(() => {
@@ -370,48 +374,48 @@ export function SpeakerPicker({
 									</span>
 								</SurfaceButton>
 							)}
-							{anonymous
-								.filter((s) => s.name.includes(trimmed))
-								.map((speaker) => (
-									<SurfaceButton
-										variant="row"
-										key={speaker.group_id}
-										className="speaker-picker-option speaker-picker-local"
-										aria-pressed={
-											choice?.kind === "local" &&
-											choice.groupId === speaker.group_id
-										}
-										disabled={pending || speaker.group_id === currentGroup}
-										onClick={() => {
-											setChoice({ kind: "local", groupId: speaker.group_id });
-											setError("");
-										}}
-									>
-										<span className="speaker-picker-avatar" aria-hidden="true">
-											{speaker.name.replace("说话人 ", "")}
-										</span>
-										<span
-											className="speaker-picker-option-name"
-											title={speaker.name}
-										>
-											{speaker.name}
-										</span>
-										<span className="speaker-picker-check" aria-hidden="true">
-											{speaker.group_id === currentGroup
-												? "当前"
-												: choice?.kind === "local" &&
-													choice.groupId === speaker.group_id && (
-														<Icon name="check" />
-													)}
-										</span>
-									</SurfaceButton>
-								))}
 							{people.length === 0 && !trimmed && (
 								<p className="speaker-picker-empty">
 									还没有人物，输入姓名即可创建。
 								</p>
 							)}
 						</LoadBoundary>
+						{anonymous
+							.filter((s) => s.name.includes(trimmed))
+							.map((speaker) => (
+								<SurfaceButton
+									variant="row"
+									key={speaker.group_id}
+									className="speaker-picker-option speaker-picker-local"
+									aria-pressed={
+										choice?.kind === "local" &&
+										choice.groupId === speaker.group_id
+									}
+									disabled={pending || speaker.group_id === currentGroup}
+									onClick={() => {
+										setChoice({ kind: "local", groupId: speaker.group_id });
+										setError("");
+									}}
+								>
+									<span className="speaker-picker-avatar" aria-hidden="true">
+										{speaker.name.replace("说话人 ", "")}
+									</span>
+									<span
+										className="speaker-picker-option-name"
+										title={speaker.name}
+									>
+										{speaker.name}
+									</span>
+									<span className="speaker-picker-check" aria-hidden="true">
+										{speaker.group_id === currentGroup
+											? "当前"
+											: choice?.kind === "local" &&
+												choice.groupId === speaker.group_id && (
+													<Icon name="check" />
+												)}
+									</span>
+								</SurfaceButton>
+							))}
 					</div>
 					{error && (
 						<p className="speaker-picker-error" role="alert">
@@ -422,13 +426,15 @@ export function SpeakerPicker({
 				<div className="speaker-picker-scope">
 					<SegmentedOptions
 						label="应用范围"
-						disabled={pending || !peopleReady}
+						disabled={pending || !canApplyGroup}
 						value={entire ? "all" : "sentence"}
 						options={[
 							{ value: "sentence", label: "仅这句话" },
-							{ value: "all", label: "本场中该说话人的全部发言" },
+							...(canApplyGroup
+								? [{ value: "all", label: "本场中该说话人的全部发言" }]
+								: []),
 						]}
-						onChange={(v) => setEntire(v === "all")}
+						onChange={(v) => setUseGroup(v === "all")}
 					/>
 				</div>
 			</div>
@@ -437,7 +443,7 @@ export function SpeakerPicker({
 					<SurfaceButton
 						variant="text"
 						className="speaker-picker-unbind"
-						disabled={pending || !peopleReady}
+						disabled={pending}
 						onClick={() => void apply({ kind: "unbind", entire })}
 					>
 						{saving === "unbind" ? "正在取消…" : "取消人物归属"}
@@ -454,7 +460,7 @@ export function SpeakerPicker({
 				<Button
 					type="button"
 					tone="primary"
-					disabled={pending || !peopleReady || !validChoice}
+					disabled={pending || !validChoice}
 					onClick={() => {
 						if (choice && validChoice)
 							void apply({ kind: "bind", choice, entire });

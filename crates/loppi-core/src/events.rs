@@ -835,13 +835,23 @@ fn fit_local_pending(db: &Connection, start: i64, end: i64, now: i64) -> Result<
 // crossing observations, as llm_input does. Keep long legacy segments in
 // the probe without scanning the whole history for each short fragment.
 fn has_fit_text(db: &Connection, start: i64, end: i64, mask: i64) -> Result<bool, String> {
+    has_unconfirmed_text(db, start, end, mask, &[])
+}
+
+fn has_unconfirmed_text(
+    db: &Connection,
+    start: i64,
+    end: i64,
+    mask: i64,
+    completed: &[(i64, i64, i64)],
+) -> Result<bool, String> {
     let mut stmt = db
         .prepare_cached(&format!(
-            "SELECT text FROM coarse_segments INDEXED BY coarse_segments_time
+            "SELECT text,started_ms,ended_ms,source FROM coarse_segments INDEXED BY coarse_segments_time
              WHERE started_ms>=?1-{CALENDAR_SHORT_INTERVAL_MS} AND started_ms<?2 AND ended_ms>?1
                AND source IN (CASE WHEN ?3&1!=0 THEN 'microphone' END, CASE WHEN ?3&2!=0 THEN 'system' END)
              UNION ALL
-             SELECT text FROM coarse_segments INDEXED BY coarse_segments_calendar_long
+             SELECT text,started_ms,ended_ms,source FROM coarse_segments INDEXED BY coarse_segments_calendar_long
              WHERE ended_ms-started_ms>{CALENDAR_SHORT_INTERVAL_MS} AND ended_ms>?1
                AND started_ms<?1-{CALENDAR_SHORT_INTERVAL_MS}
                AND source IN (CASE WHEN ?3&1!=0 THEN 'microphone' END, CASE WHEN ?3&2!=0 THEN 'system' END)"
@@ -852,7 +862,16 @@ fn has_fit_text(db: &Connection, start: i64, end: i64, mask: i64) -> Result<bool
         .map_err(|e| e.to_string())?;
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let text: String = row.get(0).map_err(|e| e.to_string())?;
-        if !text.trim().is_empty() {
+        if text.trim().is_empty() {
+            continue;
+        }
+        if completed.is_empty() {
+            return Ok(true);
+        }
+        let a: i64 = row.get(1).map_err(|e| e.to_string())?;
+        let b: i64 = row.get(2).map_err(|e| e.to_string())?;
+        let source: String = row.get(3).map_err(|e| e.to_string())?;
+        if !unconfirmed_spans(a.max(start), b.min(end), &source, completed).is_empty() {
             return Ok(true);
         }
     }
@@ -860,7 +879,7 @@ fn has_fit_text(db: &Connection, start: i64, end: i64, mask: i64) -> Result<bool
 }
 
 // Caller has already waited for local analysis. Settle only automatic,
-// unlinked windows, never a manual or in-flight task. The same input stays
+// windows without an active event, never a manual task. The same input stays
 // settled; late coarse text changes the evidence hash and reopens it.
 fn settle_empty_fit(
     tx: &Transaction<'_>,
@@ -870,20 +889,67 @@ fn settle_empty_fit(
     end: i64,
     now: i64,
 ) -> Result<bool, String> {
-    if has_fit_text(tx, start, end, 3)? {
+    if has_unconfirmed_text(tx, start, end, 3, &completion::ranges(tx, start, end)?)? {
         return Ok(false);
     }
+    close_empty_fit(tx, id, version, start, end, now, None)
+}
+
+// A confirmation may land between claiming a job and taking its send
+// snapshot. Only the worker holding that exact unsubmitted claim can close it.
+pub fn settle_claimed_fit(
+    db: &mut Connection,
+    task: &CloudTask,
+    request: &serde_json::Value,
+    now: i64,
+) -> Result<bool, String> {
+    if task.target_kind != "candidate"
+        || !request["observations"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    {
+        return Ok(false);
+    }
+    let tx = db.transaction().map_err(|e| e.to_string())?;
+    let closed = close_empty_fit(
+        &tx,
+        &task.target_id,
+        &task.target_version,
+        task.start,
+        task.end,
+        now,
+        Some(task),
+    )?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(closed)
+}
+
+fn close_empty_fit(
+    tx: &Transaction<'_>,
+    id: &str,
+    version: &str,
+    start: i64,
+    end: i64,
+    now: i64,
+    claim: Option<&CloudTask>,
+) -> Result<bool, String> {
+    let state = if claim.is_some() {
+        "processing"
+    } else {
+        "pending"
+    };
     // Record why this version was settled on the candidate, so the task
     // list can explain the skip without overwriting its last failure.
     let closed = tx
         .execute(
             "UPDATE candidate_windows SET state='complete',error_code='no_coarse_text'
-         WHERE id=?1 AND input_hash=?2 AND started_ms=?3 AND ended_ms=?4 AND state='pending'
-           AND NOT EXISTS(SELECT 1 FROM event_candidate_links WHERE candidate_id=?1)
+         WHERE id=?1 AND input_hash=?2 AND started_ms=?3 AND ended_ms=?4 AND state=?5
+           AND NOT EXISTS(SELECT 1 FROM event_candidate_links l JOIN named_events e ON e.id=l.event_id
+             WHERE l.candidate_id=?1 AND e.deleted_ms IS NULL AND e.completed_ms IS NULL)
            AND NOT EXISTS(SELECT 1 FROM cloud_tasks WHERE provider='llm' AND target_kind='candidate'
              AND target_id=?1 AND target_version=?2 AND state!='superseded'
-             AND (manual!=0 OR state!='pending'))",
-            params![id, version, start, end],
+             AND (manual!=0 OR state!=?5 OR (?6 IS NOT NULL AND (id!=?6 OR attempts!=?7 OR submit_attempts!=?8))))",
+            params![id, version, start, end,state,claim.map(|t|t.id.to_string()),claim.map(|t|t.attempts),claim.map(|t|t.submit_attempts)],
         )
         .map_err(|e| e.to_string())?;
     if closed == 0 {
@@ -894,8 +960,8 @@ fn settle_empty_fit(
     tx.execute(
         "UPDATE cloud_tasks SET state='superseded',updated_ms=?3
          WHERE provider='llm' AND target_kind='candidate' AND target_id=?1 AND target_version=?2
-         AND manual=0 AND state='pending'",
-        params![id, version, now],
+         AND manual=0 AND state=?4",
+        params![id, version, now, state],
     )
     .map_err(|e| e.to_string())?;
     Ok(true)
@@ -2182,10 +2248,17 @@ fn timeline_spans(
                 .iter()
                 .find(|range| range.0 == id)
                 .ok_or("manual range missing")?;
-            item.manual_range_id = Some(Uuid::parse_str(&id).map_err(|e| e.to_string())?);
-            if (*start, *end, *sources) == (a, b, mask) {
-                item.workflow = workflow::status(db, &id, crate::now_ms()?)?;
+            // Like named events, a whole manual range can straddle a day
+            // boundary. Only a fully owned range may open beyond this page.
+            if *sources == mask
+                && let Some(status) = workflow::status(db, &id, crate::now_ms()?)?
+            {
+                if (*start, *end) != (a, b) {
+                    item = unorganized(db, *start, *end, mask)?;
+                }
+                item.workflow = Some(status);
             }
+            item.manual_range_id = Some(Uuid::parse_str(&id).map_err(|e| e.to_string())?);
             item.revision = Some(*revision);
             item.processing_state = manual_range_state(db, &id, *revision)?;
             item.transcription =
@@ -2763,7 +2836,7 @@ fn transcription_progress(
 ) -> Result<Option<TranscriptionProgress>, String> {
     let mut stmt = db
         .prepare(&format!(
-            "SELECT t.state,t.source,t.started_ms,t.ended_ms,
+            "SELECT t.state,t.source,t.started_ms,t.ended_ms,t.id,
         EXISTS(SELECT 1 FROM precise_segments p WHERE p.task_id=t.id
           AND trim({PRECISE_BODY},{TEXT_WHITESPACE})!=''
           AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms),
@@ -2783,14 +2856,25 @@ fn transcription_progress(
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
-                r.get::<_, bool>(4)?,
+                r.get::<_, String>(4)?,
                 r.get::<_, bool>(5)?,
+                r.get::<_, bool>(6)?,
             ))
         })
         .map_err(|e| e.to_string())?;
     let mut progress = TranscriptionProgress::default();
+    let mut covered = None;
     for row in rows {
-        let (state, source, start, end, has_text, crossing) = row.map_err(|e| e.to_string())?;
+        let (state, source, start, end, task, has_text, crossing) =
+            row.map_err(|e| e.to_string())?;
+        if state == "failed" {
+            if covered.is_none() {
+                covered = Some(asr::covered_failures(db, kind, id, version)?);
+            }
+            if covered.as_ref().is_some_and(|ids| ids.contains(&task)) {
+                continue;
+            }
+        }
         progress.total += 1;
         if state != "complete" {
             continue;
@@ -2914,15 +2998,24 @@ fn event_state(db: &Connection, id: &str, version: &str) -> Result<String, Strin
         .to_owned());
     }
     if states.iter().any(|(s, _)| s == "failed") {
-        let progress = transcription_progress(db, "event", id, version, false)?.unwrap();
-        return Ok(if progress.complete > progress.empty {
-            "partial_asr_failed"
-        } else {
-            "asr_failed"
+        let covered = asr::covered_failures(db, "event", id, version)?;
+        if states
+            .iter()
+            .any(|(s, n)| s == "failed" && *n as usize > covered.len())
+        {
+            let progress = transcription_progress(db, "event", id, version, false)?.unwrap();
+            return Ok(if progress.complete > progress.empty {
+                "partial_asr_failed"
+            } else {
+                "asr_failed"
+            }
+            .to_owned());
         }
-        .to_owned());
     }
-    if states.iter().all(|(s, _)| s == "complete") {
+    if states.iter().all(|(s, _)| s == "complete" || s == "failed") {
+        if skipped && asr::has_unplanned_audio(db, id, version)? {
+            return Ok("asr_skipped".into());
+        }
         let progress = transcription_progress(db, "event", id, version, false)?.unwrap();
         if progress.boundary_clipped {
             return Ok("partial_transcript".into());
@@ -3474,9 +3567,8 @@ pub fn retry_task_in(tx: &Transaction<'_>, id: Uuid, now: i64) -> Result<(), Str
     // queries its original remote ID. Only a confirmed missing request or an
     // explicitly retried completed empty result gets a new paid submission.
     let same_request = provider == "asr"
-        && submit_attempts > 0
         && state == "failed"
-        && error.as_deref() != Some("provider_missing_submitted_task");
+        && asr::can_query_original(submit_attempts, error.as_deref());
     let new_remote = if provider == "asr" && !same_request {
         Some(Uuid::new_v4().to_string())
     } else {
@@ -3486,7 +3578,13 @@ pub fn retry_task_in(tx: &Transaction<'_>, id: Uuid, now: i64) -> Result<(), Str
     // Do not change the normal predecessor/priority rules for other work.
     let manual_fit = task.provider == CloudProvider::Llm
         && task.target_kind == "candidate"
-        && !has_fit_text(tx, task.start, task.end, 3)?;
+        && !has_unconfirmed_text(
+            tx,
+            task.start,
+            task.end,
+            3,
+            &completion::ranges(tx, task.start, task.end)?,
+        )?;
     let count=tx.execute("UPDATE cloud_tasks SET state=CASE WHEN provider='asr' THEN 'submitted' ELSE 'pending' END,
         next_attempt_ms=?2,error_code=NULL,updated_ms=?2,attempts=0,retry_failures=0,
         possible_charges=0,active_request=NULL,
@@ -3726,6 +3824,36 @@ pub fn mark_submit_intent(db: &Connection, task: &CloudTask, now: i64) -> Result
     }
 }
 
+// completion::ranges is ordered by start. Use exactly the same residual
+// intervals at claim time and when building the model's observations.
+fn unconfirmed_spans(
+    mut start: i64,
+    end: i64,
+    source: &str,
+    completed: &[(i64, i64, i64)],
+) -> Vec<(i64, i64)> {
+    let mut spans = Vec::new();
+    for &(a, b, mask) in completed {
+        if a >= end {
+            break;
+        }
+        if b <= start || source_bit(source) & mask == 0 {
+            continue;
+        }
+        if start < a {
+            spans.push((start, a));
+        }
+        start = start.max(b);
+        if start >= end {
+            break;
+        }
+    }
+    if start < end {
+        spans.push((start, end));
+    }
+    spans
+}
+
 pub fn llm_input(db: &Connection, task: &CloudTask) -> Result<String, String> {
     if task.target_kind == "reorganization" {
         return reorganization::input(db, task);
@@ -3741,23 +3869,12 @@ pub fn llm_input(db: &Connection, task: &CloudTask) -> Result<String, String> {
         // A coarse utterance can straddle the computational window. The
         // model owns only its intersection, not the full physical interval.
         // Keep original evidence untouched for adjacent windows and playback.
-        let mut spans = vec![(item.start.max(task.start), item.end.min(task.end))];
-        for &(a, b, mask) in &completed {
-            if source_bit(&item.source) & mask == 0 {
-                continue;
-            }
-            spans = spans
-                .into_iter()
-                .flat_map(|(x, y)| {
-                    if a >= y || b <= x {
-                        vec![(x, y)]
-                    } else {
-                        vec![(x, a.min(y)), (b.max(x), y)]
-                    }
-                })
-                .filter(|(x, y)| y > x)
-                .collect();
-        }
+        let spans = unconfirmed_spans(
+            item.start.max(task.start),
+            item.end.min(task.end),
+            &item.source,
+            &completed,
+        );
         if spans.is_empty() {
             continue;
         }

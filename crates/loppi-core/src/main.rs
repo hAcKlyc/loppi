@@ -2072,9 +2072,15 @@ fn process_cloud_task(
             }
             // Capture prior-event summaries under the same gate as cleanup,
             // including context outside this candidate's own time range.
-            let input = {
-                let store = shared.store.lock().map_err(|e| e.to_string())?;
-                events::llm_input(&store.db, task)?
+            let (input, mut request) = {
+                let mut store = shared.store.lock().map_err(|e| e.to_string())?;
+                let input = events::llm_input(&store.db, task)?;
+                let request: serde_json::Value =
+                    serde_json::from_str(&input).map_err(|_| "invalid_fit_input".to_owned())?;
+                if events::settle_claimed_fit(&mut store.db, task, &request, now)? {
+                    return Ok(());
+                }
+                (input, request)
             };
             let key = active_cloud_credential(shared, task.provider)?;
             let meter = usage::Recorder::task(shared, task)?;
@@ -2083,8 +2089,6 @@ fn process_cloud_task(
             } else {
                 events::FIT_SYSTEM
             };
-            let mut request: serde_json::Value =
-                serde_json::from_str(&input).map_err(|_| "invalid_fit_input".to_owned())?;
             let system = events::workflow::classification_system(base_system, &request);
             if let Some(object) = request.as_object_mut() {
                 object.remove("classification");

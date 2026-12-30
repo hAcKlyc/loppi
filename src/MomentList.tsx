@@ -42,6 +42,14 @@ function ScreenshotText({ moment }: { moment: Moment }) {
 	const [expanded, setExpanded] = useState(false);
 	const ready = moment.image_summary != null && moment.image_transcript != null;
 	const state = moment.image_state;
+	const localText = moment.ocr_text?.trim() ? (
+		<details className="moment-ocr">
+			<DisclosureSummary>
+				{state || ready ? "本地识别文字" : "识别文字"}
+			</DisclosureSummary>
+			<p className="moment-ocr-text">{moment.ocr_text}</p>
+		</details>
+	) : null;
 	const copy = async () => {
 		try {
 			await navigator.clipboard.writeText(moment.image_transcript ?? "");
@@ -83,7 +91,9 @@ function ScreenshotText({ moment }: { moment: Moment }) {
 							</span>
 						</details>
 					) : (
-						<p className="moment-status">图片中没有可转录的文字</p>
+						(localText ?? (
+							<p className="moment-status">图片中没有可转录的文字</p>
+						))
 					)}
 				</>
 			) : (
@@ -103,15 +113,8 @@ function ScreenshotText({ moment }: { moment: Moment }) {
 											: "暂无图片理解结果"}
 						</p>
 					)}
-					{moment.ocr_text?.trim() ? (
-						<details className="moment-ocr">
-							<DisclosureSummary>
-								{state ? "本地识别文字" : "识别文字"}
-							</DisclosureSummary>
-							<p className="moment-ocr-text">{moment.ocr_text}</p>
-						</details>
-					) : (
-						!state && (
+					{localText ??
+						(!state && (
 							<p
 								className={`moment-status ${moment.ocr_state === "failed" ? "failed" : ""}`}
 							>
@@ -121,8 +124,7 @@ function ScreenshotText({ moment }: { moment: Moment }) {
 										? "未识别到文字"
 										: "暂无识别文字"}
 							</p>
-						)
-					)}
+						))}
 				</>
 			)}
 		</>

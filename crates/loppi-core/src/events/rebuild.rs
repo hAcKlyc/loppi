@@ -82,11 +82,22 @@ pub fn publish(
         task.start,
         task.end,
         input["source_mask"].as_i64().ok_or("invalid_fit_input")?,
-    )
-    .ok_or("invalid_understanding")?;
-    let summary = fit_summary(event["summary"].as_str()).ok_or("invalid_summary")?;
+    );
+    let summary = fit_summary(event["summary"].as_str());
+    let title = event["title"]
+        .as_str()
+        .filter(|t| input["user_can_name"] == true && validate_title(t).is_ok());
+    // A fixed scope was already verified. Keep each independently valid
+    // field, and never erase an earlier good value on a malformed reply.
+    if summary.is_none()
+        && understanding.is_none()
+        && title.is_none()
+        && !workflow::has_valid_pending_labels(&tx, &task.target_id, &input, event)?
+    {
+        return Err("invalid_understanding".into());
+    }
     tx.execute(
-        "UPDATE named_events SET summary=?2,understanding_json=?3,revision=revision+1 WHERE id=?1",
+        "UPDATE named_events SET summary=coalesce(?2,summary),understanding_json=coalesce(?3,understanding_json),revision=revision+1 WHERE id=?1",
         params![task.target_id, summary, understanding],
     )
     .map_err(|e| e.to_string())?;
@@ -95,11 +106,7 @@ pub fn publish(
         params![task.id.to_string(), now],
     )
     .map_err(|e| e.to_string())?;
-    if input["user_can_name"] == true
-        && let Some(title) = event["title"]
-            .as_str()
-            .filter(|title| validate_title(title).is_ok())
-    {
+    if let Some(title) = title {
         tx.execute(
             "UPDATE named_events SET title=?2 WHERE id=?1 AND title_locked=0",
             params![task.target_id, title.trim()],

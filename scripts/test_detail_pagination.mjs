@@ -47,10 +47,14 @@ let precise = Array.from({ length: 465 }, (_, i) => ({ ...row('precise', i, 5_00
 const base = { id: 'fixture', title: '分页回归', started_ms: from, ended_ms: from + 2_400_000, sources: 'microphone', processing_state: 'partial_transcript', coarse_segments: [], precise_segments: [] };
 let hit, replaced = false, moments = [], expectedAt, restore, returnPoint;
 const seekHits = [], correctionWrites = [], playback = [];
+let preciseOnlyWindow = false;
+let noteReads = 0;
 let version = 0, key = 0, initialAt, failOffset = null, holdOffset = null, hold, release, calls = [], cleanupGeneration;
 mockIPC(async (command, { request }) => {
   if (command === 'set_draft_guard') return null;
   if (request.type === 'playback_chunk') playback.push(request);
+  if (request.type === 'moments') noteReads++;
+  if (request.type === 'range_detail') throw Error('simulated range detail failure');
   if (request.type === 'correct_text') {
     correctionWrites.push(request);
     throw Error('unexpected write during correction navigation');
@@ -69,7 +73,7 @@ mockIPC(async (command, { request }) => {
     const end = cursor?.before ? cursor.edge : Math.min(precise.length, center + 15);
     const start = cursor?.before ? Math.max(0, end-limit) : Math.max(0,center-15);
     const reply = {type:'event', cleanup_generation:cleanupGeneration??0, snapshot_version:'core:'+version,
-      event:{...base,coarse_segments:coarse,precise_segments:precise.slice(start,end)},
+      event:{...base,coarse_segments:preciseOnlyWindow ? [] : coarse,precise_segments:precise.slice(start,end)},
       window:{target: missing?'replaced':'matched',matched_id:missing?null:match?.id,
         before:start?{before:true,edge:start}:null,after:end===precise.length?null:{before:false,edge:end},hidden_coarse:[]}};
     if (holdOffset === 'seek') await hold;
@@ -327,6 +331,32 @@ try {
   const atClose = calls.length; await unblock();
   assert(!q('.detail-drawer')); assert.equal(observers.size, 0);
   assert.equal(calls.length, atClose, 'closed detail does not request further pages');
+  // A note can jump from coarse mode to a window containing only precise text.
+  key++; calls=[]; preciseOnlyWindow=true; initialAt=undefined; hit=undefined;
+  coarse=Array.from({length:30},(_,i)=>row('coarse',i,5000));
+  expectedAt=precise.at(-1).started_ms;
+  moments=[{id:'late',kind:'comment',text:'尾页笔记',anchor_ms:expectedAt,created_ms:expectedAt}];
+  await settle(render);
+  await settle(()=>button('查看本地粗转').click());
+  await settle(()=>q('.note-time').click());
+  assert.deepEqual(calls,[0,'seek']);
+  assert(q('[data-segment="'+precise.at(-1).id+'"]'));
+  assert.doesNotMatch(document.body.textContent,/还没有转录文字/);
+
+  // An independent note read can use fixed bounds despite a failed range read.
+  key++; noteReads=0; delete base.id;
+  moments=[{id:'existing',kind:'comment',text:'已有笔记',anchor_ms:from,created_ms:from},
+    {id:'shot',kind:'screenshot',anchor_ms:from+1,created_ms:from+1,image_state:'complete',
+      image_summary:'截图摘要',image_transcript:'　 ',ocr_text:'本机识别的原文',ocr_state:'complete'}];
+  await settle(render); await settle();
+  assert.equal(noteReads,1);
+  assert.match(document.body.textContent,/已有笔记/);
+  assert.match(document.body.textContent,/本机识别的原文/);
+  assert.doesNotMatch(document.body.textContent,/图片中没有可转录的文字/);
+
+  key++; base.id='fixture'; noteReads=0; failOffset=0;
+  await settle(render);
+  assert.equal(noteReads,0,'a failed named read still needs current bounds');
   console.log('PASS: precise/coarse boundary, scroll paging, concurrent cleanup, errors/retry, EOF, views, seek, correction return and replacement, refresh and close');
 } finally {
   await settle(() => root.unmount()); clearMocks(); dom.window.close();
