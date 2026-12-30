@@ -313,9 +313,7 @@ fn install_when_stopped(
     if let Err(error) = result {
         return match restore() {
             Ok(()) => Err(error),
-            Err(recovery) => Err(format!(
-                "{error}；无法恢复应用连接：{recovery}，请重新打开 loppi"
-            )),
+            Err(_) => Err(format!("{error}。无法恢复应用连接，请重新打开 loppi")),
         };
     }
     Ok(())
@@ -353,34 +351,33 @@ pub async fn install_update(
         crate::playback_output::stop_for_transition(&host)?;
         // Read the verified session file before asking the Core to leave. A
         // disk/read failure must not interrupt recording or consume the update.
-        let mut file = file
-            .try_clone()
-            .map_err(|e| format!("无法读取更新包：{e}"))?;
-        file.rewind().map_err(|e| format!("无法读取更新包：{e}"))?;
+        let read_error = |_| "无法读取更新包，请重新检查更新".to_string();
+        let mut file = file.try_clone().map_err(read_error)?;
+        file.rewind().map_err(read_error)?;
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|e| format!("无法读取更新包：{e}"))?;
+        file.read_to_end(&mut bytes).map_err(read_error)?;
         crate::startup::mark("package_read");
         crate::lifecycle::freeze(&host);
         install_when_stopped(
             || {
-                loppi_protocol::quit_gui_core()
-                    .map_err(|e| format!("后台未能正常退出，尚未安装更新：{e}"))
+                loppi_protocol::quit_gui_core().map_err(|e| {
+                    format!("尚未安装更新。{}", crate::lifecycle::shutdown_message(&e))
+                })
             },
             || {
                 crate::startup::mark("owner_released");
                 crate::startup::mark("install_begin");
                 host.state::<Updates>()
                     .publish(&host, |status| status.phase = Phase::Installing);
-                update
-                    .install(bytes.as_slice())
-                    .map_err(|e| format!("安装更新失败：{e}"))
+                update.install(bytes.as_slice()).map_err(|_| {
+                    "安装更新失败，请检查磁盘空间和应用目录的写入权限后重试".to_owned()
+                })
             },
             loppi_protocol::resume_gui_core,
         )
     })
     .await
-    .map_err(|e| format!("更新任务未完成，请重新打开 loppi：{e}"))
+    .map_err(|_| "更新任务未完成，请重新打开 loppi".to_owned())
     .and_then(|result| result);
     if let Err(message) = result {
         crate::lifecycle::end_update(&app);
@@ -420,6 +417,19 @@ mod tests {
         let second = FailedDownload::record(DownloadError::Network, now, Some(&first));
         assert!(
             matches!(second.retry, DownloadRetry::Later(deadline) if deadline.remaining(now) == DOWNLOAD_RETRY)
+        );
+    }
+
+    #[test]
+    fn rollback_errors_never_include_native_details() {
+        let result = install_when_stopped(
+            || Err("尚未安装更新".into()),
+            || panic!("must not install after failed shutdown"),
+            || Err("unconnected /tmp/private (os error 21)".into()),
+        );
+        assert_eq!(
+            result,
+            Err("尚未安装更新。无法恢复应用连接，请重新打开 loppi".into())
         );
     }
 

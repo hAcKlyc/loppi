@@ -113,6 +113,20 @@ fn connection_message(reason: &str) -> String {
     }
 }
 
+// Quit and owner inspection can fail before reaching Core. Those errors
+// include OS details and paths. Only project actionable, content-free text.
+pub(crate) fn shutdown_message(reason: &str) -> &'static str {
+    match reason {
+        "后台版本已改变，未向其他版本发出退出指令" | "后台版本已改变，请使用对应版本的应用" => {
+            "另一个版本的 loppi 正在运行，请先退出该版本再重试"
+        }
+        "无法停止回放，请重试" | "停止回放超时，请重试" => {
+            "回放尚未停止，请稍后重试"
+        }
+        _ => "暂时无法确认后台是否已停止，请稍后重试",
+    }
+}
+
 pub fn playback_allowed(app: &AppHandle) -> bool {
     matches!(
         desktop_lifecycle(app.clone()).phase,
@@ -182,7 +196,8 @@ pub(crate) fn quit_after_drafts(app: &AppHandle) {
                 host.exit(0);
             }
             Err(reason) => {
-                set(&host, Unconfirmed, reason);
+                crate::startup::mark("shutdown_unconfirmed");
+                set(&host, Unconfirmed, shutdown_message(&reason).into());
             }
         },
     );
@@ -256,7 +271,8 @@ pub async fn lifecycle_action(
                 );
             }
             Err(reason) => {
-                set(&app, Unconfirmed, reason);
+                crate::startup::mark("owner_check_failed");
+                set(&app, Unconfirmed, shutdown_message(&reason).into());
             }
         }
     })
@@ -308,6 +324,18 @@ mod tests {
         assert!(view.transition(Updating, String::new()));
         assert!(view.transition(Running, String::new()));
         assert_eq!(view.playback_epoch, 2);
+    }
+
+    #[test]
+    fn shutdown_does_not_echo_transport_errors_or_paths() {
+        for reason in ["Is a directory (os error 21)", "后台未能退出：/tmp/private"] {
+            assert_eq!(
+                shutdown_message(reason),
+                "暂时无法确认后台是否已停止，请稍后重试"
+            );
+        }
+        assert!(shutdown_message("后台版本已改变，请使用对应版本的应用").contains("版本"));
+        assert!(shutdown_message("停止回放超时，请重试").contains("回放"));
     }
 
     #[test]
