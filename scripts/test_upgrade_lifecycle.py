@@ -227,20 +227,41 @@ exec "$REAL_CORE" "$@"
 
     # Controlled stable lifecycle server covers active/query permissions and a
     # newer build. The real replacement Core still loads the same real DB path.
-    for permission in ['capture', 'normal', 'query', 'newer']:
+    for permission, late in [('capture', False), ('normal', False), ('query', False),
+                             ('newer', False), ('capture', True), ('newer', True)]:
         with tempfile.TemporaryDirectory(prefix='loppi-handoff-') as tmp:
             directory = Path(tmp)
             owner_lock = (directory / 'core.lock').open('w')
             fcntl.flock(owner_lock, fcntl.LOCK_EX)
             server = socket.socket(socket.AF_UNIX)
-            server.bind(str(directory / 'core.sock'))
-            server.listen()
+            overrides = {}
+            if late:
+                # The login item has the lock but is not listening when GUI
+                # first probes. Wait for packaging checks before binding.
+                launcher = directory/'launch'
+                launcher.write_text("""#!/bin/sh
+if [ "$1" = --build-info ]; then touch "$LOPPI_DATA_DIR/probed"; fi
+exec "$REAL_CORE" "$@"
+""")
+                launcher.chmod(0o700)
+                overrides.update(LOPPI_CORE_BIN=str(launcher), REAL_CORE=str(core))
+            else:
+                server.bind(str(directory / 'core.sock'))
+                server.listen()
             server.settimeout(.2)
             stopped = threading.Event()
             actions = []
             fake_build = build | {'built_at_epoch': build['built_at_epoch'] + (1 if permission == 'newer' else -1)}
 
             def serve():
+                if late:
+                    deadline = time.monotonic() + 4
+                    while not (directory/'probed').exists():
+                        assert time.monotonic() < deadline
+                        time.sleep(.01)
+                    time.sleep(.3)
+                    server.bind(str(directory / 'core.sock'))
+                    server.listen()
                 while not stopped.is_set():
                     try:
                         conn, _ = server.accept()
@@ -266,7 +287,7 @@ exec "$REAL_CORE" "$@"
             thread = threading.Thread(target=serve)
             thread.start()
             try:
-                result = drive(directory)
+                result = drive(directory, **overrides)
                 if permission == 'newer':
                     assert result.returncode != 0 and '更新' in result.stderr, result.stderr
                     assert 'handoff' not in actions and 'quit' not in actions
@@ -277,7 +298,7 @@ exec "$REAL_CORE" "$@"
                     assert info['normal_run'] == (permission in ['capture','normal'])
                     assert actions.count('handoff') == 1
                     assert drive(directory, 'quit').returncode == 0
-                print(f'PASS stable handoff {permission}', flush=True)
+                print(f'PASS stable handoff {permission} late={late}', flush=True)
             finally:
                 stopped.set()
                 thread.join(timeout=5)

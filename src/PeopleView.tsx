@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 import { core, type Person, userError, type VoiceSample } from "./api";
 import {
 	Button,
@@ -10,6 +17,7 @@ import {
 	Tabs,
 	TextInput,
 } from "./Controls";
+import { usePlaybackEpoch } from "./DesktopLifecycle";
 import { LoadBoundary, LoadingSkeleton } from "./LoadingState";
 import { PersonAvatar } from "./PersonAvatar";
 import { SamplePlayback, sampleParts } from "./sample-playback";
@@ -321,7 +329,11 @@ function PersonDetail({
 	const submitting = useRef(false);
 	const player = useRef<SamplePlayback | null>(null);
 	const nameInput = useRef<HTMLInputElement>(null);
-	useEffect(() => {
+	const playbackEpoch = usePlaybackEpoch();
+	useLayoutEffect(() => {
+		setPlaying(null);
+		setElapsed(0);
+		if (playbackEpoch === null) return;
 		const playback = new SamplePlayback(
 			(id, at) => {
 				setPlaying(id);
@@ -334,7 +346,7 @@ function PersonDetail({
 			playback.dispose();
 			player.current = null;
 		};
-	}, []);
+	}, [playbackEpoch]);
 	const load = useCallback(async () => {
 		const token = ++request.current;
 		setLoadError("");
@@ -543,7 +555,9 @@ function PersonDetail({
 													? "停止播放"
 													: "播放样例"
 										}
-										disabled={sample.audio_available === false}
+										disabled={
+											playbackEpoch === null || sample.audio_available === false
+										}
 										onClick={() => {
 											setError("");
 											if (active) player.current?.stop();

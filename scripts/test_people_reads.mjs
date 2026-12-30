@@ -37,6 +37,7 @@ registerHooks({
 const { default: React, act } = await import('react');
 const { createRoot } = await import('react-dom/client');
 const { mockIPC, clearMocks } = await import('@tauri-apps/api/mocks');
+const { emit } = await import('@tauri-apps/api/event');
 const { default: App } = await import('../src/App.tsx');
 const state = { revision: 1, enabled_intent: true, paused_intent: true, storage_paused: false, microphone_enabled: true, system_enabled: true, capture_state: 'paused', microphone_phase: 'idle', system_phase: 'idle', microphone_recording: false, system_recording: false };
 const intervals=new Map();
@@ -58,13 +59,35 @@ const samples=[
   {id:'current',person_id:'synthetic',source:'microphone',started_ms:day+5000,ended_ms:day+9000,revision:17,audio_available:false},
 ];
 const person=(name)=>({id:'synthetic',display_name:name,sample_count:samples.length,created_ms:0,revision:generation+1,enrollment_pending:false});
+// Real NativeAudio and both React players, synthetic chunks and native IPC.
+let epoch=0, lifecycleSequence=0, activeContext=0, nextContext=0, buffer=0;
+const output=[], chunks=[];
+const transition=phase=>emit('loppi-lifecycle',{phase,sequence:++lifecycleSequence,playback_epoch:epoch,message:''});
+const teardown=()=>{activeContext=0;epoch++;};
 mockIPC((command,args)=>{
+  if(command==='desktop_lifecycle')return {sequence:lifecycleSequence,phase:'running',playback_epoch:epoch,message:''};
+  if(command==='playback_output'){
+    const c=args.command;
+    output.push(c);
+    if(c.type==='open'){activeContext=++nextContext;return {context:activeContext};}
+    if(c.context!==activeContext)throw Error('playback_stale');
+    if(c.type==='resume')return {clock:0};
+    if(c.type==='load')return {buffer:++buffer,clock:0,duration:Number(c.wav),numberOfChannels:1,sampleRate:48000};
+    if(c.type==='schedule')return {when:c.when};
+    if(c.type==='close')activeContext=0;
+    return {};
+  }
   if (command==='onboarding_status')return {completed:true};
   if (command==='entry_snapshot')return {sequence:++sequence,state:{...state,cleanup_generation:generation},error:null,mode:'top',appearance:'sleeping',control:'resume',detail:null,notice:null};
   if (command==='privacy_status')return {microphone:1,screen_and_system_audio:1,tap_required:false,tap_ready:true};
   if (command==='login_item_status')return 1;
   if (command!=='core_request')return null;
   const type=args.request.type;
+  if(type==='playback_chunk'){
+    const {from_ms,to_ms}=args.request;
+    chunks.push(args.request);
+    return {type,has_audio:true,wav_base64:String((to_ms-from_ms)/1000),next_audio_ms:null};
+  }
   if(type==='voice_samples')return {type,samples:[...samples]};
   if(type==='remove_voice_sample'){
     submitted=args.request;
@@ -169,6 +192,22 @@ try {
   assert.equal(q('[aria-label="播放样例 1"]').disabled,false);
   assert.equal(q('[aria-label="播放样例 2"]').disabled,true);
   assert(!q('.people-page input[type=checkbox],.people-page [role=switch]'));
+  const sampleButton=()=>q('.sample-play-button');
+  const schedules=()=>output.filter(c=>c.type==='schedule');
+  await settle(()=>sampleButton().click());
+  assert(q('[aria-label="停止播放样例 1"]'));
+  assert.equal(schedules().length,1);
+  const sampleContext=activeContext;
+  // React can receive only the final phase after an update fails.
+  teardown();
+  await settle(async()=>{await transition('updating');await transition('running');});
+  assert(q('[aria-label="播放样例 1"]'));
+  assert.equal(schedules().length,1,'the voice sample cannot resume by itself');
+  assert(output.some(c=>c.type==='close'&&c.context===sampleContext));
+  await settle(()=>sampleButton().click());
+  assert(activeContext>sampleContext);
+  assert.equal(schedules().at(-1).context,activeContext);
+  await settle(()=>sampleButton().click());
   await settle(()=>q('[aria-label="删除样例 1"]').click());
   const confirmDelete=()=>[...document.querySelectorAll('dialog button')].find(el=>el.textContent==='确认删除');
   assert.match(q('dialog').textContent,/不再用于识别/);
@@ -207,6 +246,47 @@ try {
   const drawer=q('.detail-drawer'), list=q('.transcript-list'), note=q('.note-composer textarea');
   assert(drawer && note && list);
   await input(note,'unsaved');list.scrollTop=72;
+  const control=()=>q('.detail-drawer .play-button');
+  const slider=()=>q('[aria-label="定位录音"]');
+  const play=async()=>{
+    const count=schedules().length;
+    await settle(()=>control().click());
+    assert.equal(schedules().length,count+1,'manual playback must reach a working audio context');
+    assert.equal(control().getAttribute('aria-label'),'暂停播放');
+  };
+  await settle(()=>slider().dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true})));
+  assert.equal(Number(slider().value),day+1000);
+  await play();
+  // An ordinary reconnect does not tear down native audio.
+  const connectedContext=activeContext;
+  await settle(()=>transition('connecting'));
+  await settle(()=>transition('running'));
+  assert.equal(activeContext,connectedContext);
+  assert.equal(control().getAttribute('aria-label'),'暂停播放');
+  for(const phases of [['stopping','unconfirmed','continuing'],['updating'],[]]){
+    const oldContext=activeContext, scheduled=schedules().length;
+    teardown();
+    for(const phase of phases){
+      await settle(()=>transition(phase));
+      assert(control().disabled,'the retained drawer cannot issue playback during teardown');
+    }
+    // Empty phase list represents only the final running snapshot arriving.
+    await settle(()=>transition('running'));
+    assert(output.some(c=>c.type==='close'&&c.context===oldContext));
+    assert.equal(control().getAttribute('aria-label'),'播放录音');
+    assert.equal(q('.detail-drawer'),drawer);
+    assert.equal(q('.note-composer textarea').value,'unsaved');
+    const position=Number(slider().value);
+    assert(position>=day+1000,'the playhead must not rewind on native teardown');
+    assert.equal(schedules().length,scheduled,'recovery cannot auto-play');
+    assert.equal(activeContext,0,'a fresh native context is opened lazily');
+    await play();
+    assert(activeContext>oldContext);
+    assert.equal(chunks.at(-1).from_ms,position,'a manual restart preserves the playhead');
+    assert.equal(schedules().at(-1).context,activeContext);
+  }
+  await settle(()=>control().click());
+  console.log('PASS: retained drawer and voice sample reopen only on demand after native teardown, preserving note and position');
   generation++;await settle(focus);
   assert.equal(q('.detail-drawer'),drawer,'an unrelated cleanup must not remount the active drawer');
   assert.equal(q('.note-composer textarea').value,'unsaved');

@@ -143,6 +143,9 @@ fn open(app: tauri::AppHandle) -> Result<Output, String> {
 }
 fn execute(app: tauri::AppHandle, command: Command) -> Result<Value, String> {
     let mut output = storage().lock().map_err(|_| "playback_device")?;
+    if !command.is_cleanup() && !crate::lifecycle::playback_allowed(&app) {
+        return Err("playback_stale".into());
+    }
     if matches!(command, Command::Open) {
         *output = Some(open(app)?);
         return Ok(json!({"context":output.as_ref().unwrap().state.lock().unwrap().context}));

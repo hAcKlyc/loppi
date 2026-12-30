@@ -1,10 +1,18 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useState } from "react";
+import {
+	createContext,
+	type ReactNode,
+	useContext,
+	useEffect,
+	useState,
+} from "react";
 import { Button, Dialog } from "./Controls";
 
 type View = {
 	sequence: number;
+	observation_floor?: number | null;
+	playback_epoch?: number;
 	phase:
 		| "running"
 		| "connecting"
@@ -18,15 +26,35 @@ type View = {
 	message: string;
 };
 
-export function DesktopLifecycle() {
-	const [view, setView] = useState<View>();
-	const [error, setError] = useState("");
+const current: View = { phase: "running", sequence: -1, message: "" };
+const Lifecycle = createContext(current);
+
+export function useDesktopLifecycle() {
+	return useContext(Lifecycle);
+}
+
+export function useReadsSuspended() {
+	const { phase } = useDesktopLifecycle();
+	return (
+		phase !== "running" && phase !== "connecting" && phase !== "disconnected"
+	);
+}
+
+// The native context is destroyed during exit/update even if the UI sees
+// only the final running phase. A plain reconnect keeps the existing player.
+export function usePlaybackEpoch() {
+	const { playback_epoch = 0 } = useDesktopLifecycle();
+	return useReadsSuspended() ? null : playback_epoch;
+}
+
+export function DesktopLifecycle({ children }: { children?: ReactNode }) {
+	const [view, setView] = useState<View>(current);
 	useEffect(() => {
 		if (!isTauri()) return;
 		let live = true;
 		const accept = (next: View) => {
-			if (live)
-				setView((old) => (old && old.sequence >= next.sequence ? old : next));
+			if (live && next?.phase)
+				setView((old) => (old.sequence >= next.sequence ? old : next));
 		};
 		const ready = listen<View>("loppi-lifecycle", (e) => accept(e.payload));
 		void ready
@@ -38,28 +66,37 @@ export function DesktopLifecycle() {
 			void ready.then((stop) => stop()).catch(() => {});
 		};
 	}, []);
+	return (
+		<Lifecycle.Provider value={view}>
+			{children}
+			<Notice view={view} />
+		</Lifecycle.Provider>
+	);
+}
+
+function Notice({ view }: { view: View }) {
+	const [error, setError] = useState("");
 	function act(action: string) {
 		setError("");
-		void invoke("lifecycle_action", { action }).catch((e) =>
-			setError(String(e)),
+		void invoke("lifecycle_action", { action }).catch(() =>
+			setError("操作未完成，请稍后再试"),
 		);
 	}
-	if (!view || ["running", "finished", "updating"].includes(view.phase))
+	// An initial handshake is normal. Only an actual failure warrants a notice.
+	if (["running", "connecting", "finished", "updating"].includes(view.phase))
 		return null;
-	if (view.phase === "connecting" || view.phase === "disconnected") {
+	if (view.phase === "disconnected") {
 		return (
 			<aside className="connection-status" aria-live="polite">
 				<span>
-					{view.phase === "connecting"
-						? "正在连接后台…"
-						: view.message || "后台连接已断开"}
+					{error ||
+						(view.message.includes("版本")
+							? "后台版本不匹配，请打开已安装的最新版本"
+							: "后台暂时离线，正在尝试恢复")}
 				</span>
-				{view.phase === "disconnected" && (
-					<Button tone="secondary" onClick={() => act("retry")}>
-						重新连接
-					</Button>
-				)}
-				{error && <span>{error}</span>}
+				<Button tone="secondary" onClick={() => act("retry")}>
+					重新连接
+				</Button>
 			</aside>
 		);
 	}

@@ -333,7 +333,8 @@
         : scene === 'recording' ? result.recording
         : scene === 'empty' ? !!result.empty
         : scene === 'error' ? result.errors.length > 0
-        : ['offline','balance','blocked'].includes(scene) ? result.cards === 1 && document.querySelector('.event-card').textContent.includes('周三前确认交付日期。')
+        : ['raw','offline','balance','blocked'].includes(scene) ? result.cards === 0 && !!result.empty && !!document.querySelector('.day-map-event.raw')
+        : ['mixed','retained','late'].includes(scene) ? result.cards === 1
         : result.cards === 3;
       evidence.dataset.ready = String(result.ready);
       evidence.dataset.scene = scene;

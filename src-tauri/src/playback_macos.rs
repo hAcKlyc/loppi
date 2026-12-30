@@ -24,13 +24,19 @@ extern "C" fn ended(context: u64, buffer: u64, epoch: u64, status: i32) {
 }
 pub async fn playback_output(app: tauri::AppHandle, command: Command) -> Result<Value, String> {
     let _ = HOST.set(app.clone());
+    let cleanup = command.is_cleanup();
     let bytes = serde_json::to_vec(&command).map_err(|_| "playback_invalid_command")?;
     if bytes.len() > 1_600_000 {
         return Err("playback_buffer_limit".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let host = app.clone();
         app.run_on_main_thread(move || {
+            if !cleanup && !crate::lifecycle::playback_allowed(&host) {
+                let _ = sender.send(Err("playback_stale".into()));
+                return;
+            }
             let result = unsafe {
                 let pointer = loppi_output_command(bytes.as_ptr(), bytes.len(), ended);
                 if pointer.is_null() {

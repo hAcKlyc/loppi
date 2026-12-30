@@ -12,6 +12,7 @@ mod entry;
 mod lifecycle;
 mod onboarding;
 mod playback_output;
+mod startup;
 mod updater;
 use entry::{EntryRuntime, entry_action, entry_focus, entry_layout, entry_mode, entry_snapshot};
 use std::sync::{Arc, Mutex};
@@ -347,18 +348,6 @@ fn build_info() -> loppi_protocol::BuildInfo {
 }
 
 #[tauri::command]
-fn gui_ready() -> Result<(), String> {
-    let mut event =
-        loppi_protocol::LogEvent::simple("gui", loppi_protocol::LogLevel::Info, "opened");
-    event.build = Some(loppi_protocol::build_info("gui"));
-    loppi_protocol::send_from(
-        loppi_protocol::ClientKind::Gui,
-        loppi_protocol::Request::Log { event },
-    )?;
-    Ok(())
-}
-
-#[tauri::command]
 fn show_main(app: tauri::AppHandle) -> Result<(), String> {
     let window = app
         .get_webview_window("main")
@@ -614,6 +603,7 @@ fn require_real_device() -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let boot = std::time::Instant::now();
     #[cfg(windows)]
     if let Err(error) = windows_host::initialize() {
         show_exit_error(&error, true);
@@ -639,7 +629,8 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updater::Updates::default())
         .manage(lifecycle::Coordinator::default())
-        .setup(|app| {
+        .setup(move |app| {
+            startup::init(boot);
             #[cfg(target_os = "windows")]
             if let Some(main) = app.get_webview_window("main") {
                 windows_host::style_main_window(&main).map_err(std::io::Error::other)?;
@@ -716,7 +707,7 @@ pub fn run() {
             legacy_audio_storage,
             open_local_diagnostics,
             cleanup_request,
-            gui_ready,
+            startup::startup_trace,
             show_main,
             login_item_status,
             register_login_item,
@@ -743,9 +734,14 @@ pub fn run() {
             // User quits go through the cancellable lifecycle first.
             // This fallback is idempotent and never starts a missing Core.
             tauri::RunEvent::Exit => {
+                loppi_protocol::freeze_gui_requests();
                 playback_output::shutdown();
                 app.state::<Arc<EntryRuntime>>().stop();
-                if let Err(error) = loppi_protocol::quit_gui_core() {
+                // Confirmed exits already drained the old owner. A late probe
+                // could terminate a fresh owner started independently since then.
+                if !lifecycle::finished(app)
+                    && let Err(error) = loppi_protocol::quit_gui_core()
+                {
                     eprintln!("loppi native exit incomplete: {error}");
                     show_exit_error(&error, true);
                 }

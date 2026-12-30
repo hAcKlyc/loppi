@@ -537,6 +537,10 @@ pub fn task_views(
             "SELECT id,target_kind,target_id,source,started_ms,ended_ms,
         CASE WHEN state='complete' AND provider='asr'
           AND NOT EXISTS(SELECT 1 FROM precise_segments p WHERE p.task_id=cloud_tasks.id)
+          THEN 'no_transcript'
+          WHEN state='superseded' AND provider='llm' AND target_kind='candidate'
+            AND EXISTS(SELECT 1 FROM candidate_windows c WHERE c.id=cloud_tasks.target_id
+              AND c.input_hash=cloud_tasks.target_version AND c.state='complete' AND c.error_code='no_coarse_text')
           THEN 'no_transcript' ELSE state END,error_code,manual,
         (SELECT source_mask FROM event_reorganization_requests r WHERE target_kind='reorganization' AND r.id=cloud_tasks.target_id)
         FROM cloud_tasks WHERE provider=?1 AND coalesce(error_code,'')!='data_cleared'
@@ -825,6 +829,77 @@ fn fit_local_pending(db: &Connection, start: i64, end: i64, now: i64) -> Result<
     .map_err(|e| e.to_string())
 }
 
+// VAD-only spans remain valid timing evidence inside a conversation, but
+// there is nothing to fit when the entire window has no words. Include
+// crossing observations, as llm_input does. Keep long legacy segments in
+// the probe without scanning the whole history for each short fragment.
+fn has_fit_text(db: &Connection, start: i64, end: i64, mask: i64) -> Result<bool, String> {
+    let mut stmt = db
+        .prepare_cached(&format!(
+            "SELECT text FROM coarse_segments INDEXED BY coarse_segments_time
+             WHERE started_ms>=?1-{CALENDAR_SHORT_INTERVAL_MS} AND started_ms<?2 AND ended_ms>?1
+               AND source IN (CASE WHEN ?3&1!=0 THEN 'microphone' END, CASE WHEN ?3&2!=0 THEN 'system' END)
+             UNION ALL
+             SELECT text FROM coarse_segments INDEXED BY coarse_segments_calendar_long
+             WHERE ended_ms-started_ms>{CALENDAR_SHORT_INTERVAL_MS} AND ended_ms>?1
+               AND started_ms<?1-{CALENDAR_SHORT_INTERVAL_MS}
+               AND source IN (CASE WHEN ?3&1!=0 THEN 'microphone' END, CASE WHEN ?3&2!=0 THEN 'system' END)"
+        ))
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt
+        .query(params![start, end, mask])
+        .map_err(|e| e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let text: String = row.get(0).map_err(|e| e.to_string())?;
+        if !text.trim().is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// Caller has already waited for local analysis. Settle only automatic,
+// unlinked windows, never a manual or in-flight task. The same input stays
+// settled; late coarse text changes the evidence hash and reopens it.
+fn settle_empty_fit(
+    tx: &Transaction<'_>,
+    id: &str,
+    version: &str,
+    start: i64,
+    end: i64,
+    now: i64,
+) -> Result<bool, String> {
+    if has_fit_text(tx, start, end, 3)? {
+        return Ok(false);
+    }
+    // Record why this version was settled on the candidate, so the task
+    // list can explain the skip without overwriting its last failure.
+    let closed = tx
+        .execute(
+            "UPDATE candidate_windows SET state='complete',error_code='no_coarse_text'
+         WHERE id=?1 AND input_hash=?2 AND started_ms=?3 AND ended_ms=?4 AND state='pending'
+           AND NOT EXISTS(SELECT 1 FROM event_candidate_links WHERE candidate_id=?1)
+           AND NOT EXISTS(SELECT 1 FROM cloud_tasks WHERE provider='llm' AND target_kind='candidate'
+             AND target_id=?1 AND target_version=?2 AND state!='superseded'
+             AND (manual!=0 OR state!='pending'))",
+            params![id, version, start, end],
+        )
+        .map_err(|e| e.to_string())?;
+    if closed == 0 {
+        return Ok(false);
+    }
+    // Older installations can already have a pending (possibly paid) retry.
+    // Leave attempt counters, usage receipts, audio and local evidence intact.
+    tx.execute(
+        "UPDATE cloud_tasks SET state='superseded',updated_ms=?3
+         WHERE provider='llm' AND target_kind='candidate' AND target_id=?1 AND target_version=?2
+         AND manual=0 AND state='pending'",
+        params![id, version, now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 pub fn refresh_candidates_in(tx: &Transaction<'_>, now: i64, force: bool) -> Result<usize, String> {
     // Once local work finishes, rebuild any tombstoned deferred window from
     // current evidence in this transaction. Surviving input may form a wider
@@ -954,6 +1029,16 @@ pub fn refresh_candidates_in(tx: &Transaction<'_>, now: i64, force: bool) -> Res
                 .map_err(|e| e.to_string())?;
             }
             let (_, state, error) = current.as_ref().unwrap();
+            if queued && state == "pending" && ready && !force {
+                settle_empty_fit(
+                    tx,
+                    &candidate.id,
+                    &candidate.hash,
+                    candidate.start,
+                    candidate.end,
+                    now,
+                )?;
+            }
             if queued
                 || (error.as_deref() != Some("data_cleared") && (!ready || state != "pending"))
             {
@@ -977,7 +1062,17 @@ pub fn refresh_candidates_in(tx: &Transaction<'_>, now: i64, force: bool) -> Res
         .map_err(|error| error.to_string())?;
         // Keep the pending candidate as the chronological predecessor, but
         // coalesce local progress before creating a paid inference task.
-        if !ready {
+        if !ready
+            || (!force
+                && settle_empty_fit(
+                    tx,
+                    &candidate.id,
+                    &candidate.hash,
+                    candidate.start,
+                    candidate.end,
+                    now,
+                )?)
+        {
             continue;
         }
         // A previous cleanup may have hit another source in this window.
@@ -2221,27 +2316,51 @@ fn retained_audio(db: &Connection, start: i64, end: i64, mask: i64) -> Result<bo
         .map_err(|error| error.to_string())
 }
 
+fn material_state(
+    db: &Connection,
+    start: i64,
+    end: i64,
+    mask: i64,
+    has_audio: bool,
+) -> Result<&'static str, String> {
+    // A window can span many disjoint VAD hits and both sources. A retry
+    // belongs to its input text, not to every piece of audio it overlaps.
+    if !has_fit_text(db, start, end, mask)? {
+        return Ok(if has_audio {
+            "raw_audio"
+        } else {
+            "moment_only"
+        });
+    }
+    let mut stmt = db
+        .prepare_cached(
+            "SELECT state,error_code,max(started_ms,?1),min(ended_ms,?2) FROM candidate_windows
+         WHERE started_ms < ?2 AND ended_ms > ?1 AND error_code IS NOT 'data_cleared'
+         ORDER BY CASE WHEN state='failed' OR (state='pending' AND error_code IS NOT NULL)
+           THEN 0 ELSE 1 END, ended_ms DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![start, end], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get(2)?,
+                row.get(3)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let (state, error, a, b) = row.map_err(|e| e.to_string())?;
+        if (a, b) == (start, end) || has_fit_text(db, a, b, mask)? {
+            return Ok(candidate_status(&state, error.as_deref()));
+        }
+    }
+    Ok("unorganized")
+}
+
 fn unorganized(db: &Connection, start: i64, end: i64, mask: i64) -> Result<TimelineItem, String> {
     let has_audio = retained_audio(db, start, end, mask)?;
-    let has_sound: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM audio_blocks WHERE speech_active=1 AND retention_decision!='all_data'
-         AND started_ms<?2 AND ended_ms>?1 AND
-         source IN (CASE WHEN ?3&1!=0 THEN 'microphone' END, CASE WHEN ?3&2!=0 THEN 'system' END)
-         UNION ALL SELECT 1 FROM coarse_segments WHERE started_ms<?2 AND ended_ms>?1 AND
-         source IN (CASE WHEN ?3&1!=0 THEN 'microphone' END, CASE WHEN ?3&2!=0 THEN 'system' END))",
-        params![start,end,mask], |row| row.get(0),
-    ).map_err(|error| error.to_string())?;
-    let status: Option<(String, Option<String>)> = db
-        .query_row(
-            "SELECT state,error_code FROM candidate_windows
-        WHERE started_ms < ?2 AND ended_ms > ?1 AND error_code IS NOT 'data_cleared'
-        ORDER BY CASE WHEN state='failed' OR (state='pending' AND error_code IS NOT NULL)
-          THEN 0 ELSE 1 END, ended_ms DESC LIMIT 1",
-            params![start, end],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
     let manual_asr = db
         .query_row(
             "SELECT CASE WHEN state='complete'
@@ -2280,18 +2399,7 @@ fn unorganized(db: &Connection, start: i64, end: i64, mask: i64) -> Result<Timel
         audio_coverage: audio_coverage(db, start, end, mask)?,
         has_moments: false,
         has_audio: Some(has_audio),
-        processing_state: if !has_sound {
-            if has_audio {
-                "raw_audio"
-            } else {
-                "moment_only"
-            }
-        } else {
-            status.as_ref().map_or("unorganized", |(state, error)| {
-                candidate_status(state, error.as_deref())
-            })
-        }
-        .to_owned(),
+        processing_state: material_state(db, start, end, mask, has_audio)?.to_owned(),
         manual_asr_state: manual_asr.as_ref().map(|task| task.0.clone()),
         manual_asr_started_ms: manual_asr.as_ref().map(|task| task.1),
         manual_asr_ended_ms: manual_asr.as_ref().map(|task| task.2),
@@ -3072,6 +3180,15 @@ pub fn take_task_fair(
     else {
         return Ok(None);
     };
+    // A pre-upgrade retry can predate the rolling candidate scan. Recheck
+    // its current input at claim time, before reserving a paid attempt.
+    if provider == CloudProvider::Llm
+        && kind == "candidate"
+        && settle_empty_fit(&tx, &target, &version, start, end, now)?
+    {
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok(None);
+    }
     // ASR's durable request ID is the logical task ID, recorded before any
     // network submission. A restart always queries this ID first.
     let next_state = if provider == CloudProvider::Asr {
@@ -3254,14 +3371,20 @@ pub fn retry_task_in(tx: &Transaction<'_>, id: Uuid, now: i64) -> Result<(), Str
     } else {
         None
     };
+    // An explicit retry of an old, wordless fit is a manual request.
+    // Do not change the normal predecessor/priority rules for other work.
+    let manual_fit = task.provider == CloudProvider::Llm
+        && task.target_kind == "candidate"
+        && !has_fit_text(tx, task.start, task.end, 3)?;
     let count=tx.execute("UPDATE cloud_tasks SET state=CASE WHEN provider='asr' THEN 'submitted' ELSE 'pending' END,
         next_attempt_ms=?2,error_code=NULL,updated_ms=?2,attempts=0,retry_failures=0,
         possible_charges=0,active_request=NULL,
+        manual=CASE WHEN ?4 THEN 1 ELSE manual END,
         remote_id=coalesce(?3,remote_id),
         submit_attempts=CASE WHEN ?3 IS NOT NULL THEN 0 ELSE submit_attempts END
         WHERE id=?1 AND (state='failed' OR (state='complete' AND provider='asr' AND
           NOT EXISTS(SELECT 1 FROM precise_segments p WHERE p.task_id=cloud_tasks.id)))",
-        params![id.to_string(),now,new_remote]).map_err(|e|e.to_string())?;
+        params![id.to_string(),now,new_remote,manual_fit]).map_err(|e|e.to_string())?;
     if count != 1 {
         return Err("task is not retryable".to_owned());
     }
@@ -7743,6 +7866,194 @@ mod tests {
             && item.ended_ms == 10_000
             && item.sources == EventSources::Microphone
             && item.recording_sources == vec![AudioSource::Microphone]));
+    }
+
+    #[test]
+    fn empty_fit_keeps_audio_and_reopens_only_for_late_text() {
+        let mut db = db();
+        let hour = 3_600_000;
+        for i in 0..232 {
+            media(&db, &format!("vad-{i}"), i * 60_000, i * 60_000 + 5_000);
+        }
+        db.execute("UPDATE audio_blocks SET speech_active=1", [])
+            .unwrap();
+        coarse(&db, "blank", 1_000, 3_000, "　\t ");
+        for now in [6 * hour, 7 * hour] {
+            assert_eq!(refresh_candidates(&mut db, now, false).unwrap(), 0);
+        }
+        let items = timeline(&db, 0, 6 * hour).unwrap();
+        assert_eq!(items.len(), 232, "the day map retains every playable span");
+        assert!(
+            items
+                .iter()
+                .all(|i| i.has_audio == Some(true) && i.processing_state == "raw_audio")
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM cloud_tasks", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM candidate_windows WHERE state!='complete'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM named_events", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        // The oldest window is outside the rolling lookback. Real coarse
+        // publication rewinds the cursor when its text arrives.
+        let tx = db.transaction().unwrap();
+        coarse(&tx, "late", 1_000, 4_000, "迟到的正文");
+        note_analysis(&tx, "vad-0").unwrap();
+        tx.commit().unwrap();
+        assert_eq!(refresh_candidates(&mut db, 7 * hour + 1, false).unwrap(), 1);
+        assert_eq!(refresh_candidates(&mut db, 7 * hour + 2, false).unwrap(), 0);
+    }
+
+    #[test]
+    fn empty_fit_waits_for_local_evidence_without_blocking_the_next_window() {
+        let mut db = db();
+        media(&db, "vad", 1_000, 6_000);
+        db.execute("UPDATE audio_blocks SET speech_active=1", [])
+            .unwrap();
+        db.execute("INSERT INTO coarse_jobs(id,block_id,session_id,source,start_sample,end_sample,started_ms,ended_ms,state)
+            VALUES('rough','vad','session','microphone',0,16000,1000,6000,'pending')",[]).unwrap();
+        coarse(&db, "next", 1_010_000, 1_012_000, "后面的工作");
+        set_configured(&db, CloudProvider::Llm, "deepseek-flash").unwrap();
+        assert_eq!(refresh_candidates(&mut db, 2_000_000, false).unwrap(), 1);
+        assert!(
+            take_task(&mut db, CloudProvider::Llm, 2_000_000)
+                .unwrap()
+                .is_none()
+        );
+        db.execute("UPDATE coarse_jobs SET state='complete'", [])
+            .unwrap();
+        assert_eq!(refresh_candidates(&mut db, 2_000_001, false).unwrap(), 0);
+        let next = take_task(&mut db, CloudProvider::Llm, 2_000_001)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.start, 1_010_000);
+    }
+
+    #[test]
+    fn fit_retry_only_marks_the_overlapping_transcript_and_source() {
+        let mut db = db();
+        media(&db, "vad", 1_000, 2_000);
+        db.execute("UPDATE audio_blocks SET speech_active=1", [])
+            .unwrap();
+        coarse(&db, "discussion", 7_000, 9_000, "讨论");
+        set_configured(&db, CloudProvider::Llm, "deepseek-flash").unwrap();
+        assert_eq!(refresh_candidates(&mut db, 1_000_000, false).unwrap(), 1);
+        let task = take_task(&mut db, CloudProvider::Llm, 1_000_000)
+            .unwrap()
+            .unwrap();
+        let input: serde_json::Value =
+            serde_json::from_str(&llm_input(&db, &task).unwrap()).unwrap();
+        assert!(input["observations"][0]["text"].is_null());
+        assert_eq!(input["observations"][1]["text"], "讨论");
+        task_failed(&db, &task, "provider_transport", 1_000_001).unwrap();
+        let items = timeline(&db, 0, 20_000).unwrap();
+        assert_eq!(items[0].processing_state, "fit_retrying");
+        assert_eq!(items[1].processing_state, "raw_audio");
+        assert!(items[1].preview.is_none());
+        // Another source has text elsewhere in a longer continuous span.
+        media(&db, "system", 0, 20_000);
+        db.execute(
+            "UPDATE audio_blocks SET source='system' WHERE id='system'",
+            [],
+        )
+        .unwrap();
+        db.execute("INSERT INTO coarse_segments VALUES(?1,'block','session','system',11000,12000,'其它文字','test')", [Uuid::new_v4().to_string()]).unwrap();
+        assert_eq!(
+            unorganized(&db, 0, 20_000, 2).unwrap().processing_state,
+            "unorganized"
+        );
+        assert_eq!(
+            unorganized(&db, 0, 20_000, 1).unwrap().processing_state,
+            "fit_retrying"
+        );
+    }
+
+    #[test]
+    fn empty_fit_supersedes_only_automatic_pending_retries_and_keeps_receipts() {
+        for mode in ["recent", "older", "manual", "retry", "linked"] {
+            let mut db = db();
+            media(&db, "vad", 1_000, 6_000);
+            db.execute("UPDATE audio_blocks SET speech_active=1", [])
+                .unwrap();
+            set_configured(&db, CloudProvider::Llm, "deepseek-flash").unwrap();
+            // Seed a pre-upgrade candidate with a prior paid attempt.
+            assert_eq!(refresh_candidates(&mut db, 1_000_000, true).unwrap(), 1);
+            let task = take_task(&mut db, CloudProvider::Llm, 1_000_000)
+                .unwrap()
+                .unwrap();
+            db.execute(
+                "UPDATE cloud_tasks SET possible_charges=1,manual=?1",
+                [mode == "manual"],
+            )
+            .unwrap();
+            if mode == "linked" {
+                let id = create_event(
+                    &mut db,
+                    1_000,
+                    6_000,
+                    "人工事件",
+                    EventSources::Microphone,
+                    1_000_001,
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO event_candidate_links VALUES(?1,0,?2)",
+                    params![task.target_id, id.to_string()],
+                )
+                .unwrap();
+            }
+            if mode == "retry" {
+                task_failed(&db, &task, "provider_http_403", 1_000_002).unwrap();
+                retry_task(&db, task.id, 1_000_003).unwrap();
+            } else {
+                task_failed(&db, &task, "provider_transport", 1_000_002).unwrap();
+            }
+            recover_tasks(&mut db, 1_000_003).unwrap();
+            if mode != "older" {
+                refresh_candidates(&mut db, 1_000_004, false).unwrap();
+            }
+            let claimed = take_task(&mut db, CloudProvider::Llm, 10_000_000).unwrap();
+            if matches!(mode, "manual" | "retry" | "linked") {
+                assert_eq!(claimed.unwrap().id, task.id);
+                continue;
+            }
+            assert!(claimed.is_none());
+            assert!(!task_current(&db, &task).unwrap());
+            let history = task_views(&db, CloudProvider::Llm, 10).unwrap();
+            assert_eq!(history[0].state, "no_transcript");
+            assert_eq!(history[0].error_code.as_deref(), Some("provider_transport"));
+            assert_eq!(
+                db.query_row(
+                    "SELECT possible_charges FROM cloud_tasks WHERE state='superseded'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                1
+            );
+            assert_eq!(
+                db.query_row("SELECT state FROM candidate_windows", [], |r| r
+                    .get::<_, String>(0))
+                    .unwrap(),
+                "complete"
+            );
+            assert!(retained_audio(&db, 1_000, 6_000, 1).unwrap());
+        }
     }
 
     #[test]

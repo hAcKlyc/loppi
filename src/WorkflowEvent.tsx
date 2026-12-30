@@ -3,6 +3,7 @@ import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { core, type TimelineItem } from "./api";
 import { Button, ChoiceInput, Modal } from "./Controls";
+import { useReadsSuspended } from "./DesktopLifecycle";
 import {
 	inputLabel,
 	type ManualWorkflowInput,
@@ -583,9 +584,10 @@ function useWorkflowOutput(
 		null,
 	);
 	const [readError, setReadError] = useState("");
+	const suspended = useReadsSuspended();
 	// biome-ignore lint/correctness/useExhaustiveDependencies: Reload restarts polling after a retry.
 	useEffect(() => {
-		if (!runId) return;
+		if (!runId || suspended) return;
 		let live = true;
 		let cursor: string | undefined;
 		let body = "";
@@ -647,7 +649,7 @@ function useWorkflowOutput(
 			live = false;
 			window.clearTimeout(timer);
 		};
-	}, [eventId, runId, reload, onUpdate]);
+	}, [eventId, runId, reload, onUpdate, suspended]);
 	return { view: view?.run.run_id === runId ? view : null, error: readError };
 }
 

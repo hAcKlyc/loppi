@@ -17,7 +17,6 @@ import {
 	isEventStale,
 	type Moment,
 	type ReviewItem,
-	type ServiceState,
 	type Sources,
 	type TimeGap,
 	type TimelineItem,
@@ -38,6 +37,11 @@ import {
 } from "./Controls";
 import type { CaptureTarget } from "./capture-status";
 import { QueueIntents } from "./cloud-queue";
+import {
+	DesktopLifecycle,
+	useDesktopLifecycle,
+	useReadsSuspended,
+} from "./DesktopLifecycle";
 import { DetailDrawer } from "./DetailDrawer";
 import { DraftDialogs, useDraftControls } from "./DraftControls";
 import {
@@ -56,6 +60,7 @@ import {
 import { type EntrySnapshot, getEntrySnapshot } from "./entry-api";
 import { PeopleView } from "./PeopleView";
 import { desktopPlatform } from "./platform";
+import { useStartupTrace } from "./startup-trace";
 import type { DetailHit } from "./TimelineSearch";
 import { TimelineView } from "./TimelineView";
 import { adjacentRecordedDay, monthBoundaries } from "./timeline-view";
@@ -93,6 +98,28 @@ function errorText(error: unknown): string {
 }
 
 function App() {
+	return (
+		<DesktopLifecycle>
+			<Workspace />
+		</DesktopLifecycle>
+	);
+}
+
+const retryDelays = [250, 500, 750, 1000];
+const transientRead = /^(core_transport|query_timeout|read_busy|db_locked):/;
+
+function withoutLiveSources(items: TimelineItem[]) {
+	if (!items.some((item) => item.recording_sources?.length)) return items;
+	return items.map((item) =>
+		item.recording_sources?.length ? { ...item, recording_sources: [] } : item,
+	);
+}
+
+function Workspace() {
+	const lifecycle = useDesktopLifecycle();
+	const suspended = useReadsSuspended();
+	const connecting =
+		lifecycle.phase === "connecting" || lifecycle.phase === "disconnected";
 	const update = useAppUpdate();
 	const draftControl = useDraftControls();
 	const [returnPoint, setReturnPoint] = useState<ReturnPoint>();
@@ -147,9 +174,32 @@ function App() {
 	const [loading, setLoading] = useState(true);
 	const [timelineReady, setTimelineReady] = useState(false);
 	const [timelineError, setTimelineError] = useState("");
+	const [retryRead, setRetryRead] = useState<{
+		request: number;
+		attempt: number;
+	} | null>(null);
+	const onTimeline = page === "timeline" && !suspended;
+	const trace = useStartupTrace(
+		setupCompleted !== null,
+		onTimeline && timelineReady && !timelineError,
+	);
 	const [statusError, setStatusError] = useState("");
-	const [snapshot, setSnapshot] = useState<EntrySnapshot | null>(null);
+	const [observedSnapshot, setSnapshot] = useState<EntrySnapshot | null>(null);
+	// A cached projection can be delivered before the corresponding lifecycle
+	// event. Filter it during render, including batched disconnect/reconnects.
+	const snapshot =
+		observedSnapshot &&
+		observedSnapshot.sequence > (lifecycle.observation_floor ?? -1)
+			? observedSnapshot
+			: null;
 	const state = snapshot?.state ?? null;
+	const captureSnapshot =
+		suspended ||
+		connecting ||
+		statusError ||
+		(!snapshot?.state && !snapshot?.error)
+			? null
+			: snapshot;
 	const [privacy, setPrivacy] = useState<PrivacyStatus | null>(null);
 	const [loginStatus, setLoginStatus] = useState<number | null>(null);
 	const [queues, setQueues] = useState<CloudQueue[]>([]);
@@ -200,7 +250,8 @@ function App() {
 	} | null>(null);
 	const selected = selection?.item ?? null;
 	const directory = usePeople(
-		(page === "people" && libraryActive) || (!!selected && pickerActive),
+		!suspended &&
+			((page === "people" && libraryActive) || (!!selected && pickerActive)),
 		cleanupKey,
 		models?.speaker_phase,
 	);
@@ -218,7 +269,6 @@ function App() {
 	const [sources, setSources] = useState<Sources>("both");
 	const [dialogError, setDialogError] = useState("");
 	const [toast, setToast] = useState<string | null>(null);
-	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState(false);
 	const [commentOpen, setCommentOpen] = useState(false);
 	const [dataAction, setDataAction] = useState<DataAction | null>(null);
@@ -228,6 +278,12 @@ function App() {
 	const timelineRequest = useRef(0);
 	const selectedDay = useRef(dayBounds(date)[0]);
 	const initialDatePending = useRef(true);
+	useEffect(() => {
+		initialDatePending.current = true;
+		return () => {
+			initialDatePending.current = false;
+		};
+	}, []);
 	const manualSelection = useRef<string | null>(null);
 
 	const message = useCallback((text: string) => {
@@ -238,31 +294,53 @@ function App() {
 		);
 	}, []);
 
+	const acceptedSequence = useRef(-1);
+	const observationFloor = useRef(-1);
+	const previousLifecycle = useRef(lifecycle);
+	useLayoutEffect(() => {
+		const previous = previousLifecycle.current;
+		previousLifecycle.current = lifecycle;
+		// Older hosts may omit the floor. Never discard the first observation
+		// just because the initial lifecycle read completed after it.
+		const invalidating =
+			previous.sequence >= 0 &&
+			previous.phase === "running" &&
+			lifecycle.phase !== "running";
+		const floor =
+			lifecycle.observation_floor ??
+			(invalidating ? acceptedSequence.current : -1);
+		if (floor <= observationFloor.current) return;
+		observationFloor.current = floor;
+		setSnapshot((old) => (old && old.sequence > floor ? old : null));
+		setStatusError("");
+		setItems(withoutLiveSources);
+	}, [lifecycle]);
 	const acceptSnapshot = useCallback((next: EntrySnapshot) => {
-		setSnapshot((current) =>
-			!current || next.sequence >= current.sequence ? next : current,
-		);
+		if (
+			!next ||
+			next.sequence <= observationFloor.current ||
+			next.sequence < acceptedSequence.current
+		)
+			return;
+		acceptedSequence.current = next.sequence;
+		setSnapshot(next);
+		setStatusError("");
 	}, []);
 	const refreshStatus = useCallback(async () => {
+		if (suspended) return;
+		const observed = acceptedSequence.current;
+		const floor = observationFloor.current;
 		try {
-			if (isTauri()) {
-				acceptSnapshot(await getEntrySnapshot(true));
-			} else {
-				await core<{
-					type: "status";
-					id: string;
-					state: ServiceState;
-				}>({ type: "status" });
-			}
-			setStatusError("");
-			setError(null);
-		} catch (cause) {
-			setError(errorText(cause));
-			setStatusError(errorText(cause));
-			// A local bridge failure is not a new host observation. Preserve the
-			// shared snapshot so main and entry cannot invent different states.
+			acceptSnapshot(await getEntrySnapshot(true));
+		} catch {
+			// A late bridge rejection must not supersede a newer host observation.
+			if (
+				observed === acceptedSequence.current &&
+				floor === observationFloor.current
+			)
+				setStatusError("暂时无法核对记录状态");
 		}
-	}, [acceptSnapshot]);
+	}, [acceptSnapshot, suspended]);
 
 	const selectDate = useCallback((next: Date) => {
 		initialDatePending.current = false;
@@ -289,6 +367,7 @@ function App() {
 		setLoading(true);
 		setTimelineReady(false);
 		setTimelineError("");
+		setRetryRead(null);
 		setDate(next);
 	}, []);
 
@@ -325,10 +404,11 @@ function App() {
 		setSelection({ item: point.item, initialAt: point.at, restore: point });
 	};
 	const readTimeline = useCallback(
-		async (showLoading = false) => {
+		async (showLoading = false, attempt = 0) => {
 			// An old focus/poll callback must not claim a newer navigation request.
 			if (dayBounds(date)[0] !== selectedDay.current) return;
 			const request = ++timelineRequest.current;
+			const floor = observationFloor.current;
 			if (showLoading) {
 				setTimelineError("");
 				setLoading(true);
@@ -336,29 +416,26 @@ function App() {
 			let timelineLoaded = false;
 			try {
 				const [from_ms, to_ms] = dayBounds(date);
-				const calendar = core<{
-					type: "calendar_days";
-					id: string;
-					days: number[];
-				}>({ type: "calendar_days", boundaries: monthBoundaries(date) }).catch(
-					() => null,
-				);
-				const adjacent = core<{
-					type: "calendar_adjacent";
-					id: string;
-					newer_ms: number | null;
-					older_ms: number | null;
-				}>({ type: "calendar_adjacent", from_ms, to_ms }).catch(() => null);
+				trace(attempt ? "timeline_retry" : "timeline_request");
 				const response = await core<{
 					type: "timeline";
 					id: string;
 					items: TimelineItem[];
 					gaps: TimeGap[];
 				}>({ type: "timeline", from_ms, to_ms });
-				if (request !== timelineRequest.current) return;
+				if (request !== timelineRequest.current) {
+					trace("timeline_stale");
+					return;
+				}
 				timelineLoaded = true;
+				setRetryRead(null);
 				setTimelineError("");
-				setItems(response.items);
+				setItems(
+					floor === observationFloor.current
+						? response.items
+						: withoutLiveSources(response.items),
+				);
+				if (response.items.length) initialDatePending.current = false;
 				setTimelineReady(
 					response.items.length > 0 || !initialDatePending.current,
 				);
@@ -418,21 +495,51 @@ function App() {
 							}
 						: null;
 				});
+				// Empty today is only a candidate for fallback. Retry just the
+				// failed prerequisite while this exact initial read still owns it.
+				const firstDayRead = async <T,>(read: () => Promise<T>) => {
+					for (let n = 0; ; n++) {
+						try {
+							return await read();
+						} catch (cause) {
+							if (
+								!initialDatePending.current ||
+								request !== timelineRequest.current ||
+								n >= 2 ||
+								!(cause instanceof Error && transientRead.test(cause.message))
+							)
+								throw cause;
+							trace("timeline_error");
+							await new Promise<void>((resolve) =>
+								window.setTimeout(resolve, retryDelays[n]),
+							);
+							if (
+								!initialDatePending.current ||
+								request !== timelineRequest.current
+							)
+								throw cause;
+							trace("timeline_retry");
+						}
+					}
+				};
 				const moments = (async () => {
 					const all: Moment[] = [];
 					while (true) {
-						const page = await core<{
-							type: "moments";
-							id: string;
-							moments: Moment[];
-						}>({
-							type: "moments",
-							from_ms,
-							to_ms,
-							offset: all.length,
-							limit: 200,
-						});
+						const page = await firstDayRead(() =>
+							core<{
+								type: "moments";
+								id: string;
+								moments: Moment[];
+							}>({
+								type: "moments",
+								from_ms,
+								to_ms,
+								offset: all.length,
+								limit: 200,
+							}),
+						);
 						if (request !== timelineRequest.current) return null;
+						if (page.moments.length) initialDatePending.current = false;
 						all.push(...page.moments);
 						if (page.moments.length < 200) break;
 					}
@@ -447,41 +554,61 @@ function App() {
 					}
 					return null;
 				});
-				const calendarDays = calendar.then((available) => {
-					if (available && request === timelineRequest.current)
-						setRecordedDays(available.days);
-					return available?.days;
-				});
-				const previousDay = adjacent.then((neighbors) => {
-					if (request !== timelineRequest.current) return null;
-					const today = dayBounds(new Date())[0];
-					const newer = adjacentRecordedDay(
-						neighbors?.newer_ms,
-						from_ms,
-						to_ms,
-						"newer",
-						today,
-					);
-					const older = adjacentRecordedDay(
-						neighbors?.older_ms,
-						from_ms,
-						to_ms,
-						"older",
-						today,
-					);
-					setAdjacentDays(neighbors ? { newer, older } : null);
-					return older;
-				});
-				const [available, older, all] = await Promise.all([
-					calendarDays,
-					previousDay,
-					moments,
-				]);
+				const calendarDays = core<{
+					type: "calendar_days";
+					id: string;
+					days: number[];
+				}>({ type: "calendar_days", boundaries: monthBoundaries(date) })
+					.catch(() => null)
+					.then((available) => {
+						if (available && request === timelineRequest.current)
+							setRecordedDays(available.days);
+						return available?.days;
+					});
+				const previousDay = firstDayRead(() =>
+					core<{
+						type: "calendar_adjacent";
+						id: string;
+						newer_ms: number | null;
+						older_ms: number | null;
+					}>({ type: "calendar_adjacent", from_ms, to_ms }),
+				)
+					.catch(() => null)
+					.then((neighbors) => {
+						if (request !== timelineRequest.current) return null;
+						const today = dayBounds(new Date())[0];
+						const newer = adjacentRecordedDay(
+							neighbors?.newer_ms,
+							from_ms,
+							to_ms,
+							"newer",
+							today,
+						);
+						const older = adjacentRecordedDay(
+							neighbors?.older_ms,
+							from_ms,
+							to_ms,
+							"older",
+							today,
+						);
+						setAdjacentDays(neighbors ? { newer, older } : null);
+						return neighbors ? older : undefined;
+					});
+				const [older, all] = await Promise.all([previousDay, moments]);
 				if (request !== timelineRequest.current) return;
 				if (initialDatePending.current && all) {
-					initialDatePending.current = false;
+					// The month grid is redundant when adjacency is authoritative.
+					const available =
+						older === undefined ? await calendarDays : undefined;
+					if (request !== timelineRequest.current) return;
 					const latest = older ?? available?.[available.length - 1];
+					// A failed adjacency read cannot prove that no older month exists.
+					// Focus or an explicit refresh may finish this still-unresolved lookup.
+					const fallback = initialDatePending.current;
+					if (older !== undefined || latest !== undefined)
+						initialDatePending.current = false;
 					if (
+						fallback &&
 						response.items.length === 0 &&
 						all.length === 0 &&
 						latest !== undefined &&
@@ -492,20 +619,33 @@ function App() {
 					}
 				}
 				setTimelineReady(true);
-				if (all) setError(null);
 			} catch (cause) {
 				if (request === timelineRequest.current) {
 					if (timelineLoaded) {
 						setTimelineReady(true);
 						setDayMomentsError(errorText(cause));
-					} else setTimelineError(errorText(cause));
+					} else {
+						trace("timeline_error");
+						const transient =
+							cause instanceof Error && transientRead.test(cause.message);
+						const retry = transient && attempt < retryDelays.length;
+						setRetryRead(retry ? { request, attempt } : null);
+						// Keep the first transient transport interruption quiet. A
+						// sustained failure, query error or manual retry stays actionable.
+						if (
+							!retry ||
+							attempt > 0 ||
+							!cause.message.startsWith("core_transport:")
+						)
+							setTimelineError(errorText(cause));
+					}
 					setAdjacentDays(null);
-				}
+				} else trace("timeline_stale");
 			} finally {
 				if (request === timelineRequest.current) setLoading(false);
 			}
 		},
-		[date, selectDate],
+		[date, selectDate, trace],
 	);
 
 	const timelineInFlight = useRef<{
@@ -528,12 +668,14 @@ function App() {
 		setDayMomentsError("");
 		setTimelineReady(false);
 		setTimelineError("");
+		setRetryRead(null);
 		setAdjacentDays(null);
 		setRecordedDays(null);
 		setLoading(true);
 	}, [cleanupKey]);
 	const refreshTimeline = useCallback(
-		(showLoading = false, invalidate = false): Promise<void> => {
+		(showLoading = false, invalidate = false, attempt = 0): Promise<void> => {
+			if (!onTimeline) return Promise.resolve();
 			const day = dayBounds(date)[0];
 			if (day !== selectedDay.current) return Promise.resolve();
 			// Mutations invalidate the response immediately, then request one fresh
@@ -550,7 +692,8 @@ function App() {
 				try {
 					do {
 						flight.dirty = false;
-						await readTimeline(showLoading);
+						await readTimeline(showLoading, attempt);
+						attempt = 0;
 					} while (
 						flight.dirty &&
 						selectedDay.current === day &&
@@ -563,7 +706,7 @@ function App() {
 			})();
 			return flight.promise;
 		},
-		[date, readTimeline],
+		[date, readTimeline, onTimeline],
 	);
 
 	useLayoutEffect(
@@ -603,8 +746,25 @@ function App() {
 		[refreshTimeline, date],
 	);
 
+	// Join manual, focus and host recovery triggers through the same day flight.
+	// A request number revokes a scheduled retry as soon as a newer read starts.
+	useEffect(() => {
+		if (
+			!onTimeline ||
+			!retryRead ||
+			retryRead.request !== timelineRequest.current
+		)
+			return;
+		const timer = window.setTimeout(() => {
+			if (retryRead.request === timelineRequest.current && !document.hidden)
+				void refreshTimeline(false, false, retryRead.attempt + 1);
+		}, retryDelays[retryRead.attempt]);
+		return () => window.clearTimeout(timer);
+	}, [onTimeline, retryRead, refreshTimeline]);
+
 	const contextInFlight = useRef<Promise<void> | null>(null);
 	const refreshContext = useCallback(() => {
+		if (suspended) return Promise.resolve();
 		if (contextInFlight.current) return contextInFlight.current;
 		const request = (async () => {
 			// Keep the last result visible while refreshing. Only that resource's
@@ -654,7 +814,7 @@ function App() {
 			if (contextInFlight.current === request) contextInFlight.current = null;
 		});
 		return request;
-	}, [mergeQueues]);
+	}, [mergeQueues, suspended]);
 
 	const refreshTasks = useCallback(async () => {
 		const token = ++tasksRequest.current;
@@ -751,22 +911,93 @@ function App() {
 			},
 			{ target: "main" },
 		);
+		// Install the listener before reading the cache. One command covers both
+		// the initial projection and a host refresh. Avoid overlapping cache reads.
 		void subscription
-			.then(() => getEntrySnapshot())
-			.then((next) => {
-				if (!disposed) acceptSnapshot(next);
-			})
-			.catch((cause) => {
-				if (!disposed) setError(errorText(cause));
+			.catch(() => {})
+			.then(() => {
+				if (!disposed) void refreshStatus();
 			});
 		return () => {
 			disposed = true;
-			void subscription.then((unlisten) => unlisten());
+			void subscription.then((unlisten) => unlisten()).catch(() => {});
 		};
-	}, [acceptSnapshot]);
+	}, [acceptSnapshot, refreshStatus]);
+	useLayoutEffect(() => {
+		if (onTimeline) return;
+		++timelineRequest.current;
+		if (timelineInFlight.current) timelineInFlight.current.dirty = false;
+		setRetryRead(null);
+	}, [onTimeline]);
+	// A first idle status establishes a baseline, not a mutation. A change
+	// after that or first proof of active capture revokes old live indicators.
+	const recordingObservation =
+		state &&
+		JSON.stringify([
+			state.revision,
+			state.capture_state,
+			state.microphone_phase,
+			state.system_phase,
+			state.microphone_recording,
+			state.system_recording,
+			// The first new recording may precede its lifecycle event and
+			// have the exact same revision and source flags as its predecessor.
+			state.capture_state === "recording" ? lifecycle.observation_floor : null,
+		]);
+	const previousRead = useRef<{
+		day: number;
+		cleanup: string;
+		observation: string | null;
+	} | null>(null);
 	useEffect(() => {
-		void invoke("gui_ready");
-		void refreshStatus();
+		const prior = previousRead.current;
+		const day = dayBounds(date)[0];
+		previousRead.current = onTimeline
+			? { day, cleanup: cleanupKey, observation: recordingObservation }
+			: null;
+		if (!onTimeline) return;
+		// A restored drawer is already reading the canonical event and resolving
+		// moved bounds. Do not replace its owner with the day's clipped projection.
+		if (!prior && selection?.restore && timelineReady && !timelineError) return;
+		const changed =
+			prior &&
+			prior.observation !== recordingObservation &&
+			(prior.observation !== null || state?.capture_state === "recording");
+		if (changed) setItems(withoutLiveSources);
+		if (
+			!prior ||
+			prior.day !== day ||
+			prior.cleanup !== cleanupKey ||
+			(changed && recordingObservation)
+		)
+			void refreshTimeline(false, true);
+	}, [
+		date,
+		onTimeline,
+		cleanupKey,
+		refreshTimeline,
+		recordingObservation,
+		state?.capture_state,
+		selection?.restore,
+		timelineReady,
+		timelineError,
+	]);
+	const lastLifecycle = useRef(lifecycle);
+	useEffect(() => {
+		const previous = lastLifecycle.current;
+		lastLifecycle.current = lifecycle;
+		if (
+			previous.phase !== "running" &&
+			lifecycle.phase === "running" &&
+			(retryRead || timelineError)
+		)
+			void refreshTimeline();
+	}, [lifecycle, retryRead, timelineError, refreshTimeline]);
+
+	// Send the selected day's read first. Auxiliary resources have independent
+	// readiness and never gate the primary request or initial shell.
+	useEffect(() => {
+		if (suspended) return;
 		void refreshContext();
 		const timer = window.setInterval(() => {
 			if (document.visibilityState !== "visible" || !document.hasFocus())
@@ -774,34 +1005,14 @@ function App() {
 			void refreshContext();
 		}, 5000);
 		return () => window.clearInterval(timer);
-	}, [refreshStatus, refreshContext]);
-	// A pause/resume or source restart invalidates the prior session's live
-	// projection, including responses already in flight. Reuse the timeline
-	// request sequence; the status snapshot alone cannot re-light an old card.
-	const recordingObservation = JSON.stringify([
-		snapshot?.error,
-		cleanupKey,
-		state?.revision,
-		state?.capture_state,
-		state?.microphone_phase,
-		state?.system_phase,
-		state?.microphone_recording,
-		state?.system_recording,
-	]);
+	}, [suspended, refreshContext]);
 	useEffect(() => {
-		void recordingObservation;
-		setItems((current) =>
-			current.map((item) => ({ ...item, recording_sources: [] })),
-		);
-		void refreshTimeline(false, true);
-	}, [refreshTimeline, recordingObservation]);
-	useEffect(() => {
-		if (page !== "queue") return;
+		if (suspended || page !== "queue") return;
 		void refreshTasks();
 		void refreshContext();
-	}, [page, refreshTasks, refreshContext]);
+	}, [page, suspended, refreshTasks, refreshContext]);
 	useEffect(() => {
-		if (page !== "timeline" && page !== "queue") return;
+		if (suspended || (page !== "timeline" && page !== "queue")) return;
 		const timer = window.setInterval(() => {
 			if (document.visibilityState !== "visible" || !document.hasFocus())
 				return;
@@ -811,8 +1022,9 @@ function App() {
 			} else void refreshTasks();
 		}, 15_000);
 		return () => window.clearInterval(timer);
-	}, [page, refreshTimeline, refreshTasks]);
+	}, [page, suspended, refreshTimeline, refreshTasks]);
 	useEffect(() => {
+		if (suspended) return;
 		let lastRefresh = 0;
 		const refreshForeground = () => {
 			if (Date.now() - lastRefresh < 250) return;
@@ -832,7 +1044,14 @@ function App() {
 			window.removeEventListener("focus", refreshForeground);
 			document.removeEventListener("visibilitychange", onVisibility);
 		};
-	}, [page, refreshStatus, refreshContext, refreshTimeline, refreshTasks]);
+	}, [
+		page,
+		suspended,
+		refreshStatus,
+		refreshContext,
+		refreshTimeline,
+		refreshTasks,
+	]);
 	useEffect(() => {
 		if (!isTauri()) return;
 		let disposed = false;
@@ -1122,7 +1341,7 @@ function App() {
 	};
 
 	const captureControl = useCaptureControl({
-		snapshot,
+		snapshot: captureSnapshot,
 		onRefresh: refreshStatus,
 		onSettings: openCaptureSettings,
 	});
@@ -1289,14 +1508,6 @@ function App() {
 						</SurfaceButton>
 					</div>
 				)}
-				{error && (
-					<div className="connection-banner">
-						后台暂不可用 · {error}
-						<SurfaceButton variant="text" onClick={() => void refreshStatus()}>
-							重试
-						</SurfaceButton>
-					</div>
-				)}
 				{state?.storage_warning && !state.storage_paused && (
 					<div className="connection-banner storage-banner">
 						存储空间即将不足 · 音频已用{" "}
@@ -1334,44 +1545,50 @@ function App() {
 						</div>
 					))}
 				{page !== "timeline" && (
-					<CaptureStatus banner snapshot={snapshot} control={captureControl} />
+					<CaptureStatus
+						banner
+						snapshot={captureSnapshot}
+						control={captureControl}
+					/>
 				)}
-				{page === "timeline" && dayMomentsError && (
-					<div className="detail-load-error" role="alert">
-						<span>现场记录读取失败：{dayMomentsError}</span>
-						<Button
-							type="button"
-							tone="quiet"
-							onClick={() => void refreshTimeline()}
-						>
-							重试
-						</Button>
-					</div>
-				)}
+				{page === "timeline" &&
+					!connecting &&
+					!suspended &&
+					dayMomentsError && (
+						<div className="detail-load-error" role="alert">
+							<span>现场记录读取失败：{dayMomentsError}</span>
+							<Button
+								type="button"
+								tone="quiet"
+								onClick={() => void refreshTimeline()}
+							>
+								重试
+							</Button>
+						</div>
+					)}
 				{page === "timeline" && (
 					<TimelineView
 						cleanupKey={cleanupKey}
 						captureStatus={
 							<CaptureStatus
-								snapshot={snapshot}
+								snapshot={captureSnapshot}
 								control={captureControl}
-								loadError={statusError}
+								loadError={connecting || suspended ? "" : statusError}
 								onRetry={() => void refreshStatus()}
 							/>
 						}
 						date={date}
 						recordedDays={recordedDays}
 						adjacentDays={adjacentDays}
-						recordingState={snapshot?.error ? null : state}
+						recordingState={captureSnapshot?.state ?? null}
 						items={items}
 						gaps={gaps}
 						moments={dayMoments}
 						momentsError={dayMomentsError}
 						loading={loading && !timelineReady}
 						ready={timelineReady}
-						loadError={timelineError}
-						onRetry={() => void refreshTimeline(true, true)}
-						hideCoarse
+						loadError={connecting || suspended ? "" : timelineError}
+						onRetry={() => void refreshTimeline(true)}
 						onDate={selectDate}
 						onDrafts={() => draftControl.setMode("list")}
 						onSelect={(item, initialAt, hit) => {

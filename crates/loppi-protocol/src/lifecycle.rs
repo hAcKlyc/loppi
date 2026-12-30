@@ -3,6 +3,7 @@ use super::*;
 use crate::platform::OpenOptions;
 use serde_json::{Value, json};
 use std::fs::File;
+use std::io::{self, ErrorKind};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::{RwLock, RwLockReadGuard};
@@ -39,6 +40,63 @@ static SESSION: RwLock<Session> = RwLock::new(Session {
 // Set before draining even when a long export owns a shared lease.
 static STOPPING: AtomicBool = AtomicBool::new(false);
 const WAIT: Duration = Duration::from_secs(30);
+const EXCHANGE: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(50);
+
+// Startup owns a single clock, including any time spent waiting for a different
+// GUI, verifying the binary and draining a handoff. Exit must still run while
+// STOPPING is set, with the original lock and request timeouts.
+#[derive(Clone, Copy)]
+struct Budget {
+    until: Instant,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Startup,
+    Handoff,
+    Exit,
+}
+
+impl Budget {
+    fn start() -> Self {
+        Self {
+            until: Instant::now() + WAIT,
+            phase: Phase::Startup,
+        }
+    }
+
+    fn exit(limit: Duration) -> Self {
+        Self {
+            until: Instant::now() + limit,
+            phase: Phase::Exit,
+        }
+    }
+
+    fn remaining(self) -> io::Result<Duration> {
+        if self.phase == Phase::Startup && STOPPING.load(Ordering::Acquire) {
+            return Err(io::Error::other("loppi 正在退出"));
+        }
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                if self.phase != Phase::Exit {
+                    "后台启动超时，请稍后重试"
+                } else {
+                    "后台仍在结束任务，请稍后重试"
+                },
+            ));
+        }
+        Ok(left)
+    }
+
+    fn pause(self) -> Result<(), String> {
+        thread::sleep(self.remaining().map_err(|e| e.to_string())?.min(POLL));
+        Ok(())
+    }
+}
 pub fn freeze_gui_requests() {
     STOPPING.store(true, Ordering::Release);
 }
@@ -129,14 +187,14 @@ pub fn quit_gui_core() -> Result<(), String> {
     if !directory.exists() {
         return Ok(());
     }
-    let _gate = lock(&directory.join("lifecycle.lock"))?;
-    if let Some(build) = inspect()? {
+    let _gate = lock(&directory.join("lifecycle.lock"), Budget::exit(WAIT))?;
+    if let Some(build) = inspect(Budget::exit(EXCHANGE))? {
         if build != build_info("core") {
             return Err("后台版本已改变，未向其他版本发出退出指令".into());
         }
-        stop(false)?;
+        stop(false, Budget::exit(EXCHANGE))?;
     }
-    wait_stopped(&directory)
+    wait_stopped(&directory, Budget::exit(WAIT))
 }
 
 /// Reopen this GUI's IPC barrier after an aborted update. The next request must
@@ -157,20 +215,20 @@ pub fn check_gui_owner() -> Result<bool, String> {
     if !directory.exists() {
         return Ok(false);
     }
-    let _gate = lock(&directory.join("lifecycle.lock"))?;
-    match inspect()? {
+    let _gate = lock(&directory.join("lifecycle.lock"), Budget::exit(WAIT))?;
+    match inspect(Budget::exit(EXCHANGE))? {
         Some(build) if build == build_info("core") => Ok(true),
         Some(_) => Err("后台版本已改变，请使用对应版本的应用".into()),
         None => {
-            wait_stopped(&directory)?;
+            wait_stopped(&directory, Budget::exit(WAIT))?;
             Ok(false)
         }
     }
 }
 
 // Raw JSON intentionally decouples this stable handshake from ServiceState.
-fn inspect() -> Result<Option<BuildInfo>, String> {
-    let status = match exchange(PROTOCOL_VERSION, json!({"type":"status"})) {
+fn inspect(budget: Budget) -> Result<Option<BuildInfo>, String> {
+    let status = match exchange(budget, json!({"type":"status"})) {
         Ok(value) => value,
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
@@ -181,31 +239,36 @@ fn inspect() -> Result<Option<BuildInfo>, String> {
         Err(e) => return Err(format!("无法连接 loppi 后台：{e}")),
     };
     require_type(&status, "status")?;
-    let reply = exchange(
-        PROTOCOL_VERSION,
-        json!({"type":"lifecycle","action":"inspect"}),
-    )
-    .map_err(|e| format!("无法检查 loppi 后台版本：{e}"))?;
+    let reply = exchange(budget, json!({"type":"lifecycle","action":"inspect"}))
+        .map_err(|e| format!("无法检查 loppi 后台版本：{e}"))?;
     require_type(&reply, "lifecycle")?;
     let build = serde_json::from_value(reply["build"].clone())
         .map_err(|e| format!("无效的后台版本：{e}"))?;
     Ok(Some(build))
 }
 
+fn can_reuse(build: &BuildInfo, expected: &BuildInfo) -> Result<bool, String> {
+    if build == expected {
+        Ok(true)
+    } else if newer(build, expected)? {
+        Err("后台来自更新的 loppi，请打开已安装的最新版本".into())
+    } else {
+        Ok(false)
+    }
+}
+
 fn ensure_current() -> Result<(), String> {
+    let mut budget = Budget::start();
     let directory = data_dir()?;
     fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
     crate::platform::set_mode(&directory, 0o700).map_err(|e| e.to_string())?;
-    let _gate = lock(&directory.join("lifecycle.lock"))?;
-    let owner = inspect()?;
+    let _gate = lock(&directory.join("lifecycle.lock"), budget)?;
+    let owner = inspect(budget)?;
     let expected = build_info("core");
-    if let Some(build) = &owner {
-        if build == &expected {
-            return Ok(());
-        }
-        if newer(build, &expected)? {
-            return Err("后台来自更新的 loppi，请打开已安装的最新版本".into());
-        }
+    if let Some(build) = &owner
+        && can_reuse(build, &expected)?
+    {
+        return Ok(());
     }
     // Validate the replacement before asking the running owner to leave.
     let binary = core_binary_path()?;
@@ -216,7 +279,7 @@ fn ensure_current() -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = budget.until.min(Instant::now() + EXCHANGE);
     loop {
         match probe.try_wait() {
             Ok(Some(_)) => break,
@@ -236,13 +299,30 @@ fn ensure_current() -> Result<(), String> {
     if !output.status.success() || bundled != expected {
         return Err("安装包组件版本不一致，请重新安装完整的 loppi".into());
     }
-    active()?;
-    let mode = match owner {
-        Some(_) => Some(stop(true)?),
-        None => None,
+    budget.remaining().map_err(|e| e.to_string())?;
+    // A login item can take over while probing the binary. A late owner
+    // goes through exactly the same reuse / no downgrade / handoff decision.
+    let current = match inspect(budget)? {
+        Some(build) => Some(build),
+        None => owner_while_locked(&directory, budget)?,
     };
-    wait_stopped(&directory)?;
-    active()?;
+    let mode = if let Some(build) = current {
+        if can_reuse(&build, &expected)? {
+            return Ok(());
+        }
+        // Handoff does not record explicit exit. Once we ask the old owner
+        // to leave, finish the transfer under the same deadline, even if
+        // Quit arrives during its reply. The session write lease then lets
+        // quit_gui_core verify and stop the replacement before any AppOpened.
+        active()?;
+        budget.phase = Phase::Handoff;
+        let mode = stop(true, budget)?;
+        wait_stopped(&directory, budget)?;
+        Some(mode)
+    } else {
+        None
+    };
+    budget.remaining().map_err(|e| e.to_string())?;
     let mut command = crate::platform::command(binary);
     command.arg("serve");
     if let Some(mode) = mode {
@@ -258,12 +338,17 @@ fn ensure_current() -> Result<(), String> {
         .map_err(|e| format!("无法启动新版 loppi 后台：{e}"))?;
     // Keep the local child handle until ownership is verified. Never
     // signal a PID obtained via the socket, a lock file or a previous run.
-    wait_for_start(&mut child, WAIT, || match inspect()? {
-        Some(build) if build == expected => Ok(true),
-        Some(_) => Err("另一个版本的 loppi 正在使用后台，请退出旧版应用后重试".into()),
-        None => {
-            active()?;
-            Ok(false)
+    wait_for_start(&mut child, budget, |exited| {
+        // On-demand children exit successfully if another launcher won the race.
+        let build = if exited {
+            owner_while_locked(&directory, budget)?
+        } else {
+            inspect(budget)?
+        };
+        match build {
+            Some(build) if build == expected => Ok(true),
+            Some(_) => Err("另一个版本的 loppi 正在使用后台，请退出旧版应用后重试".into()),
+            None => Ok(false),
         }
     })?;
     thread::spawn(move || {
@@ -272,28 +357,49 @@ fn ensure_current() -> Result<(), String> {
     Ok(())
 }
 
+// Only a launch with no known owner may join an independently starting Core.
+// Handoff, quit and exit verification still require actual lock release.
+fn owner_while_locked(directory: &Path, budget: Budget) -> Result<Option<BuildInfo>, String> {
+    // A login item reserves core-start.lock before taking core.lock. Ordinary
+    // Core children exit successfully during this window. Wait for the
+    // reservation to settle, but never hold the gate across IPC or spawn.
+    drop(lock(&directory.join("core-start.lock"), budget)?);
+    let owner = lock_file(&directory.join("core.lock"))?;
+    loop {
+        budget.remaining().map_err(|e| e.to_string())?;
+        match crate::platform::try_lock_exclusive(&owner) {
+            Ok(()) => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if let Some(build) = inspect(budget)? {
+            return Ok(Some(build));
+        }
+        budget.pause()?;
+    }
+}
+
 fn wait_for_start(
     child: &mut std::process::Child,
-    timeout: Duration,
-    mut ready: impl FnMut() -> Result<bool, String>,
+    budget: Budget,
+    mut ready: impl FnMut(bool) -> Result<bool, String>,
 ) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
     let result = loop {
-        match child.try_wait() {
+        let exited = match child.try_wait() {
+            Ok(Some(status)) if status.success() => true,
             Ok(Some(_)) => return Err("loppi 后台启动后提前结束".into()),
             Err(e) => break Err(e.to_string()),
-            Ok(None) => {}
-        }
-        match ready() {
+            Ok(None) => false,
+        };
+        match ready(exited) {
             Ok(true) => return Ok(()),
             Err(reason) => break Err(reason),
+            Ok(false) if exited => return Err("loppi 后台启动后提前结束".into()),
             Ok(false) => {}
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break Err("loppi 后台启动超时，请重试".into());
+        if let Err(reason) = budget.pause() {
+            break Err(reason);
         }
-        thread::sleep(left.min(Duration::from_millis(50)));
     };
     let _ = child.kill();
     child
@@ -313,9 +419,13 @@ fn newer(running: &BuildInfo, bundled: &BuildInfo) -> Result<bool, String> {
     Ok(a > b || (a == b && running.built_at_epoch > bundled.built_at_epoch))
 }
 
-fn stop(handoff: bool) -> Result<&'static str, String> {
+fn stop(handoff: bool, budget: Budget) -> Result<&'static str, String> {
+    // Never resend a shutdown command if its acknowledgment was lost.
     let reply = exchange(
-        PROTOCOL_VERSION,
+        Budget {
+            until: budget.until.min(Instant::now() + EXCHANGE),
+            ..budget
+        },
         json!({"type":"lifecycle","action":if handoff {"handoff"} else {"quit"}}),
     )
     .map_err(|e| format!("loppi 后台尚未退出，请重试：{e}"))?;
@@ -344,19 +454,53 @@ fn require_type(reply: &Value, expected: &str) -> Result<(), String> {
     }
 }
 
-fn exchange(version: u32, request: Value) -> std::io::Result<Value> {
+fn exchange(budget: Budget, request: Value) -> io::Result<Value> {
     let id = Uuid::new_v4();
-    let mut stream = UnixStream::connect(socket_path().map_err(std::io::Error::other)?)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let path = socket_path().map_err(io::Error::other)?;
+    budget.remaining()?;
+    #[cfg(unix)]
+    let mut stream = UnixStream::connect(path)?;
+    #[cfg(windows)]
+    let mut stream = UnixStream::connect_until(
+        &path,
+        budget.until,
+        (budget.phase == Phase::Startup).then_some(&STOPPING),
+    )?;
+    let timeout = budget.remaining()?;
+    // A macOS socket may reject setsockopt after the peer has sent EOF.
+    // Set this once, before writing, and check the shared cutoff on every read.
+    #[cfg(unix)]
+    let timeout = if budget.phase != Phase::Exit {
+        timeout.min(Duration::from_millis(100))
+    } else {
+        timeout
+    };
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(budget.remaining()?.min(EXCHANGE)))?;
     stream.write_all(&serde_json::to_vec(
-        &json!({"version":version,"id":id,"client":"gui","request":request}),
+        &json!({"version":PROTOCOL_VERSION,"id":id,"client":"gui","request":request}),
     )?)?;
     stream.shutdown(std::net::Shutdown::Write)?;
+    // The listener is bound before recovery. Keep this single request alive
+    // through recovery instead of queuing another status for every timeout.
     let mut bytes = Vec::new();
-    stream.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > 1024 * 1024 {
-        return Err(std::io::Error::other("lifecycle reply too large"));
+    let mut chunk = [0u8; 8192];
+    loop {
+        budget.remaining()?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) if bytes.len() + n <= 1024 * 1024 => bytes.extend_from_slice(&chunk[..n]),
+            Ok(_) => return Err(io::Error::other("lifecycle reply too large")),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            #[cfg(unix)]
+            Err(e)
+                if budget.phase != Phase::Exit
+                    && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
     }
     let value: Value = serde_json::from_slice(&bytes)?;
     if value["id"] != id.to_string() {
@@ -365,33 +509,34 @@ fn exchange(version: u32, request: Value) -> std::io::Result<Value> {
     Ok(value)
 }
 
-fn lock(path: &Path) -> Result<File, String> {
-    let file = OpenOptions::new()
+fn lock_file(path: &Path) -> Result<File, String> {
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .open(path)
-        .map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + WAIT;
+        .map_err(|e| e.to_string())
+}
+
+fn lock(path: &Path, budget: Budget) -> Result<File, String> {
+    let file = lock_file(path)?;
     loop {
+        budget.remaining().map_err(|e| e.to_string())?;
         match crate::platform::try_lock_exclusive(&file) {
             Ok(()) => return Ok(file),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e.to_string()),
         }
-        if Instant::now() >= deadline {
-            return Err("loppi 后台仍在结束任务，请稍后重试".into());
-        }
-        thread::sleep(Duration::from_millis(50));
+        budget.pause()?;
     }
 }
 
-fn wait_stopped(directory: &Path) -> Result<(), String> {
+fn wait_stopped(directory: &Path, budget: Budget) -> Result<(), String> {
     // The Core releases this only after capture children have joined and the
     // socket has been removed. Never unlink a live socket or kill a busy owner.
-    let _owner = lock(&directory.join("core.lock"))?;
+    let _owner = lock(&directory.join("core.lock"), budget)?;
     Ok(())
 }
 
@@ -408,9 +553,11 @@ mod tests {
                     .spawn()
                     .unwrap();
                 let result =
-                    wait_for_start(&mut child, Duration::from_millis(5), || match failure {
-                        Some(reason) => Err(reason.into()),
-                        None => Ok(false),
+                    wait_for_start(&mut child, Budget::exit(Duration::from_millis(5)), |_| {
+                        match failure {
+                            Some(reason) => Err(reason.into()),
+                            None => Ok(false),
+                        }
                     });
                 assert!(result.is_err());
                 assert!(child.try_wait().unwrap().is_some());

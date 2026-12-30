@@ -350,6 +350,7 @@ pub async fn install_update(
         status.error.clear();
     });
     let result = spawn_blocking(move || {
+        crate::playback_output::stop_for_transition(&host)?;
         // Read the verified session file before asking the Core to leave. A
         // disk/read failure must not interrupt recording or consume the update.
         let mut file = file
@@ -359,25 +360,23 @@ pub async fn install_update(
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .map_err(|e| format!("无法读取更新包：{e}"))?;
+        crate::startup::mark("package_read");
+        crate::lifecycle::freeze(&host);
         install_when_stopped(
             || {
                 loppi_protocol::quit_gui_core()
                     .map_err(|e| format!("后台未能正常退出，尚未安装更新：{e}"))
             },
             || {
-                crate::playback_output::shutdown();
+                crate::startup::mark("owner_released");
+                crate::startup::mark("install_begin");
                 host.state::<Updates>()
                     .publish(&host, |status| status.phase = Phase::Installing);
                 update
                     .install(bytes.as_slice())
                     .map_err(|e| format!("安装更新失败：{e}"))
             },
-            || {
-                loppi_protocol::resume_gui_core()?;
-                host.state::<std::sync::Arc<crate::entry::EntryRuntime>>()
-                    .request_refresh();
-                Ok(())
-            },
+            loppi_protocol::resume_gui_core,
         )
     })
     .await
@@ -393,6 +392,7 @@ pub async fn install_update(
     }
     // Windows' installer exits and relaunches us itself; macOS returns here.
     drop(work);
+    crate::lifecycle::installed(&app);
     app.restart();
 }
 

@@ -980,6 +980,8 @@ mod transport_tests {
                 [&id],
             )
             .unwrap();
+            s.db.execute("INSERT INTO coarse_segments VALUES(?1,'block','session','microphone',1000,3000,'计费验证','fixture')",
+                [&id]).unwrap();
             s.db.execute("INSERT INTO cloud_tasks(id,provider,target_kind,target_id,target_version,model_id,processor_version,started_ms,ended_ms,state,created_ms,updated_ms)
                 VALUES(?1,'llm','candidate',?1,'v','deepseek-flash','test',1000,3000,'pending',1000,1000)",[id]).unwrap();
             events::take_task(&mut s.db, provider, now)

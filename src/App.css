@@ -616,10 +616,6 @@ p {
 	gap: var(--space-6);
 	margin: var(--space-10) 0 var(--space-6);
 }
-.timeline-page .raw-fold {
-	margin-left: var(--space-4);
-	color: var(--color-text-secondary);
-}
 .event-card .card-entry {
 	margin-left: auto;
 	order: 1;

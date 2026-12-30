@@ -5,7 +5,17 @@ fn main() {
         eprintln!("GUI lifecycle driver initialization failed: {error}");
         std::process::exit(1);
     }
-    let result = if std::env::args().nth(1).as_deref() == Some("disconnect") {
+    let result = if std::env::args().nth(1).as_deref() == Some("expected-core") {
+        println!(
+            "{}",
+            serde_json::to_string(&loppi_protocol::build_info("core")).unwrap()
+        );
+        Ok(())
+    } else if std::env::args().nth(1).as_deref() == Some("cancel-startup") {
+        exercise_cancel_startup(false)
+    } else if std::env::args().nth(1).as_deref() == Some("quit-handoff") {
+        exercise_cancel_startup(true)
+    } else if std::env::args().nth(1).as_deref() == Some("disconnect") {
         exercise_disconnect()
     } else if std::env::args().nth(1).as_deref() == Some("slow-export") {
         exercise_slow_export()
@@ -58,6 +68,27 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(1);
     }
+}
+
+fn exercise_cancel_startup(handoff: bool) -> Result<(), String> {
+    use loppi_protocol::*;
+    use std::time::{Duration, Instant};
+    let marker =
+        std::path::PathBuf::from(std::env::var_os("LOPPI_DATA_DIR").unwrap()).join("connected");
+    let task = std::thread::spawn(|| send_from(ClientKind::Gui, Request::AppOpened));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline && !task.is_finished());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let start = Instant::now();
+    quit_gui_core()?;
+    assert!(task.join().unwrap().is_err());
+    if !handoff {
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+    assert!(!check_gui_owner()?);
+    Ok(())
 }
 
 fn exercise_disconnect() -> Result<(), String> {

@@ -187,6 +187,7 @@ struct Pending {
 }
 struct Inner {
     snapshot: Snapshot,
+    observation_floor: u64,
     prefs: Preferences,
     pending: BTreeMap<String, Pending>,
     observed: bool,
@@ -530,6 +531,7 @@ impl EntryRuntime {
             .unwrap_or_default();
         Arc::new(Self {
             inner: Mutex::new(Inner {
+                observation_floor: 0,
                 snapshot: Snapshot {
                     sequence: 0,
                     state: None,
@@ -562,8 +564,28 @@ impl EntryRuntime {
         *self.wake.0.lock().unwrap() = true;
         self.wake.1.notify_one();
     }
+    // May be called by the handshake listener while holding the session
+    // writer. Never wait for query, dispatch UI or issue IPC here.
+    pub fn invalidate_observation(&self) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        let snapshot = &mut inner.snapshot;
+        snapshot.sequence += 1;
+        snapshot.state = None;
+        snapshot.error = None;
+        snapshot.appearance = Appearance::Waiting;
+        snapshot.detail = None;
+        snapshot.control = None;
+        snapshot.notice = None;
+        inner.observation_floor = snapshot.sequence;
+        inner.observation_floor
+    }
     pub fn suspend(&self) {
         self.suspended.store(true, Ordering::Release);
+    }
+    pub fn resume_after_update_failure(&self) {
+        // Keep observe_only if this session returned from an unconfirmed quit.
+        self.suspended.store(false, Ordering::Release);
+        self.request_refresh();
     }
     pub fn continue_observing(&self) {
         // A late quit may have persisted a pause. Do not implicitly reactivate
@@ -583,21 +605,41 @@ impl EntryRuntime {
         if self.stopped.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire) {
             return;
         }
-        let result = loppi_protocol::send_from(
+        let (floor, previously_observed) = {
+            let inner = self.inner.lock().unwrap();
+            (inner.observation_floor, inner.observed)
+        };
+        let id = Uuid::new_v4();
+        let observing = self.observe_only.load(Ordering::Acquire);
+        let result = loppi_protocol::send_from_with_id(
             ClientKind::Gui,
-            if self.observe_only.load(Ordering::Acquire) {
+            if observing {
                 Request::Status
             } else {
                 Request::AppOpened
             },
+            id,
         )
         .and_then(|r| match r {
             Response::Status { state, .. } => Ok(state),
             Response::Error { code, message, .. } => Err(format!("{code}: {message}")),
             _ => Err("unexpected status response".into()),
         });
+        if !observing {
+            crate::startup::activation(id, result.is_ok());
+        }
         let (snapshot, changed) = {
             let mut inner = self.inner.lock().unwrap();
+            if self.stopped.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire) {
+                return;
+            }
+            // First activation necessarily performs the initial handshake.
+            // Once live, never let a reply straddling a new session certify it.
+            if previously_observed && floor != inner.observation_floor {
+                drop(inner);
+                self.request_refresh();
+                return;
+            }
             let previous = inner.snapshot.clone();
             let snapshot = inner.observe(result);
             let changed = previous.appearance != snapshot.appearance
@@ -1917,6 +1959,23 @@ mod tests {
         assert_eq!(presentation(Some(&s)).0, Appearance::Waiting);
         assert_eq!(presentation(Some(&s)).2, None);
         assert_eq!(presentation(None).0, Appearance::Waiting);
+    }
+    #[test]
+    fn transition_clears_capture_and_controls_even_across_layout_updates() {
+        let runtime = EntryRuntime::new(
+            std::env::temp_dir().join(format!("loppi-entry-{}.json", Uuid::new_v4())),
+        );
+        let prev = runtime.inner.lock().unwrap().observe(Ok(state()));
+        assert!(prev.state.is_some());
+        let floor = runtime.invalidate_observation();
+        assert!(floor > prev.sequence);
+        let mut inner = runtime.inner.lock().unwrap();
+        inner.snapshot.sequence += 1;
+        assert!(inner.snapshot.state.is_none());
+        assert!(inner.snapshot.control.is_none());
+        assert_eq!(inner.snapshot.appearance, Appearance::Waiting);
+        let fresh = inner.observe(Ok(state()));
+        assert!(fresh.sequence > floor && fresh.state.is_some());
     }
     #[test]
     fn fault_reminds_once_and_only_normal_recovery_rearms() {

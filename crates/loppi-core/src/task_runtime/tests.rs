@@ -15,6 +15,8 @@ fn seed(db: &Connection, start: i64, n: i64) {
             params![id, from, from + STEP],
         )
         .unwrap();
+        db.execute("INSERT INTO coarse_segments VALUES(?1,'block','session','microphone',?2,?3,'队列调度','fixture')",
+            params![id, from, from + STEP]).unwrap();
         db.execute("INSERT INTO cloud_tasks(id,provider,target_kind,target_id,target_version,model_id,processor_version,started_ms,ended_ms,state,created_ms,updated_ms)
             VALUES(?1,'llm','candidate',?1,'v','deepseek-flash','fixture',?2,?3,'pending',?2,?2)",params![id,from,from+STEP]).unwrap();
     }

@@ -49,7 +49,6 @@ type Props = {
 	ready?: boolean;
 	loadError?: string;
 	onRetry?: () => void;
-	hideCoarse: boolean;
 	onDate: (date: Date) => void;
 	onSelect: (item: TimelineItem, at?: number, hit?: DetailHit) => void;
 	onCreate: () => void;
@@ -103,7 +102,6 @@ export function TimelineView({
 	ready = !loading,
 	loadError,
 	onRetry,
-	hideCoarse,
 	onDate,
 	onSelect,
 	onCreate,
@@ -137,18 +135,18 @@ export function TimelineView({
 	const position = (ms: number) =>
 		`${Math.max(0, Math.min(100, ((ms - from) / (to - from)) * 100))}%`;
 	const sorted = [...items].sort((a, b) => b.started_ms - a.started_ms);
-	// The map, search and count always use the same full day projection.
-	const [expandedDay, setExpandedDay] = useState<string | null>(null);
-	const folded = new Set(
-		sorted.filter(
-			(item) =>
-				item !== activeItem && !hasDraft(item) && rawOnly(item, moments),
-		),
+	// A material range is still a map/search target. Only an event, explicit
+	// user action or the live tail is a card. Queue state and excerpt text
+	// cannot establish an event, even on a day containing only raw material.
+	const visible = sorted.filter(
+		(item) =>
+			item.id ||
+			item.manual_range_id ||
+			item.has_moments ||
+			item.processing_state === "moment_only" ||
+			item === activeItem ||
+			hasDraft(item),
 	);
-	const canFold = hideCoarse && folded.size > 0 && folded.size < sorted.length;
-	const expanded = expandedDay === selectedKey;
-	const visible =
-		canFold && !expanded ? sorted.filter((item) => !folded.has(item)) : sorted;
 	const stale = ready && Boolean(loadError);
 	const now = today.getTime();
 	const statusGaps = gaps.flatMap((gap) => {
@@ -415,21 +413,8 @@ export function TimelineView({
 			<div className="section-heading">
 				<h2>
 					当天记录{" "}
-					{ready && !(stale && !sorted.length) && (
-						<span className="record-count">{sorted.length}</span>
-					)}
-					{canFold && (
-						<Button
-							type="button"
-							size="compact"
-							tone="quiet"
-							className="raw-fold"
-							aria-controls="day-records"
-							aria-expanded={expanded}
-							onClick={() => setExpandedDay(expanded ? null : selectedKey)}
-						>
-							其中 {folded.size} 段仅原声 · {expanded ? "收起" : "展开"}
-						</Button>
+					{ready && !(stale && !visible.length) && (
+						<span className="record-count">{visible.length}</span>
 					)}
 				</h2>
 				<TimelineSearch
@@ -510,7 +495,13 @@ export function TimelineView({
 					label="当天记录"
 				>
 					{visible.length === 0
-						? !stale && <div className="list-empty">这一天没有记录</div>
+						? !stale && (
+								<div className="list-empty">
+									{items.length
+										? "暂无已确认事件，可从上方分布图查看素材"
+										: "这一天没有记录"}
+								</div>
+							)
 						: visible.map((item) => {
 								const itemMoments = moments.filter(
 									(moment) =>
@@ -522,7 +513,7 @@ export function TimelineView({
 								const excerpt = cardExcerpt(
 									item,
 									itemMoments,
-									hideCoarse && !live && !item.preview?.text,
+									!live && !!item.has_moments,
 								);
 								const momentOnly = item.processing_state === "moment_only";
 								const raw = rawOnly(item, itemMoments);
@@ -677,19 +668,11 @@ export function TimelineView({
 												{item.title ||
 													(live
 														? "实时记录内容"
-														: item.manual_range_id
+														: item.manual_range_id || item.id
 															? "未命名事件"
-															: momentOnly
+															: momentOnly || item.has_moments
 																? "现场记录"
-																: raw
-																	? "已保留原声"
-																	: hasText
-																		? "待整理素材"
-																		: itemMoments.length &&
-																				!processingIssue &&
-																				!localIssue
-																			? "现场记录"
-																			: "未整理素材")}
+																: "草稿")}
 											</h3>
 											<p
 												className={

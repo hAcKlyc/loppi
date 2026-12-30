@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { core, userError } from "./api";
 import { Slider, SurfaceButton } from "./Controls";
+import { useReadsSuspended } from "./DesktopLifecycle";
 import { LoadingSkeleton } from "./LoadingState";
 import {
 	type UsageStatistics as Statistics,
@@ -332,12 +333,14 @@ export function UsageChart({
 }
 
 export function UsageStatisticsView({ refresh }: { refresh: number }) {
+	const suspended = useReadsSuspended();
 	const [range, setRange] = useState<7 | 30 | 90>(30);
 	const [statistics, setStatistics] = useState<Statistics | null>(null);
 	const [error, setError] = useState("");
 	const [loadedRange, setLoadedRange] = useState<number | null>(null);
 	const requestGeneration = useRef<object | null>(null);
 	useEffect(() => {
+		if (suspended) return;
 		const generation = { range, refresh };
 		requestGeneration.current = generation;
 		let loading = false;
@@ -369,7 +372,7 @@ export function UsageStatisticsView({ refresh }: { refresh: number }) {
 			requestGeneration.current = null;
 			clearInterval(timer);
 		};
-	}, [range, refresh]);
+	}, [range, refresh, suspended]);
 	return (
 		<div className="usage-statistics">
 			<div className="usage-toolbar">
