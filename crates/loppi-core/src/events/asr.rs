@@ -180,9 +180,11 @@ pub(super) fn recoverable_coverage(
     id: &str,
     version: &str,
 ) -> Result<Vec<CoverageRepair>, String> {
-    let mut stmt = db.prepare(
+    let mut stmt = db.prepare(&format!(
         "WITH children AS (
            SELECT t.id,t.state,t.source,t.started_ms,t.ended_ms,count(p.id) AS segment_count,
+              max(p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
+                  AND trim({PRECISE_BODY},{TEXT_WHITESPACE})!='') AS has_text,
               min(p.started_ms) FILTER(WHERE p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms) AS first_text,
               max(p.ended_ms) FILTER(WHERE p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms) AS last_text,
               max(p.started_ms<t.started_ms AND p.ended_ms>t.started_ms) AS left_clip,
@@ -201,7 +203,7 @@ pub(super) fn recoverable_coverage(
          -- A completed empty window already covers its audio. Offer to retry it
          -- only when the current scope has no visible transcript at all.
          WHERE (r.state='failed' OR (r.segment_count=0 AND NOT EXISTS(
-           SELECT 1 FROM children WHERE state='complete' AND first_text IS NOT NULL
+           SELECT 1 FROM children WHERE state='complete' AND has_text
          )) OR (?1='event' AND r.clipped
            AND (r.first_text IS NULL OR NOT EXISTS(SELECT 1 FROM precise_segments p WHERE p.task_id=r.id
              AND p.started_ms<r.keep_to AND p.ended_ms>r.keep_from
@@ -209,8 +211,8 @@ pub(super) fn recoverable_coverage(
          AND EXISTS(SELECT 1 FROM audio_blocks b WHERE b.media_path IS NOT NULL AND b.source=r.source
            AND b.started_ms<r.ended_ms AND b.ended_ms>r.started_ms
            AND (NOT r.clipped OR r.first_text IS NULL OR b.started_ms<r.keep_from OR b.ended_ms>r.keep_to))
-         ORDER BY r.id",
-    ).map_err(|error| error.to_string())?;
+         ORDER BY r.id"
+    )).map_err(|error| error.to_string())?;
     let rows = stmt
         .query_map(params![kind, id, version], |row| {
             Ok((
@@ -303,11 +305,11 @@ pub(super) fn usable_precise_text(
     (start, end, mask): (i64, i64, i64),
 ) -> Result<bool, String> {
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM precise_segments p JOIN transcript_tasks t
+        &format!("SELECT EXISTS(SELECT 1 FROM precise_segments p JOIN transcript_tasks t
            ON t.id=p.task_id AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
          WHERE t.target_kind=?1 AND t.target_id=?2 AND t.target_version=?3 AND t.state='complete'
-           AND p.started_ms>=?4 AND p.ended_ms<=?5 AND trim(p.text)!=''
-           AND ((p.source='microphone' AND ?6&1!=0) OR (p.source='system' AND ?6&2!=0)))",
+           AND p.started_ms>=?4 AND p.ended_ms<=?5 AND trim({PRECISE_BODY},{TEXT_WHITESPACE})!=''
+           AND ((p.source='microphone' AND ?6&1!=0) OR (p.source='system' AND ?6&2!=0)))"),
         params![kind, id, version, start, end, mask],
         |row| row.get(0),
     )

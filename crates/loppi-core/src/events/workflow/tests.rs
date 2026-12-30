@@ -900,6 +900,91 @@ fn all_empty_windows_still_require_explicit_retry_or_coarse_input() {
 }
 
 #[test]
+fn empty_result_remains_retryable_next_to_a_whitespace_only_result() {
+    let mut db = database();
+    let (tag, strategy) = settings(&db, Input::Precise, false);
+    block(&db);
+    db.execute("INSERT INTO audio_blocks(id,session_id,source,started_ms,ended_ms,sample_start,frames,bytes,media_path,retention_decision,analysis_state,speech_active)
+        VALUES('sys','session','system',?1,?2,0,?3,100,'media/sys.opus','retain','complete',1)", params![START,END,(END-START)*48]).unwrap();
+    let id = event_with_sources(&mut db, json!([tag]), 3);
+    complete(&mut db, id);
+    let empty = take_task(&mut db, CloudProvider::Asr, NOW + 1)
+        .unwrap()
+        .unwrap();
+    publish_asr(&mut db, &empty, &[], NOW + 2).unwrap();
+    let blank = take_task(&mut db, CloudProvider::Asr, NOW + 3)
+        .unwrap()
+        .unwrap();
+    publish_asr(
+        &mut db,
+        &blank,
+        &[crate::cloud::AsrUtterance {
+            start_ms: 0,
+            end_ms: 1000,
+            text: " \t　".into(),
+            speaker: None,
+            words: None,
+        }],
+        NOW + 4,
+    )
+    .unwrap();
+    let detail = event_detail(&db, id, 0, 10).unwrap();
+    assert_eq!(detail.processing_state, "no_transcript");
+    assert_eq!(detail.transcription.unwrap().empty, 2);
+    let result = change(
+        &mut db,
+        run(id, strategy, ManualInput::PreparePrecise),
+        NOW + 5,
+    );
+    assert_eq!(result["data"]["state"], "waiting_precise");
+    let retry = take_task(&mut db, CloudProvider::Asr, NOW + 6)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.id, empty.id);
+    assert_eq!(counts(&db), (2, 0));
+}
+
+#[test]
+fn reattached_correction_is_usable_by_waiting_and_manual_strategies() {
+    let mut db = database();
+    let (tag, strategy) = settings(&db, Input::Precise, true);
+    block(&db);
+    let id = event(&mut db, json!([tag]));
+    complete(&mut db, id);
+    let task = take_task(&mut db, CloudProvider::Asr, NOW + 1)
+        .unwrap()
+        .unwrap();
+    let utterance = |text: &str| crate::cloud::AsrUtterance {
+        start_ms: 0,
+        end_ms: 1000,
+        text: text.into(),
+        speaker: None,
+        words: None,
+    };
+    publish_asr(&mut db, &task, &[utterance("原句")], NOW + 2).unwrap();
+    let segment = event_detail(&db, id, 0, 10).unwrap().precise_segments[0].id;
+    let tx = db.transaction().unwrap();
+    crate::knowledge::correct_text(&tx, segment, "人工修订", NOW + 3).unwrap();
+    retranscribe_event_in(&tx, id, 2, NOW + 4).unwrap();
+    tx.commit().unwrap();
+    let replacement = take_task(&mut db, CloudProvider::Asr, NOW + 5)
+        .unwrap()
+        .unwrap();
+    publish_asr(&mut db, &replacement, &[utterance("")], NOW + 6).unwrap();
+    let detail = event_detail(&db, id, 0, 10).unwrap();
+    assert_eq!(detail.processing_state, "transcribed");
+    assert_eq!(detail.precise_segments[0].text, "人工修订");
+    refresh(&mut db, NOW + 7).unwrap();
+    assert_eq!(counts(&db).1, 1);
+    let manual = change(&mut db, run(id, strategy, ManualInput::Configured), NOW + 8);
+    assert_eq!(manual["data"]["reused"], true);
+    let llm = take_task(&mut db, CloudProvider::Llm, NOW + 9)
+        .unwrap()
+        .unwrap();
+    assert!(task_input(&db, &llm).unwrap().1.contains("人工修订"));
+}
+
+#[test]
 fn partial_precise_waits_for_repairable_clipping_but_not_an_empty_source() {
     for clipped in [false, true] {
         let mut db = database();

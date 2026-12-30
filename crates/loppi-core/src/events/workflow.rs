@@ -1022,7 +1022,7 @@ pub fn refresh(db: &mut Connection, now: i64) -> Result<(), String> {
     judge_due(&tx, now)?;
     let waiting =
         {
-            let mut statement = tx.prepare(
+            let mut statement = tx.prepare(&format!(
             "SELECT r.id,r.event_id,r.started_ms,r.ended_ms,r.source_mask,r.input,r.automatic
              FROM workflow_runs r
              WHERE r.input_hash IS NULL AND r.input_error IS NULL AND r.cancelled=0
@@ -1030,15 +1030,16 @@ pub fn refresh(db: &mut Connection, now: i64) -> Result<(), String> {
                    JOIN precise_segments p ON p.task_id=t.id
                    WHERE t.target_id=r.event_id AND t.target_kind=r.kind AND t.state='complete'
                      AND p.started_ms>=max(t.started_ms,r.started_ms)
-                     AND p.ended_ms<=min(t.ended_ms,r.ended_ms) AND trim(p.text)!=''
+                     AND p.ended_ms<=min(t.ended_ms,r.ended_ms)
+                     AND trim({PRECISE_BODY},{TEXT_WHITESPACE})!=''
                      AND ((p.source='microphone' AND r.source_mask&1!=0) OR
                           (p.source='system' AND r.source_mask&2!=0)))
                OR r.input='coarse' AND EXISTS(SELECT 1 FROM coarse_segments c
                    WHERE c.started_ms>=r.started_ms AND c.ended_ms<=r.ended_ms AND trim(c.text)!=''
                      AND ((c.source='microphone' AND r.source_mask&1!=0) OR
                           (c.source='system' AND r.source_mask&2!=0))))
-             ORDER BY r.created_ms,r.id",
-        ).map_err(|e| e.to_string())?;
+             ORDER BY r.created_ms,r.id"
+        )).map_err(|e| e.to_string())?;
             statement
                 .query_map([], |row| {
                     Ok((
