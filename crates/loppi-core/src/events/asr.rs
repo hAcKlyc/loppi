@@ -183,12 +183,14 @@ pub(super) fn recoverable_coverage(
     let mut stmt = db.prepare(&format!(
         "WITH children AS (
            SELECT t.id,t.state,t.source,t.started_ms,t.ended_ms,count(p.id) AS segment_count,
-              max(p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
-                  AND trim({PRECISE_BODY},{TEXT_WHITESPACE})!='') AS has_text,
+              max(trim({PRECISE_BODY},{TEXT_WHITESPACE})!='')
+                  FILTER(WHERE p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms) AS has_text,
               min(p.started_ms) FILTER(WHERE p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms) AS first_text,
               max(p.ended_ms) FILTER(WHERE p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms) AS last_text,
-              max(p.started_ms<t.started_ms AND p.ended_ms>t.started_ms) AS left_clip,
-              max(p.ended_ms>t.ended_ms AND p.started_ms<t.ended_ms) AS right_clip
+              max(trim({PRECISE_BODY},{TEXT_WHITESPACE})!='')
+                  FILTER(WHERE p.started_ms<t.started_ms AND p.ended_ms>t.started_ms) AS left_clip,
+              max(trim({PRECISE_BODY},{TEXT_WHITESPACE})!='')
+                  FILTER(WHERE p.ended_ms>t.ended_ms AND p.started_ms<t.ended_ms) AS right_clip
            FROM transcript_tasks t LEFT JOIN precise_segments p ON p.task_id=t.id
            WHERE t.target_kind=?1 AND t.target_id=?2 AND t.target_version=?3
              AND t.state IN ('failed','complete')
@@ -305,11 +307,13 @@ pub(super) fn usable_precise_text(
     (start, end, mask): (i64, i64, i64),
 ) -> Result<bool, String> {
     db.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM precise_segments p JOIN transcript_tasks t
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM precise_segments p JOIN transcript_tasks t
            ON t.id=p.task_id AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
          WHERE t.target_kind=?1 AND t.target_id=?2 AND t.target_version=?3 AND t.state='complete'
            AND p.started_ms>=?4 AND p.ended_ms<=?5 AND trim({PRECISE_BODY},{TEXT_WHITESPACE})!=''
-           AND ((p.source='microphone' AND ?6&1!=0) OR (p.source='system' AND ?6&2!=0)))"),
+           AND ((p.source='microphone' AND ?6&1!=0) OR (p.source='system' AND ?6&2!=0)))"
+        ),
         params![kind, id, version, start, end, mask],
         |row| row.get(0),
     )

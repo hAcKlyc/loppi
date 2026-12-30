@@ -985,6 +985,60 @@ fn reattached_correction_is_usable_by_waiting_and_manual_strategies() {
 }
 
 #[test]
+fn blank_utterance_crossing_a_confirmed_boundary_does_not_block_minutes() {
+    for (start, end) in [(START + 500, END), (START, END - 500)] {
+        let mut db = database();
+        let (_, strategy) = settings(&db, Input::Precise, false);
+        block(&db);
+        db.execute("DELETE FROM coarse_segments", []).unwrap();
+        db.execute("INSERT INTO audio_blocks(id,session_id,source,started_ms,ended_ms,sample_start,frames,bytes,media_path,retention_decision,analysis_state,speech_active)
+            VALUES('sys','session','system',?1,?2,0,?3,100,'media/sys.opus','retain','complete',1)", params![START,END,(END-START)*48]).unwrap();
+        transcribe_range(&mut db, START, END, EventSources::Both, NOW).unwrap();
+        for n in 0..2 {
+            let task = take_task(&mut db, CloudProvider::Asr, NOW + 1 + 2 * n)
+                .unwrap()
+                .unwrap();
+            let (start_ms, end_ms, text) = if task.source.as_deref() == Some("system") {
+                if start > START {
+                    (0, 1000, " \t　")
+                } else {
+                    (4000, 5000, " \t　")
+                }
+            } else {
+                (1200, 1800, "有效发言")
+            };
+            let sentence = crate::cloud::AsrUtterance {
+                start_ms,
+                end_ms,
+                text: text.into(),
+                speaker: None,
+                words: None,
+            };
+            publish_asr(&mut db, &task, &[sentence], NOW + 2 + 2 * n).unwrap();
+        }
+        let target = change(
+            &mut db,
+            Action::ConfirmRange {
+                started_ms: start,
+                ended_ms: end,
+                sources: EventSources::Both,
+                title: None,
+            },
+            NOW + 6,
+        );
+        let id = Uuid::parse_str(target["data"]["event_id"].as_str().unwrap()).unwrap();
+        asr::refresh(&mut db, NOW + 7).unwrap();
+        let detail = event_detail(&db, id, 0, 10).unwrap();
+        let progress = detail.transcription.unwrap();
+        assert_eq!(progress.empty, 1);
+        assert!(!progress.boundary_clipped);
+        let result = change(&mut db, run(id, strategy, ManualInput::Configured), NOW + 8);
+        assert_eq!(result["data"]["state"], "queued", "{result}");
+        assert_eq!(counts(&db), (2, 1));
+    }
+}
+
+#[test]
 fn partial_precise_waits_for_repairable_clipping_but_not_an_empty_source() {
     for clipped in [false, true] {
         let mut db = database();

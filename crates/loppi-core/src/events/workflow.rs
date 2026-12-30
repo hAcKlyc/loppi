@@ -1020,10 +1020,10 @@ pub fn after_rebuild(
 pub fn refresh(db: &mut Connection, now: i64) -> Result<(), String> {
     let tx = db.transaction().map_err(|e| e.to_string())?;
     judge_due(&tx, now)?;
-    let waiting =
-        {
-            let mut statement = tx.prepare(&format!(
-            "SELECT r.id,r.event_id,r.started_ms,r.ended_ms,r.source_mask,r.input,r.automatic
+    let waiting = {
+        let mut statement = tx
+            .prepare(&format!(
+                "SELECT r.id,r.event_id,r.started_ms,r.ended_ms,r.source_mask,r.input,r.automatic
              FROM workflow_runs r
              WHERE r.input_hash IS NULL AND r.input_error IS NULL AND r.cancelled=0
              AND (r.input='precise' AND EXISTS(SELECT 1 FROM transcript_tasks t
@@ -1039,23 +1039,24 @@ pub fn refresh(db: &mut Connection, now: i64) -> Result<(), String> {
                      AND ((c.source='microphone' AND r.source_mask&1!=0) OR
                           (c.source='system' AND r.source_mask&2!=0))))
              ORDER BY r.created_ms,r.id"
-        )).map_err(|e| e.to_string())?;
-            statement
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, bool>(6)?,
-                    ))
-                })
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?
-        };
+            ))
+            .map_err(|e| e.to_string())?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, bool>(6)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
     let mut dispatched = 0;
     for (id, event_id, start, end, mask, kind, automatic) in waiting {
         let Some(scope) = scope(&tx, &event_id)? else {
