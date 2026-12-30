@@ -14,7 +14,7 @@ review: "ready for development（用户已确认，产品与架构选择已收�
 ## 执行须知（给空 session 的你）
 
 - 先读 [贡献约定](../../CONTRIBUTING.md)、[架构](../ARCHITECTURE.md)、[处理算法](../tech_docs/algorithms.md)、[云用量](../tech_docs/cloud_usage.md)、[诊断与验证](../tech_docs/diagnostics-and-verification.md) 和 [隐私说明](../../PRIVACY.md)。再读 [Grain 选型与实测](../research/2026-12-31-lightweight-agent/rust/README.md)、第 4 节的历史评测和第 7 节的源码入口。下文用符号名定位行为，便于在分支合并后复核。
-- `0.1.36` 为文档预留编号。用户已确认，合入目标为 `dev/0.1.35`，五类任务、验证、回放、两端回归及文档一次交付，全部通过后统一上线。第 6 节的验收线为建议值，尚未实测。
+- `0.1.36` 为文档预留编号。用户已确认，合入目标为 `dev/0.1.35`，五类任务、验证、回放、两端回归及文档一次交付，全部通过后统一上线。第 6 节保留评测前的验收线。实测结果、配置选择和未决项见[评测报告](../research/2026-12-31-grain-migration/REPORT.md)。
 - 写稿时核对了 `v0.1.34`（`205d66f`）和 `dev/0.1.35` 至 `ead30a8`。当前工作树 `dev/0.1.32` 较旧。开发时以迁移前最后一个完整集成提交为基线，保留精转匿名编号和就绪判断、预算沿用、无字空窗处理、事件删除等已有行为。
 
 ## 1. 产品目标与边界
@@ -89,6 +89,8 @@ DeepSeek 在思考开启时支持 `tool_choice=auto`，此时不能强制指定�
 | 策略、验证 | 保持低强度思考与各自正文格式 |
 
 如果事件类因漏调工具未达到第 6 节标准，在评测构建中将事件类统一改为关闭思考并指定工具，按同一清单重新对比效果、时延、成本和成功率。单列两个方案的得失。最终只保留一套达标设置，运行时不做动态切换。截图原图与工具组合也须真实验证。
+
+> 开发期实测后，整理和重整保留低强度思考及自动选择。重建关闭思考并指定工具，直接接收一场事件，由 Core 转成原发布格式。截图同样关闭思考并指定工具。策略及验证保留低强度思考和正文返回。该配置仍待正式复验，详见[各批对照](../research/2026-12-31-grain-migration/REPORT.md)。
 
 ### 3.4 只保留现有可靠性约束
 
@@ -211,7 +213,7 @@ DeepSeek 在思考开启时支持 `tool_choice=auto`，此时不能强制指定�
 - 从 [Core 任务分发](../../crates/loppi-core/src/main.rs) 的 `process_cloud_task`、`publish_cloud`、`ConfigureCloud` 和 [现有传输](../../crates/loppi-core/src/cloud.rs) 的 `chat`、`chat_markdown`、`describe_image`、`verify_llm` 查全所有入口。[用量授权](../../crates/loppi-core/src/usage.rs)与[领取代次](../../crates/loppi-core/src/task_runtime.rs)保留现有职责。
 - 核对 [窗口与发布](../../crates/loppi-core/src/events.rs)、[FIT 指令](../../crates/loppi-core/src/events/fit_prompt.txt)、[重建](../../crates/loppi-core/src/events/rebuild.rs)、[重整](../../crates/loppi-core/src/events/reorganization.rs)、[确认结束](../../crates/loppi-core/src/events/completion.rs)、[策略与标签](../../crates/loppi-core/src/events/workflow.rs)及[截图](../../crates/loppi-core/src/moments.rs)的现行输入和发布语义。
 - 复用 [输入校验与审计](../../scripts/evaluate_event_prompt.py) 的 `verify_source`、`audit_case`，[配对回放脚本](../../scripts/compare_transcript_inputs.py) 和 [Core 回放测试](../../crates/loppi-core/src/events/understanding_replay_tests.rs)。旧入口直接调 `cloud::chat` 且有历史超时设置，不能原样充当新旧对照。保留 `--allow-paid` 和 `LOPPI_REAL_UNDERSTANDING_ALLOW=1` 的显式外发控制。
-- [Grain 结束行为测试](../research/2026-12-31-lightweight-agent/rust/end_tests.rs) 已用真实库和模拟模型验证循环行为。真实 Flash 的调用概率、效果、时延及费用仍需按本 PRD 验证。
+- [Grain 结束行为测试](../research/2026-12-31-lightweight-agent/rust/end_tests.rs) 已用真实库和模拟模型验证循环行为。真实 Flash 的测量范围及缺口见[评测报告](../research/2026-12-31-grain-migration/REPORT.md)。
 
 ## 执行台账
 
@@ -226,12 +228,14 @@ DeepSeek 在思考开启时支持 `tool_choice=auto`，此时不能强制指定�
 单一批次，基线 ead30a8，范围为 loppi-core、依赖及许可、回放工具、评测报告和相关文档。其他工作树的在途修改不在本批次内。
 
 - [x] Grain 入口和五类业务、验证迁移。
-- [ ] 同一基线双构建、样本冻结、离线与真实评测、结果分析。
-- [ ] 测试、构建、文档与许可、跨平台回归和独立评审。
+- [x] 同一基线双构建、样本冻结、离线核对与开发期真实对照。提交[评测报告及脱敏明细](../research/2026-12-31-grain-migration/REPORT.md)。
+- [x] 集成树本地验证、文档与许可、需求覆盖、异常流程和架构独立评审。
+- [ ] 以 95bae92 为旧版基线，完成集成版全量付费复测，复核整理遗漏、连续回放与截图费用并通过第 6 节验收。
+- [ ] Windows 完整构建及 macOS、Windows 实机升级、录音和桌面流程验收。
 
 ### 待用户决策
 
-无。真实付费结果及两端体验目前待验证，均为发布条件。
+当前维持原验收门槛和暂缓发布的判断。正式复验在原 DeepSeek 连接返回 HTTP 402 后中断，未自行充值或更换账号。原连接恢复后再做全量复验。若整理事实覆盖或截图费用仍不达标，按第 6 节提交差异供产品决策。
 
 ### 进展日志
 
@@ -239,3 +243,5 @@ DeepSeek 在思考开启时支持 `tool_choice=auto`，此时不能强制指定�
 
 - 2026-12-31 已将五类任务和验证接到统一入口，Core 全量测试 559 项通过，29 项需单独运行。已核对 120 个主样本与 12 条连续回放的双侧初态哈希。对照中的流程、输入和连接使用隔离状态。
 - 2026-12-31 用户指定最终合入 dev/0.1.35，已向在该分支处理精转恢复的会话发送协调信息。独立分支和文件名中的 0.1.36 只用于开发识别，不修改发行版本。
+- 2026-12-31 迁移实现 `e651509`。已协调另一会话并在独立工作区将 `95bae92` 的 19 项修复和迁移合并为 `9017c9b`。同一代码树在 macOS arm64 通过 `npm run verify` 全部 28 项，Core 584 项通过、0 项失败、29 项默认忽略，长测另跑通过。另通过 `cargo check --workspace --locked`、云调用专项 27 项、评测脚本评分测试 2 项和 Ruff。复核后修正重试分类、预览计量和 Grain 执行器嵌套。需求、异常流程及架构复核通过。
+- 2026-12-31 两侧 134 对业务初态一致，另有连接验证。开发期按场景汇总 360 对，整理事实覆盖下降 2.116 个百分点，截图单份成功成本增加 17.3%。0.1.35 正式复验主集仅 82 对有双侧记录，其中 75 对都交付。Windows 目标 Grain 库检查通过，Core 交叉编译缺 `x86_64-w64-mingw32-gcc`。保留 in-progress，不可发布。
