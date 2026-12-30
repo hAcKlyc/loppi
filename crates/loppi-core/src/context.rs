@@ -391,8 +391,8 @@ fn list(db: &Connection, q: &Query, a: &api::ListArgs, id: Uuid) -> Result<Value
         .clamp(range.from_ms, range.to_ms);
     let mut start = range.from_ms + (earliest - range.from_ms) / SLICE * SLICE;
     let mut seen = std::collections::HashSet::new();
-    // A named event reaching back across a slice was already seen, or
-    // precedes the cursor. Everything else in a later slice sorts after all
+    // A whole event or manual range reaching back across a slice was already
+    // seen or precedes the cursor. Other rows in a later slice sort after all
     // accepted rows in this one. Retain one lookahead even on exact pages.
     while start < range.to_ms && items.len() <= page.limit {
         let end = start.saturating_add(SLICE).min(range.to_ms);
@@ -418,10 +418,14 @@ fn list(db: &Connection, q: &Query, a: &api::ListArgs, id: Uuid) -> Result<Value
             if mask(Some(t.sources)) & m == 0 {
                 continue;
             }
+            // Only a whole manual range has workflow metadata. Clipped
+            // pieces sharing a manual ID still have distinct selectors.
+            if let Some(owner) = t.id.or(t.manual_range_id.filter(|_| t.workflow.is_some()))
+                && !seen.insert(owner)
+            {
+                continue;
+            }
             let (key, from, to) = if let Some(event) = t.id {
-                if !seen.insert(event) {
-                    continue;
-                }
                 let (from, to) = sql(db.query_row(
                     "SELECT started_ms,ended_ms FROM named_events WHERE id=?1",
                     [event.to_string()],
@@ -766,7 +770,7 @@ fn record(db: &Connection, kind: &str, id: &str) -> Result<Option<Value>> {
     let screenshot = if kind == "ocr" {
         sql(db.query_row("SELECT ocr_state,image_summary,image_transcript,ocr_text FROM moments WHERE id=?1",[id],|r| {
             let summary: Option<String> = r.get(1)?;
-            let transcript: Option<String> = r.get(2)?;
+            let transcript = r.get::<_,Option<String>>(2)?.filter(|s|!s.trim().is_empty());
             let ocr: Option<String> = r.get(3)?;
             Ok(json!({"ocr_state":r.get::<_,Option<String>>(0)?,"has_summary":summary.is_some(),"text_origin":if transcript.is_some(){"image_understanding"}else{"ocr"},"summary_characters":summary.as_ref().map(|s|s.chars().count()).unwrap_or(0),"transcript_start":if summary.is_some() || transcript.is_some(){summary.as_ref().map(|s|s.chars().count()).unwrap_or(0)+1}else{0},"text_available":summary.as_ref().is_some_and(|s|!s.trim().is_empty()) || transcript.as_ref().or(ocr.as_ref()).is_some_and(|s|!s.trim().is_empty())}))
         }).optional())?

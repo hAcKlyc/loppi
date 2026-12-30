@@ -59,7 +59,30 @@ pub fn init(db: &Connection) -> Result<(), String> {
           VALUES('ocr',new.id,NULL,new.anchor_ms,new.anchor_ms+1,
             coalesce(new.image_summary,'')||char(10)||coalesce(new.image_transcript,new.ocr_text,''));
         END;
-    ")
+    ")?;
+    // Reindex existing screenshots once too. Keep the provider response
+    // unchanged so readers can distinguish local OCR from a cloud transcript.
+    crate::storage::migrate(
+        db,
+        "moment_empty_transcript_ocr_v1",
+        &format!(
+            "
+        DROP TRIGGER IF EXISTS moment_image_update;
+        CREATE TRIGGER moment_image_update AFTER UPDATE OF image_summary,image_transcript ON moments
+        WHEN new.kind='screenshot' BEGIN
+          DELETE FROM search_records WHERE kind='ocr' AND item_id=new.id;
+          INSERT INTO search_records(kind,item_id,source,started_ms,ended_ms,text)
+          VALUES('ocr',new.id,NULL,new.anchor_ms,new.anchor_ms+1,
+            coalesce(new.image_summary,'')||char(10)||
+            CASE WHEN trim(new.image_transcript,{ws})!='' THEN new.image_transcript
+                 ELSE coalesce(new.ocr_text,'') END);
+        END;
+        UPDATE moments SET image_transcript=image_transcript WHERE kind='screenshot'
+          AND trim(image_transcript,{ws})='' AND trim(ocr_text,{ws})!='';
+    ",
+            ws = crate::knowledge::TEXT_WHITESPACE
+        ),
+    )
 }
 
 fn name(kind: MomentKind) -> &'static str {
@@ -540,6 +563,56 @@ pub fn orphan(db: &Connection, name: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_image_transcript_keeps_local_ocr_searchable() {
+        let mut db = crate::Store::new(Connection::open_in_memory().unwrap())
+            .unwrap()
+            .db;
+        configured(&db);
+        saved(&mut db, 1000);
+        let search = |db: &Connection| {
+            crate::knowledge::search(db, Some("original"), 0, 3000, None, 0, 20)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(search(&db), 1);
+        let t = crate::events::take_task(&mut db, loppi_protocol::CloudProvider::Llm, 2000)
+            .unwrap()
+            .unwrap();
+        publish_image(
+            &mut db,
+            &t,
+            serde_json::json!({"summary":"图片摘要","transcript":""}),
+            3000,
+        )
+        .unwrap();
+        assert_eq!(
+            list(&db, 0, 3000, 0, 20).unwrap()[0].ocr_text.as_deref(),
+            Some("local original")
+        );
+        assert_eq!(search(&db), 1);
+        // Simulate the old index and verify startup repairs only its derived text.
+        db.execute(
+            "UPDATE search_records SET text='旧摘要' WHERE kind='ocr'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "DELETE FROM core_migrations WHERE name='moment_empty_transcript_ocr_v1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(search(&db), 0);
+        init(&db).unwrap();
+        assert_eq!(search(&db), 1);
+        db.execute(
+            "UPDATE moments SET image_transcript='云端正文' WHERE kind='screenshot'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(search(&db), 0);
+    }
 
     fn saved(db: &mut Connection, at: i64) -> MomentView {
         let tx = db.transaction().unwrap();

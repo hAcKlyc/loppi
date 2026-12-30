@@ -258,6 +258,7 @@ fn semantic_failure(error: &str) -> bool {
         "reorganization_",
         "event_",
         "no_coarse_text",
+        "understanding_input_too_large",
         "local speech worker",
         "invalid VAD",
         "coarse response",
