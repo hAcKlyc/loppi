@@ -743,7 +743,107 @@ fn a_fixed_manual_range_requires_its_whole_visible_scope() {
 }
 
 #[test]
-fn partial_precise_only_waits_for_a_recoverable_missing_source() {
+fn completed_empty_window_and_recording_gap_allow_precise_minutes() {
+    let mut db = database();
+    let (tag, strategy) = settings(&db, Input::Precise, false);
+    block(&db);
+    db.execute_batch(
+        "UPDATE audio_blocks SET ended_ms=3000,frames=96000 WHERE id='block';
+         INSERT INTO media_gaps(id,source,started_ms,ended_ms,reason)
+           VALUES('gap','microphone',3000,4000,'source_failure');
+         INSERT INTO audio_blocks(id,session_id,source,started_ms,ended_ms,sample_start,frames,bytes,media_path,retention_decision,analysis_state,speech_active)
+           VALUES('tail','session','microphone',4000,6000,144000,96000,100,'media/tail.opus','retain','complete',1);",
+    )
+    .unwrap();
+    let id = event(&mut db, json!([tag]));
+    complete(&mut db, id);
+    let first = take_task(&mut db, CloudProvider::Asr, NOW + 1)
+        .unwrap()
+        .unwrap();
+    publish_asr(
+        &mut db,
+        &first,
+        &[crate::cloud::AsrUtterance {
+            start_ms: 0,
+            end_ms: 1_000,
+            text: "精转会议内容".into(),
+            speaker: None,
+            words: None,
+        }],
+        NOW + 2,
+    )
+    .unwrap();
+    let action = || run(id, strategy, ManualInput::Configured);
+    assert_eq!(
+        change(&mut db, action(), NOW + 3)["error"]["code"],
+        "precise_input_unavailable"
+    );
+    let tail = take_task(&mut db, CloudProvider::Asr, NOW + 4)
+        .unwrap()
+        .unwrap();
+    publish_asr(&mut db, &tail, &[], NOW + 5).unwrap();
+
+    let detail = event_detail(&db, id, 0, 10).unwrap();
+    assert_eq!(detail.processing_state, "partial_transcript");
+    let progress = detail.transcription.unwrap();
+    assert_eq!(
+        (progress.total, progress.complete, progress.empty),
+        (2, 2, 1)
+    );
+    assert_eq!(detail.audio_coverage[0].duration_ms, 1_000);
+    let result = change(&mut db, action(), NOW + 6);
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["data"]["state"], "queued");
+    assert_eq!(result["data"]["input"], "precise");
+    assert_eq!(counts(&db), (2, 1));
+    assert!(
+        take_task(&mut db, CloudProvider::Asr, NOW + 7)
+            .unwrap()
+            .is_none()
+    );
+    let next = take_task(&mut db, CloudProvider::Llm, NOW + 8)
+        .unwrap()
+        .unwrap();
+    let (_, input) = task_input(&db, &next).unwrap();
+    assert!(input.contains("精转会议内容"));
+    assert!(!input.contains("确认周四交付"));
+}
+
+#[test]
+fn all_empty_windows_still_require_explicit_retry_or_coarse_input() {
+    let mut db = database();
+    let (tag, strategy) = settings(&db, Input::Precise, false);
+    block(&db);
+    let id = event(&mut db, json!([tag]));
+    complete(&mut db, id);
+    let task = take_task(&mut db, CloudProvider::Asr, NOW + 1)
+        .unwrap()
+        .unwrap();
+    publish_asr(&mut db, &task, &[], NOW + 2).unwrap();
+
+    let result = change(&mut db, run(id, strategy, ManualInput::Configured), NOW + 3);
+    assert_eq!(result["error"]["code"], "precise_input_unavailable");
+    assert_eq!(result["error"]["details"]["precise_state"], "no_transcript");
+    assert!(
+        take_task(&mut db, CloudProvider::Asr, NOW + 4)
+            .unwrap()
+            .is_none()
+    );
+    let waiting = change(
+        &mut db,
+        run(id, strategy, ManualInput::PreparePrecise),
+        NOW + 5,
+    );
+    assert_eq!(waiting["data"]["state"], "waiting_precise");
+    let retry = take_task(&mut db, CloudProvider::Asr, NOW + 6)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.id, task.id);
+    assert_eq!(counts(&db), (1, 0));
+}
+
+#[test]
+fn partial_precise_waits_for_repairable_clipping_but_not_an_empty_source() {
     for clipped in [false, true] {
         let mut db = database();
         let (_, strategy) = settings(&db, Input::Precise, false);
@@ -798,7 +898,9 @@ fn partial_precise_only_waits_for_a_recoverable_missing_source() {
             }
         }
         let scope = scope(&db, &id.to_string()).unwrap().unwrap();
-        assert!(!ready_precise(&db, &scope).unwrap());
+        assert_eq!(ready_precise(&db, &scope).unwrap(), !clipped);
+        refresh(&mut db, NOW + 6).unwrap();
+        assert_eq!(counts(&db), (2, if clipped { 0 } else { 1 }));
         db.execute("UPDATE audio_blocks SET media_path=NULL WHERE id='sys'", [])
             .unwrap();
         if clipped {

@@ -198,7 +198,11 @@ pub(super) fn recoverable_coverage(
            FROM children
          )
          SELECT r.id,r.state='complete' AND r.clipped,r.keep_from,r.keep_to FROM repairs r
-         WHERE (r.state='failed' OR r.segment_count=0 OR (?1='event' AND r.clipped
+         -- A completed empty window already covers its audio. Offer to retry it
+         -- only when the current scope has no visible transcript at all.
+         WHERE (r.state='failed' OR (r.segment_count=0 AND NOT EXISTS(
+           SELECT 1 FROM children WHERE state='complete' AND first_text IS NOT NULL
+         )) OR (?1='event' AND r.clipped
            AND (r.first_text IS NULL OR NOT EXISTS(SELECT 1 FROM precise_segments p WHERE p.task_id=r.id
              AND p.started_ms<r.keep_to AND p.ended_ms>r.keep_from
              AND (p.started_ms<r.keep_from OR p.ended_ms>r.keep_to)))))
