@@ -148,6 +148,9 @@
       return items;
     }
     let fixtureItems = itemsFor(day(22));
+    const saved = i => !!(i.id || i.has_moments);
+    const covered = scene === 'empty' ? [] : [day(19), day(20), day(21), day(22)];
+    const days = covered.filter(at => itemsFor(at).some(saved));
     const paragraphs = [
       '我们先从一个具体的回看场景开始。昨天讨论的内容很多，今天再打开记录时，我希望先知道这是哪一段对话，再决定是阅读摘要、查看原话，还是从某个时刻重新听一遍。',
       '我同意把内容放在最前面，不过来源也需要容易找到。例如有些话来自麦克风，有些来自电脑里的会议声音；两路文字同时出现时，来源标签应该清楚，但不必比正文更醒目。',
@@ -248,16 +251,15 @@
       if (request.type === 'draft_clears') return response({generation:0,ranges:[]});
       if (request.type === 'workflow') return response({result:{ok:true,data:{runs:[],strategies:[],revision:1,config:{tags:[],strategies:[]}}}});
       if (request.type === 'vocabulary') return response({result:{ok:true,data:{entries:[],settings:{llm:true,local_asr:true,cloud_asr:false}}}});
-      if (request.type === 'calendar_days') return response({ days: scene === 'empty' ? [] : [day(19), day(20), day(21), day(22)] });
+      if (request.type === 'calendar_days') return response({ days, material_days: covered.filter(at => !days.includes(at)) });
       if (request.type === 'calendar_adjacent') {
-        const days = scene === 'empty' ? [] : [day(19), day(20), day(21), day(22)];
         return response({ newer_ms: days.find(at => at >= request.to_ms) ?? null, older_ms: days.findLast(at => at < request.from_ms) ?? null });
       }
       if (request.type === 'timeline') {
         await wait(150);
         if (scene === 'error') throw Error('模拟读取失败，请重试；此请求没有连接真实数据');
         fixtureItems = itemsFor(request.from_ms);
-        return response({ items: fixtureItems, gaps: showFixtureGaps ? [
+        return response({ items: fixtureItems.filter(saved), materials: request.include_materials ? fixtureItems.filter(i => !saved(i)) : [], gaps: showFixtureGaps ? [
           { source: 'microphone', started_ms: request.from_ms + 17 * 3600000, ended_ms: request.from_ms + (17 * 60 + 12) * 60000, reason: 'source_failure' },
           { source: 'system', started_ms: request.from_ms + 19 * 3600000, ended_ms: request.from_ms + (19 * 60 + 6) * 60000, reason: 'manual_pause' },
         ] : [] });
@@ -333,7 +335,8 @@
         : scene === 'recording' ? result.recording
         : scene === 'empty' ? !!result.empty
         : scene === 'error' ? result.errors.length > 0
-        : ['offline','balance','blocked'].includes(scene) ? result.cards === 1 && document.querySelector('.event-card').textContent.includes('周三前确认交付日期。')
+        : ['raw','offline','balance','blocked'].includes(scene) ? result.cards === 0 && !!result.empty && !!document.querySelector('.day-map-event.raw')
+        : ['mixed','retained','late'].includes(scene) ? result.cards === 1
         : result.cards === 3;
       evidence.dataset.ready = String(result.ready);
       evidence.dataset.scene = scene;

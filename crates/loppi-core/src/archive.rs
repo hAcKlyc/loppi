@@ -1,3 +1,4 @@
+use crate::knowledge::TEXT_WHITESPACE;
 use loppi_protocol::EventSources;
 use loppi_protocol::platform::OpenOptions;
 use rusqlite::{Connection, Row, params};
@@ -518,10 +519,12 @@ pub fn export(
             db,
             &spool,
             "coarse.jsonl",
-            "SELECT c.id,c.source,c.started_ms,c.ended_ms,c.text FROM coarse_segments c
-           WHERE c.started_ms<?2 AND c.ended_ms>?1 AND
+            &format!(
+                "SELECT c.id,c.source,c.started_ms,c.ended_ms,c.text FROM coarse_segments c
+           WHERE c.started_ms<?2 AND c.ended_ms>?1 AND trim(c.text,{TEXT_WHITESPACE})!='' AND
            ((c.source='microphone' AND ?3&1!=0) OR (c.source='system' AND ?3&2!=0))
-           ORDER BY c.started_ms,c.id",
+           ORDER BY c.started_ms,c.id"
+            ),
             start,
             end,
             mask,
@@ -538,21 +541,23 @@ pub fn export(
             db,
             &spool,
             "precise.jsonl",
-            "SELECT p.id,p.source,p.started_ms,p.ended_ms,p.text,
-             (SELECT c.text FROM text_corrections c WHERE c.current_segment_id=p.id
-                AND c.state='active' ORDER BY c.updated_ms DESC LIMIT 1),
+            &format!("SELECT p.id,p.source,p.started_ms,p.ended_ms,p.text,fix.text AS correction,
              identity.speaker,identity.person_id,identity.person_name,
              identity.person_origin,t.target_kind,t.target_id
            FROM precise_segments p JOIN transcript_tasks t ON t.id=p.task_id AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
            JOIN precise_identity_projection identity ON identity.segment_id=p.id
+           LEFT JOIN text_corrections fix ON fix.id=(
+             SELECT c.id FROM text_corrections c WHERE c.current_segment_id=p.id
+                AND c.state='active' ORDER BY c.updated_ms DESC LIMIT 1)
            LEFT JOIN named_events e ON t.target_kind='event' AND e.id=t.target_id
            LEFT JOIN manual_ranges r ON t.target_kind='range' AND r.id=t.target_id
            WHERE t.state='complete' AND p.started_ms<?2 AND p.ended_ms>?1
+             AND trim(coalesce(fix.text,p.text),{TEXT_WHITESPACE})!=''
              AND ((p.source='microphone' AND ?3&1!=0) OR (p.source='system' AND ?3&2!=0))
              AND ((e.deleted_ms IS NULL AND e.id IS NOT NULL AND
                t.target_version=printf('%d:%d:%d',e.source_mask,e.started_ms,e.ended_ms))
                OR (r.id IS NOT NULL AND t.target_version=cast(r.revision AS TEXT)))
-           ORDER BY p.started_ms,p.id",
+           ORDER BY p.started_ms,p.id"),
             start,
             end,
             mask,
@@ -802,6 +807,74 @@ pub fn export(
 mod tests {
     use super::*;
     use crate::cleanup;
+
+    #[test]
+    fn search_and_export_filter_blank_text_after_corrections_before_paging() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut db = crate::Store::new(Connection::open_in_memory().unwrap())
+            .unwrap()
+            .db;
+        let corrected = Uuid::new_v4();
+        let range = Uuid::new_v4();
+        db.execute_batch(&format!(
+            "INSERT INTO coarse_segments VALUES
+             ('{}','b','s','microphone',10,20,'未归档文本','test'),
+             ('{}','b','s','microphone',80,90,char(9,10,32,12288),'test');
+             INSERT INTO manual_ranges VALUES ('{range}',30,80,1,1);
+             INSERT INTO cloud_tasks(id,provider,target_kind,target_id,target_version,
+                 model_id,processor_version,started_ms,ended_ms,source,state,created_ms,updated_ms)
+             VALUES ('t','asr','range','{range}','1','test','test',30,80,'microphone','complete',0,0);
+             INSERT INTO precise_segments VALUES
+             ('{corrected}','t','microphone',30,40,'','t',NULL),
+             ('{}','t','microphone',50,60,char(160,13),'t',NULL);",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4()
+        ))
+        .unwrap();
+        let tx = db.transaction().unwrap();
+        crate::knowledge::correct_text(&tx, corrected, "人工修订", 100).unwrap();
+        tx.commit().unwrap();
+        for (offset, expected) in [(0, "人工修订"), (1, "未归档文本")] {
+            let hits = crate::knowledge::search(&db, None, 0, 100, None, offset, 1).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].text, expected);
+        }
+        let path = directory.path().join("transcript.tar");
+        let counts = export(
+            &db,
+            directory.path(),
+            0,
+            100,
+            EventSources::Both,
+            false,
+            false,
+            &path,
+            &Mutex::new(()),
+        )
+        .unwrap();
+        assert_eq!(counts, (0, 2));
+        let mut tar = tar::Archive::new(File::open(path).unwrap());
+        let mut lines = Vec::new();
+        for entry in tar.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            if matches!(
+                entry.path().unwrap().to_str(),
+                Some("coarse.jsonl" | "precise.jsonl")
+            ) {
+                let mut body = String::new();
+                entry.read_to_string(&mut body).unwrap();
+                lines.extend(
+                    body.lines()
+                        .map(|line| serde_json::from_str::<Value>(line).unwrap()),
+                );
+            }
+        }
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["text"], "未归档文本");
+        assert_eq!(lines[1]["text"], "人工修订");
+        assert_eq!(lines[1]["corrected"], true);
+    }
 
     #[test]
     fn recovery_is_paged_and_never_claims_a_new_live_export() {

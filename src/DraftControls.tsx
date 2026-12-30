@@ -1,8 +1,9 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
-import { core, dayBounds, type TimelineItem } from "./api";
+import { dayBounds, type TimelineItem, timelineDay } from "./api";
 import { Button, Modal, SurfaceButton, TextArea } from "./Controls";
+import { useReadsSuspended } from "./DesktopLifecycle";
 import {
 	contains,
 	type DetailDraft,
@@ -18,6 +19,7 @@ import {
 } from "./detail-drafts";
 
 export function useDraftControls() {
+	const suspended = useReadsSuspended();
 	const [mode, setMode] = useState<"list" | "restart" | "quit" | null>(null);
 	useEffect(() => {
 		if (!isTauri()) return;
@@ -25,6 +27,12 @@ export function useDraftControls() {
 			if (getDrafts().length) setMode("quit");
 			else void invoke("quit_after_drafts");
 		});
+		return () => {
+			void remove.then((unlisten) => unlisten());
+		};
+	}, []);
+	useEffect(() => {
+		if (!isTauri() || suspended) return;
 		const refresh = () => {
 			void verifyDrafts(true);
 		};
@@ -36,9 +44,8 @@ export function useDraftControls() {
 		return () => {
 			window.removeEventListener("focus", refresh);
 			window.clearInterval(timer);
-			void remove.then((unlisten) => unlisten());
 		};
-	}, []);
+	}, [suspended]);
 	return { mode, setMode };
 }
 
@@ -75,11 +82,11 @@ export function DraftDialogs({
 		setError("");
 		try {
 			const [from_ms, to_ms] = dayBounds(new Date(d.at));
-			const { items } = await core<{
-				type: "timeline";
-				id: string;
-				items: TimelineItem[];
-			}>({ type: "timeline", from_ms, to_ms });
+			const { items, materials } = await timelineDay(
+				from_ms,
+				to_ms,
+				"with-materials",
+			);
 			if (
 				!(await verifyDrafts()) ||
 				removed ||
@@ -88,7 +95,7 @@ export function DraftDialogs({
 			)
 				return;
 			const source = d.sentence?.source ?? d.item.sources;
-			const atTime = items.filter(
+			const atTime = [...items, ...materials].filter(
 				(i) => contains(i, d.at) && sameSource(source, i.sources),
 			);
 			const item =

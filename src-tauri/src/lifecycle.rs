@@ -25,6 +25,8 @@ use Phase::*;
 pub struct View {
     phase: Phase,
     sequence: u64,
+    observation_floor: u64,
+    playback_epoch: u64,
     message: String,
 }
 
@@ -41,13 +43,16 @@ impl View {
             (
                 Running | Connecting | Disconnected,
                 Connecting | Running | Disconnected | Updating | Stopping
-            ) | (Updating, Running)
+            ) | (Updating, Running | Finished)
                 | (Stopping, Unconfirmed | Finished)
                 | (Unconfirmed, Checking | Continuing | Stopping)
                 | (Checking, Unconfirmed)
                 | (Continuing, Running | Unconfirmed)
         );
         if valid {
+            if matches!(next, Updating | Stopping) {
+                self.playback_epoch += 1;
+            }
             self.phase = next;
             self.message = message;
             self.sequence += 1;
@@ -66,6 +71,13 @@ fn set(app: &AppHandle, next: Phase, message: String) -> bool {
         if !view.transition(next, message) {
             return false;
         }
+        if matches!(next, Connecting | Updating | Stopping) {
+            let runtime = app.state::<Arc<EntryRuntime>>();
+            if next != Connecting {
+                runtime.suspend();
+            }
+            view.observation_floor = runtime.invalidate_observation();
+        }
         view.clone()
     };
     let _ = app.emit_to("main", "loppi-lifecycle", snapshot);
@@ -75,10 +87,15 @@ fn set(app: &AppHandle, next: Phase, message: String) -> bool {
 pub fn listen(app: &AppHandle) {
     let host = app.clone();
     loppi_protocol::set_gui_recovery_listener(move |status| {
+        crate::startup::mark(match &status {
+            None => "handshake_begin",
+            Some(Ok(())) => "handshake_ready",
+            Some(Err(_)) => "handshake_error",
+        });
         let (phase, message) = match status {
             None => (Connecting, String::new()),
             Some(Ok(())) => (Running, String::new()),
-            Some(Err(reason)) => (Disconnected, reason),
+            Some(Err(reason)) => (Disconnected, connection_message(&reason)),
         };
         if desktop_lifecycle(host.clone()).phase != Updating {
             set(&host, phase, message);
@@ -86,14 +103,59 @@ pub fn listen(app: &AppHandle) {
     });
 }
 
+// Do not put raw OS/transport errors into a user-facing connection banner.
+fn connection_message(reason: &str) -> String {
+    match reason {
+        "后台来自更新的 loppi，请打开已安装的最新版本"
+        | "另一个版本的 loppi 正在使用后台，请退出旧版应用后重试"
+        | "loppi 后台仍在结束任务，请稍后重试" => reason.to_owned(),
+        _ => "暂时无法连接本机后台，请稍后重试".into(),
+    }
+}
+
+// Quit and owner inspection can fail before reaching Core. Those errors
+// include OS details and paths. Only project actionable, content-free text.
+pub(crate) fn shutdown_message(reason: &str) -> &'static str {
+    match reason {
+        "后台版本已改变，未向其他版本发出退出指令" | "后台版本已改变，请使用对应版本的应用" => {
+            "另一个版本的 loppi 正在运行，请先退出该版本再重试"
+        }
+        "无法停止回放，请重试" | "停止回放超时，请重试" => {
+            "回放尚未停止，请稍后重试"
+        }
+        _ => "暂时无法确认后台是否已停止，请稍后重试",
+    }
+}
+
+pub fn playback_allowed(app: &AppHandle) -> bool {
+    matches!(
+        desktop_lifecycle(app.clone()).phase,
+        Running | Connecting | Disconnected
+    )
+}
+
+pub fn freeze(app: &AppHandle) {
+    loppi_protocol::freeze_gui_requests();
+    app.state::<Arc<EntryRuntime>>().suspend();
+    crate::startup::mark("draining");
+}
+
 pub fn start_update(app: &AppHandle) -> Result<(), String> {
     if !set(app, Updating, String::new()) {
         return Err("请先核查后台退出状态".into());
     }
+    crate::startup::mark("update_requested");
     Ok(())
 }
+pub fn installed(app: &AppHandle) {
+    set(app, Finished, String::new());
+    crate::startup::mark("restart");
+}
 pub fn end_update(app: &AppHandle) {
+    crate::startup::mark("update_failed");
     set(app, Running, String::new());
+    app.state::<Arc<EntryRuntime>>()
+        .resume_after_update_failure();
 }
 pub fn finished(app: &AppHandle) -> bool {
     desktop_lifecycle(app.clone()).phase == Finished
@@ -116,23 +178,29 @@ pub(crate) fn quit_after_drafts(app: &AppHandle) {
     if !set(app, Stopping, String::new()) {
         return;
     }
-    loppi_protocol::freeze_gui_requests();
-    app.state::<Arc<EntryRuntime>>().suspend();
+    crate::startup::mark("shutdown_requested");
+    freeze(app);
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.show();
         let _ = main.set_focus();
     }
     let host = app.clone();
-    tauri::async_runtime::spawn_blocking(move || match loppi_protocol::quit_gui_core() {
-        Ok(()) => {
-            host.state::<Arc<EntryRuntime>>().stop();
-            set(&host, Finished, String::new());
-            host.exit(0);
-        }
-        Err(reason) => {
-            set(&host, Unconfirmed, reason);
-        }
-    });
+    tauri::async_runtime::spawn_blocking(
+        move || match crate::playback_output::stop_for_transition(&host)
+            .and_then(|_| loppi_protocol::quit_gui_core())
+        {
+            Ok(()) => {
+                crate::startup::mark("owner_released");
+                host.state::<Arc<EntryRuntime>>().stop();
+                set(&host, Finished, String::new());
+                host.exit(0);
+            }
+            Err(reason) => {
+                crate::startup::mark("shutdown_unconfirmed");
+                set(&host, Unconfirmed, shutdown_message(&reason).into());
+            }
+        },
+    );
 }
 
 #[tauri::command]
@@ -165,7 +233,7 @@ pub async fn lifecycle_action(
                     if desktop_lifecycle(app.clone()).phase == Connecting {
                         match app.state::<Arc<EntryRuntime>>().snapshot().error {
                             Some(error) => {
-                                set(&app, Disconnected, error);
+                                set(&app, Disconnected, connection_message(&error));
                             }
                             None => {
                                 set(&app, Running, String::new());
@@ -174,7 +242,7 @@ pub async fn lifecycle_action(
                     }
                 }
                 Err(reason) => {
-                    set(&app, Disconnected, reason);
+                    set(&app, Disconnected, connection_message(&reason));
                 }
             }
             return;
@@ -203,7 +271,8 @@ pub async fn lifecycle_action(
                 );
             }
             Err(reason) => {
-                set(&app, Unconfirmed, reason);
+                crate::startup::mark("owner_check_failed");
+                set(&app, Unconfirmed, shutdown_message(&reason).into());
             }
         }
     })
@@ -236,6 +305,51 @@ mod tests {
         }
         assert!(state.transition(Running, String::new()));
         assert!(state.needs_draft_check());
+    }
+
+    #[test]
+    fn failed_exit_or_update_keeps_playback_invalidation_on_resume() {
+        let mut view = View::default();
+        for phase in [
+            Stopping,
+            Unconfirmed,
+            Continuing,
+            Running,
+            Connecting,
+            Running,
+        ] {
+            assert!(view.transition(phase, String::new()));
+            assert_eq!(view.playback_epoch, 1);
+        }
+        assert!(view.transition(Updating, String::new()));
+        assert!(view.transition(Running, String::new()));
+        assert_eq!(view.playback_epoch, 2);
+    }
+
+    #[test]
+    fn shutdown_does_not_echo_transport_errors_or_paths() {
+        for reason in ["Is a directory (os error 21)", "后台未能退出：/tmp/private"] {
+            assert_eq!(
+                shutdown_message(reason),
+                "暂时无法确认后台是否已停止，请稍后重试"
+            );
+        }
+        assert!(shutdown_message("后台版本已改变，请使用对应版本的应用").contains("版本"));
+        assert!(shutdown_message("停止回放超时，请重试").contains("回放"));
+    }
+
+    #[test]
+    fn installer_is_exclusive_and_cannot_reactivate_after_success() {
+        let mut view = View::default();
+        assert!(view.transition(Updating, String::new()));
+        assert!(!view.transition(Connecting, String::new()));
+        assert!(!view.transition(Stopping, String::new()));
+        assert!(view.transition(Finished, String::new()));
+        assert!(!view.transition(Running, String::new()));
+        assert!(
+            !connection_message("Resource temporarily unavailable (os error 35)")
+                .contains("os error")
+        );
     }
 
     #[test]

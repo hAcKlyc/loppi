@@ -41,6 +41,7 @@ import {
 	TextArea,
 	TextInput,
 } from "./Controls";
+import { usePlaybackEpoch, useReadsSuspended } from "./DesktopLifecycle";
 import { CorrectionEditor, NoteComposer } from "./DraftEditors";
 import {
 	type DetailDraft,
@@ -306,6 +307,7 @@ function ActiveDetail({
 }: Props) {
 	const tabsId = useId();
 	const headingId = useId();
+	const suspended = useReadsSuspended();
 	const heading = useRef<HTMLHeadingElement>(null);
 	const titleButton = useRef<HTMLButtonElement>(null);
 	const titleInput = useRef<HTMLInputElement>(null);
@@ -1014,14 +1016,15 @@ function ActiveDetail({
 	}, [detail.started_ms, detail.ended_ms]);
 
 	useEffect(() => {
-		if (detailReady && refreshToken >= 0) void loadMoments();
+		if (!suspended && detailReady && refreshToken >= 0) void loadMoments();
 		return () => {
 			momentsRequest.current += 1;
 		};
-	}, [detailReady, loadMoments, refreshToken]);
+	}, [detailReady, loadMoments, refreshToken, suspended]);
 
 	useEffect(() => {
 		if (
+			suspended ||
 			!moments.some((moment) =>
 				["pending", "processing", "paused"].includes(moment.image_state ?? ""),
 			)
@@ -1029,9 +1032,12 @@ function ActiveDetail({
 			return;
 		const timer = window.setTimeout(() => void loadMoments(), 3000);
 		return () => window.clearTimeout(timer);
-	}, [moments, loadMoments]);
+	}, [moments, loadMoments, suspended]);
 
-	useEffect(() => {
+	const playbackEpoch = usePlaybackEpoch();
+	useLayoutEffect(() => {
+		setPlaying(false);
+		if (playbackEpoch === null) return;
 		const playback = new ContinuousPlayback(
 			(from, to, source) =>
 				core<CoreResponse & Chunk>({
@@ -1060,7 +1066,7 @@ function ActiveDetail({
 			playback.dispose();
 			player.current = null;
 		};
-	}, []);
+	}, [playbackEpoch]);
 	const stopAudio = () => {
 		player.current?.stop();
 		setPlaying(false);
@@ -1076,6 +1082,7 @@ function ActiveDetail({
 		);
 	}, [detail.started_ms, detail.ended_ms, hasAudio]);
 	const playFrom = (at: number, playbackSource = sourceRef.current) => {
+		if (!player.current) return;
 		setPlaySource(playbackSource);
 		sourceRef.current = playbackSource;
 		initialScroll.current = undefined;
@@ -1086,7 +1093,7 @@ function ActiveDetail({
 		setSelected(true);
 		if (!hasAudio) return;
 		setPlaying(true);
-		player.current?.start(at, detail.ended_ms, playbackSource);
+		player.current.start(at, detail.ended_ms, playbackSource);
 	};
 
 	const sendNote = async (draft: DetailDraft) => {
@@ -2161,6 +2168,7 @@ function ActiveDetail({
 								<SurfaceButton
 									variant="media"
 									className="play-button"
+									disabled={playbackEpoch === null}
 									aria-label={playing ? "暂停播放" : "播放录音"}
 									onClick={() =>
 										playing

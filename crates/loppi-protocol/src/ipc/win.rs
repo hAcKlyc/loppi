@@ -5,8 +5,11 @@ use std::{
     mem,
     path::Path,
     ptr,
-    sync::Mutex,
-    time::Duration,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -54,12 +57,25 @@ impl Operation {
             event: Handle(event),
         })
     }
-    fn finish(&mut self, handle: HANDLE, timeout: Duration) -> io::Result<u32> {
-        let wait = unsafe {
-            WaitForSingleObject(
-                self.event.0,
-                timeout.as_millis().min(u32::MAX as u128 - 1) as u32,
-            )
+    fn finish(
+        &mut self,
+        handle: HANDLE,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<u32> {
+        let deadline = Instant::now() + timeout;
+        // Preserve the same OVERLAPPED and any partial frame on each wake.
+        let wait = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || cancel.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+                break WAIT_TIMEOUT;
+            }
+            let max = if cancel.is_some() { 100 } else { u32::MAX - 1 };
+            let millis = left.as_millis().clamp(1, max as u128) as u32;
+            let result = unsafe { WaitForSingleObject(self.event.0, millis) };
+            if result != WAIT_TIMEOUT || cancel.is_none() {
+                break result;
+            }
         };
         if wait != WAIT_OBJECT_0 {
             // OVERLAPPED and its buffer must remain alive until cancellation completes.
@@ -89,6 +105,7 @@ pub struct Stream {
     write_timeout: Mutex<Duration>,
     remaining: Option<usize>,
     read_deadline: Option<std::time::Instant>,
+    cancel: Option<&'static AtomicBool>,
 }
 impl Stream {
     fn new(handle: HANDLE) -> Self {
@@ -98,14 +115,28 @@ impl Stream {
             write_timeout: Mutex::new(Duration::from_secs(5)),
             remaining: None,
             read_deadline: None,
+            cancel: None,
         }
     }
     pub fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
-        let name = pipe_name(path.as_ref())?;
+        Self::connect_until(
+            path.as_ref(),
+            Instant::now() + Duration::from_millis(250),
+            None,
+        )
+    }
+    pub(crate) fn connect_until(
+        path: &Path,
+        deadline: Instant,
+        cancel: Option<&'static AtomicBool>,
+    ) -> io::Result<Self> {
+        let name = pipe_name(path)?;
         // A connected instance can be occupied until accept pre-arms its
         // replacement. Only wait before opening a connection; never replay I/O.
-        let deadline = std::time::Instant::now() + Duration::from_millis(250);
         let handle = loop {
+            if cancel.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+                return Err(io::Error::other("IPC connection cancelled"));
+            }
             let handle = unsafe {
                 CreateFileW(
                     name.as_ptr(),
@@ -131,10 +162,14 @@ impl Stream {
                     "IPC connection timed out",
                 ));
             }
-            let milliseconds = remaining.as_millis().clamp(1, u32::MAX as u128) as u32;
+            let max = if cancel.is_some() { 100 } else { u32::MAX };
+            let milliseconds = remaining.as_millis().clamp(1, max as u128) as u32;
             if unsafe { WaitNamedPipeW(name.as_ptr(), milliseconds) } == 0 {
                 let error = io::Error::last_os_error();
                 if error.raw_os_error() == Some(ERROR_SEM_TIMEOUT as i32) {
+                    if cancel.is_some() && Instant::now() < deadline {
+                        continue;
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "IPC connection timed out",
@@ -143,7 +178,8 @@ impl Stream {
                 return Err(error);
             }
         };
-        let stream = Self::new(handle);
+        let mut stream = Self::new(handle);
+        stream.cancel = cancel;
         let mut pid = 0;
         if unsafe { GetNamedPipeServerProcessId(handle, &mut pid) } == 0 {
             return Err(io::Error::last_os_error());
@@ -217,7 +253,9 @@ impl Stream {
         if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
             return Err(error);
         }
-        operation.finish(self.handle.0, timeout).map(|n| n as usize)
+        operation
+            .finish(self.handle.0, timeout, self.cancel)
+            .map(|n| n as usize)
     }
     fn exact(
         &self,
@@ -526,6 +564,43 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() >= Duration::from_millis(200));
         assert!(start.elapsed() < Duration::from_millis(750));
+    }
+
+    #[test]
+    fn startup_wait_preserves_partial_frames_and_can_be_cancelled() {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let root = Root::new();
+        let path = root.0.join("core.sock");
+        let listener = Listener::bind(&path).unwrap();
+        let mut client =
+            Stream::connect_until(&path, Instant::now() + Duration::from_secs(3), Some(&STOP))
+                .unwrap();
+        let server = accept(&listener);
+        let writer = std::thread::spawn(move || {
+            for byte in [2u8, 0, 0, 0, b'o', b'k'] {
+                server
+                    .transfer(&byte as *const u8 as _, 1, true, Duration::from_secs(1))
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        });
+        let mut body = Vec::new();
+        client.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"ok");
+        writer.join().unwrap();
+
+        let mut pending =
+            Stream::connect_until(&path, Instant::now() + Duration::from_secs(3), Some(&STOP))
+                .unwrap();
+        let _idle = accept(&listener);
+        let cancel = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(120));
+            STOP.store(true, Ordering::Release);
+        });
+        let start = Instant::now();
+        assert!(pending.read(&mut [0; 32]).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        cancel.join().unwrap();
     }
 
     #[test]

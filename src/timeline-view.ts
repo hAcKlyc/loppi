@@ -140,15 +140,33 @@ export function liveCard(
 		date.toDateString() !== new Date(now).toDateString()
 	)
 		return null;
-	const newest = items
-		.filter((item) => item.processing_state !== "moment_only")
-		.sort((a, b) => b.started_ms - a.started_ms)[0];
-	return newest?.recording_sources?.some(
-		(source) =>
-			state[`${source}_phase`] === "recording" && state[`${source}_recording`],
-	)
-		? newest
-		: null;
+	// A later event on the other track cannot disprove a live source.
+	// A newer span on that same track still invalidates a stale tail.
+	let active: TimelineItem | null = null;
+	for (const source of ["microphone", "system"] as const) {
+		if (
+			state[`${source}_phase`] !== "recording" ||
+			!state[`${source}_recording`]
+		)
+			continue;
+		let newest = Number.NEGATIVE_INFINITY;
+		let tail: TimelineItem | null = null;
+		for (const item of items) {
+			if (
+				item.processing_state === "moment_only" ||
+				(item.sources !== source && item.sources !== "both") ||
+				item.started_ms < newest
+			)
+				continue;
+			if (item.started_ms > newest) {
+				newest = item.started_ms;
+				tail = null;
+			}
+			if (item.recording_sources?.includes(source)) tail = item;
+		}
+		if (tail && (!active || tail.started_ms > active.started_ms)) active = tail;
+	}
+	return active;
 }
 
 /** Positive evidence only. An empty excerpt can also mean processing is blocked. */

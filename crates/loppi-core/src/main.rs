@@ -22,6 +22,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 const MAX_CLIENTS: usize = 32;
+// Leave room in the GUI's 30s handshake for recovery and the first exchange.
+const STARTUP_DB_WAIT: Duration = Duration::from_secs(25);
 mod analysis;
 mod archive;
 mod capacity;
@@ -192,26 +194,29 @@ fn run() -> Result<(), String> {
     };
     watch_test_owner()?;
 
+    let startup = Instant::now();
     let directory = data_dir()?;
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     loppi_protocol::platform::set_mode(&directory, 0o700).map_err(|error| error.to_string())?;
     let Some(lock) = acquire_owner_lock(&directory, launch_mode)? else {
         return Ok(());
     };
+    let owned = startup.elapsed();
     let socket = directory.join("core.sock");
     #[cfg(unix)]
     remove_stale_socket(&socket)?;
     let listener = UnixListener::bind(&socket).map_err(|error| error.to_string())?;
+    let bound = startup.elapsed();
     #[cfg(unix)]
     loppi_protocol::platform::set_mode(&socket, 0o600).map_err(|error| error.to_string())?;
-    let connection =
-        Connection::open(directory.join("loppi.sqlite")).map_err(|error| error.to_string())?;
-    let store = Store::new(connection)?;
+    let mut store =
+        Store::open_for_startup(&directory.join("loppi.sqlite"), startup + STARTUP_DB_WAIT)?;
+    let database = startup.elapsed();
     archive::prepare_recovery(&store.db)?;
-    let mut store = store;
     store.recover(&directory)?;
     events::recover_tasks(&mut store.db, now_ms()?)?;
     knowledge::recover_voice(&store.db)?;
+    let recovered = startup.elapsed();
     let login_session = current_login_session()?;
     let capture_after_launch = handoff
         .map(|v| v.0)
@@ -223,6 +228,7 @@ fn run() -> Result<(), String> {
         store.close_open_gaps(AudioSource::Microphone)?;
         store.close_open_gaps(AudioSource::System)?;
     }
+    store.finish_startup()?;
     let run_id = uuid::Uuid::new_v4();
     let logs = LogWorker::start(directory.clone(), run_id);
     let model_assets = model_pack::Assets::discover()?;
@@ -343,6 +349,19 @@ fn run() -> Result<(), String> {
     listener
         .set_nonblocking(true)
         .map_err(|error| error.to_string())?;
+    // The log worker starts after database recovery. Preserve earlier timings
+    // relative to the same origin instead of timing only after it is online.
+    for (phase, elapsed) in [
+        ("owner", owned),
+        ("listening", bound),
+        ("database", database),
+        ("recovered", recovered),
+        ("accepting", startup.elapsed()),
+    ] {
+        let mut event = LogEvent::simple("startup", LogLevel::Info, phase);
+        event.duration_ms = Some(elapsed.as_millis() as u64);
+        shared.logs.emit(ClientKind::Core, run_id, event);
+    }
     while !stop.load(Ordering::Acquire) {
         let mut stream = match listener.accept() {
             Ok((stream, _)) => stream,
@@ -3841,10 +3860,17 @@ fn handle_request(
                 shared.logs.emit(envelope.client, envelope.id, event);
                 response
             }
-            Request::Timeline { from_ms, to_ms } => {
+            Request::Timeline {
+                from_ms,
+                to_ms,
+                include_materials,
+            } => {
                 let result = (|| {
                     let reader = shared.readers.snapshot()?;
-                    let mut items = events::timeline(&reader, from_ms, to_ms)?;
+                    let events::TimelineProjection {
+                        mut items,
+                        mut materials,
+                    } = events::project_timeline(&reader, from_ms, to_ms, include_materials)?;
                     let now = now_ms()?;
                     let state = shared.service_state()?;
                     let mut active = Vec::new();
@@ -3857,9 +3883,13 @@ fn handle_request(
                         }
                     }
                     events::mark_recording_items(&reader, &mut items, &active, now)?;
+                    if !materials.is_empty() {
+                        events::mark_recording_items(&reader, &mut materials, &active, now)?;
+                    }
                     Ok(Response::Timeline {
                         id: envelope.id,
                         items,
+                        materials,
                         gaps: events::timeline_gaps(&reader, from_ms, to_ms, now)?,
                     })
                 })();
@@ -3867,9 +3897,11 @@ fn handle_request(
             }
             Request::CalendarDays { boundaries } => {
                 let result = shared.readers.snapshot().and_then(|db| {
+                    let calendar = events::calendar_days(&db, &boundaries, now_ms()?)?;
                     Ok(Response::CalendarDays {
                         id: envelope.id,
-                        days: events::calendar_days(&db, &boundaries, now_ms()?)?,
+                        days: calendar.days,
+                        material_days: calendar.material_days,
                     })
                 });
                 read_response(envelope.id, result)
@@ -5285,6 +5317,7 @@ fn handle_request(
                         message: "application activation requires GUI".into(),
                     }
                 } else {
+                    static FIRST_ACTIVATION: AtomicBool = AtomicBool::new(true);
                     let mut store = shared.store.lock().map_err(|e| e.to_string())?;
                     // The host repeats this with its existing state refresh, so
                     // a restarted query-only Core can recover. Only the first
@@ -5298,6 +5331,11 @@ fn handle_request(
                         store.clear_quit()?;
                         shared.allow_capture.store(true, Ordering::Release);
                         shared.normal_run.store(true, Ordering::Release);
+                    }
+                    if FIRST_ACTIVATION.swap(false, Ordering::Relaxed) {
+                        let mut event = LogEvent::simple("startup", LogLevel::Info, "activated");
+                        event.correlation_id = Some(envelope.id);
+                        shared.logs.emit(envelope.client, envelope.id, event);
                     }
                     Response::Status {
                         id: envelope.id,
@@ -5573,6 +5611,34 @@ struct PendingBlock {
 }
 
 impl Store {
+    fn open_for_startup(path: &Path, deadline: Instant) -> Result<Self, String> {
+        let mut db = Connection::open(path).map_err(|e| e.to_string())?;
+        // A per-statement timeout would restart the budget on every lock.
+        // Only SQLite retries lock acquisition, never a whole migration or write.
+        db.busy_handler(Some(move |_| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(50)));
+            true
+        }))
+        .map_err(|e| e.to_string())?;
+        // Recovery reads before writing. Upgrading a deferred read snapshot
+        // to a writer can fail without invoking SQLite's busy handler.
+        db.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
+        Self::new(db)
+    }
+
+    fn finish_startup(&mut self) -> Result<(), String> {
+        // Restore rusqlite's defaults before sharing the writer with workers.
+        self.db
+            .set_transaction_behavior(rusqlite::TransactionBehavior::Deferred);
+        self.db
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(|e| e.to_string())
+    }
+
     fn new(db: Connection) -> Result<Self, String> {
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -6826,6 +6892,63 @@ fn map_sample(db: &Connection, session_id: &str, sample_16k: u64) -> Result<i64,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hold_writer(path: &Path, delay: Duration) -> thread::JoinHandle<()> {
+        let db = Connection::open(path).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        thread::spawn(move || {
+            thread::sleep(delay);
+            db.execute_batch("ROLLBACK").unwrap();
+        })
+    }
+
+    #[test]
+    fn startup_db_waits_past_five_seconds_and_restores_runtime_defaults() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("loppi.sqlite");
+        let original = Store::new(Connection::open(&path).unwrap()).unwrap();
+        original
+            .db
+            .execute_batch("UPDATE service_state SET revision=42")
+            .unwrap();
+        let deadline = Instant::now() + STARTUP_DB_WAIT;
+        let holder = hold_writer(&path, Duration::from_millis(5800));
+        let mut store = Store::open_for_startup(&path, deadline).unwrap();
+        holder.join().unwrap();
+        let holder = hold_writer(&path, Duration::from_millis(150));
+        store.recover(directory.path()).unwrap();
+        holder.join().unwrap();
+        store.finish_startup().unwrap();
+        assert_eq!(store.state().unwrap().revision, 42);
+        let timeout = |db: &Connection| {
+            db.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i32>(0))
+                .unwrap()
+        };
+        assert_eq!(timeout(&store.db), timeout(&original.db));
+        original.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // A normal deferred transaction can still begin under a competing writer.
+        store.db.transaction().unwrap().rollback().unwrap();
+        original.db.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn startup_db_respects_expired_deadline_and_propagates_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("loppi.sqlite");
+        let original = Store::new(Connection::open(&path).unwrap()).unwrap();
+        original.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = Instant::now();
+        let error = Store::open_for_startup(&path, started).err().unwrap();
+        assert!(error.contains("database is locked"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        original.db.execute_batch("ROLLBACK").unwrap();
+        let invalid = directory.path().join("invalid.sqlite");
+        fs::write(&invalid, [0x55; 4096]).unwrap();
+        let error = Store::open_for_startup(&invalid, Instant::now() + STARTUP_DB_WAIT)
+            .err()
+            .unwrap();
+        assert!(error.contains("not a database"), "{error}");
+    }
 
     #[test]
     fn bundled_model_recheck_is_single_flight_and_can_retry_failure() {

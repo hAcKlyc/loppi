@@ -248,6 +248,11 @@ p {
 	opacity: 0.4;
 	cursor: default;
 }
+.calendar-grid button[data-material]:not(:disabled) {
+	background: transparent;
+	color: var(--color-text);
+	box-shadow: inset 0 0 0 var(--stroke-hairline) var(--color-border-strong);
+}
 .calendar-grid button:not(:disabled):hover {
 	background: var(--color-surface-hover);
 }
@@ -615,10 +620,6 @@ p {
 	grid-template-columns: auto minmax(10rem, 1fr) auto;
 	gap: var(--space-6);
 	margin: var(--space-10) 0 var(--space-6);
-}
-.timeline-page .raw-fold {
-	margin-left: var(--space-4);
-	color: var(--color-text-secondary);
 }
 .event-card .card-entry {
 	margin-left: auto;

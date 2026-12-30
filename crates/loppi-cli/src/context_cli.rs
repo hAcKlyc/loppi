@@ -88,13 +88,16 @@ enum Action {
         client_tools: Option<Vec<String>>,
     },
     #[command(
-        after_help = "例子：loppi context list --date today\n日期/范围最多 31 天，未整理范围与事件卡片一起返回；原文用 read。"
+        after_help = "例子：loppi context list --date today\n最多 31 天，默认今天。用 search 或按时间 read 查找尚未归入事件的原文。"
     )]
-    /// Browse event cards and unorganized ranges. Defaults to today.
+    /// 按日期或时间范围浏览已建事件、手动范围和独立现场记录。
     List {
         /// 按事件的稳定标签 UUID 筛选。
         #[arg(long)]
         tag: Option<Uuid>,
+        /// 在同一列表中加入未整理素材，可能包含无文字的录音。翻页时保留此选项。
+        #[arg(long)]
+        include_materials: bool,
         #[command(flatten)]
         time: Time,
         #[command(flatten)]
@@ -233,6 +236,7 @@ pub fn run(c: Context) -> i32 {
         }
         Action::List {
             tag,
+            include_materials,
             time,
             page,
             sources,
@@ -245,6 +249,9 @@ pub fn run(c: Context) -> i32 {
             }
             if let Some(tag) = tag {
                 args["tag_id"] = json!(tag);
+            }
+            if include_materials {
+                args["include_materials"] = json!(true);
             }
             page.add(&mut args);
             "list"

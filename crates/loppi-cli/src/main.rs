@@ -204,12 +204,15 @@ enum Command {
         #[command(subcommand)]
         action: UnderstandingCommand,
     },
-    /// 读取指定 Unix 毫秒范围内的事件时间线。
+    /// 按 Unix 毫秒读取已建事件、手动范围和现场记录所在的时间段。
     Timeline {
         /// 范围起点，Unix 毫秒，包含该时刻。
         from_ms: i64,
         /// 范围终点，Unix 毫秒，不包含该时刻。
         to_ms: i64,
+        /// 同时返回原始素材范围，单列在 materials 字段中。items 只含记录。
+        #[arg(long)]
+        include_materials: bool,
     },
     /// 分页读取标记、评论和截图记录。
     Moments {
@@ -1125,7 +1128,15 @@ fn main() {
                 },
             },
         },
-        Command::Timeline { from_ms, to_ms } => Request::Timeline { from_ms, to_ms },
+        Command::Timeline {
+            from_ms,
+            to_ms,
+            include_materials,
+        } => Request::Timeline {
+            from_ms,
+            to_ms,
+            include_materials,
+        },
         Command::Moments {
             from_ms,
             to_ms,
@@ -1724,6 +1735,31 @@ fn parse_schedule_time(value: &str) -> Result<u16, String> {
 mod agent_help_tests {
     use super::*;
     use clap::CommandFactory;
+    #[test]
+    fn material_ranges_require_an_explicit_flag() {
+        let command = Cli::command();
+        for mut args in [
+            vec!["loppi", "timeline", "0", "1000"],
+            vec!["loppi", "context", "list"],
+        ] {
+            for enabled in [false, true] {
+                if enabled {
+                    args.push("--include-materials");
+                }
+                let matches = command.clone().try_get_matches_from(&args).unwrap();
+                let leaf = if let Some(context) = matches.subcommand_matches("context") {
+                    context.subcommand_matches("list").unwrap()
+                } else {
+                    matches.subcommand_matches("timeline").unwrap()
+                };
+                assert_eq!(leaf.get_flag("include_materials"), enabled);
+            }
+        }
+        assert!(
+            Cli::try_parse_from(["loppi", "context", "digest", "--include-materials"]).is_err()
+        );
+    }
+
     #[test]
     fn read_help_matches_schema_and_write_help_distinguishes_revisions() {
         let mut command = Cli::command();

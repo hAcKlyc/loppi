@@ -15,6 +15,7 @@ import {
 	type ServiceState,
 	type TimelineItem,
 	time,
+	timelineDay,
 	userError,
 } from "./api";
 import { CloudServiceSettings } from "./CloudServiceSettings";
@@ -131,15 +132,7 @@ export function QueueView({
 		setFinding(true);
 		try {
 			const [from_ms, to_ms] = dayBounds(new Date(review.started_ms));
-			const timeline = await core<{
-				type: "timeline";
-				id: string;
-				items: TimelineItem[];
-			}>({
-				type: "timeline",
-				from_ms,
-				to_ms,
-			});
+			const timeline = await timelineDay(from_ms, to_ms);
 			const found: PreciseSegment[] = [];
 			for (const item of timeline.items.filter(
 				(entry) =>

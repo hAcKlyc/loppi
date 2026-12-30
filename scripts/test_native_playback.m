@@ -35,6 +35,21 @@ int main() {@autoreleasepool {
  NSNumber *newContext=perform(@{@"type":@"open"})[@"data"][@"context"];
  NSCAssert(![perform(@{@"type":@"close",@"context":context,@"epoch":@4})[@"ok"] boolValue],@"late close cannot touch new context");
  NSCAssert([perform(@{@"type":@"close",@"context":newContext,@"epoch":@0})[@"ok"] boolValue],@"close current");
+ // An abort after the native update/exit barrier must leave no scheduled
+ // player behind. The still-mounted WebView can open a fresh context.
+ NSNumber *previous=perform(@{@"type":@"open"})[@"data"][@"context"];
+ NSCAssert([perform(@{@"type":@"resume",@"context":previous,@"epoch":@1})[@"ok"] boolValue],@"start before exit");
+ NSNumber *pending=perform(@{@"type":@"load",@"context":previous,@"epoch":@1,@"wav":wav})[@"data"][@"buffer"];
+ NSCAssert([perform(@{@"type":@"schedule",@"context":previous,@"epoch":@1,@"buffer":pending,@"when":@1})[@"ok"] boolValue],@"pending before exit");
+ AVAudioPlayer *player=output.players[pending];
+ AVAudioPlayer *clock=output.clock;
+ NSCAssert(player && clock,@"native output is live");
+ loppi_output_shutdown();
+ NSCAssert(!output && !clock.playing && !player.playing && !player.delegate,@"shutdown stops both clocks and pending output");
+ NSNumber *restored=perform(@{@"type":@"open"})[@"data"][@"context"];
+ NSCAssert(restored && ![previous isEqual:restored],@"new context after interrupted quit");
+ NSCAssert(![perform(@{@"type":@"close",@"context":previous,@"epoch":@2})[@"ok"] boolValue],@"late teardown cannot close replacement");
+ NSCAssert([perform(@{@"type":@"resume",@"context":restored,@"epoch":@1})[@"ok"] boolValue],@"manual playback after recovery");
  loppi_output_shutdown();
  puts("native playback: bounded buffers, hardware-clock scheduling, completion, pause and stale epochs passed");
  return 0;

@@ -9,6 +9,7 @@ import {
 	retryReason,
 } from "./cleanup-review";
 import { DataDialog } from "./DataDialog";
+import { useReadsSuspended } from "./DesktopLifecycle";
 import {
 	invalidateCleanupReads,
 	trackDraftCleanup,
@@ -65,6 +66,7 @@ export function useCleanupReceipts(
 	message: (text: string) => void,
 	refresh: () => void,
 ) {
+	const suspended = useReadsSuspended();
 	const [jobs, setJobs] = useState(savedWatches);
 	const current = useRef(jobs);
 	const [failures, setFailures] = useState<Failure[]>([]);
@@ -116,6 +118,7 @@ export function useCleanupReceipts(
 		if (phase === "unknown") setUncertain(true);
 	};
 	useEffect(() => {
+		if (suspended) return;
 		if (!jobs.length || !isTauri()) {
 			setUncertain(false);
 			return;
@@ -197,7 +200,7 @@ export function useCleanupReceipts(
 			active = false;
 			window.clearTimeout(timer);
 		};
-	}, [jobs, message, update]);
+	}, [jobs, message, update, suspended]);
 	const failure = failures[0];
 	const dismiss = () => setFailures((prior) => prior.slice(1));
 	const notices = (

@@ -575,17 +575,37 @@ mod tests {
         assert_eq!(decoded.capture.unwrap().dropped_frames, 1024);
     }
     fn fixture(code: &str, stop: bool) -> (Result<record::RecordResult, String>, Duration, u32) {
-        fixture_progress(
-            code,
-            &AtomicBool::new(stop),
-            |_, _| {},
-            Deadlines {
-                stop: Duration::from_millis(200),
-                start: Duration::from_secs(1),
-                progress: Duration::from_millis(250),
-                heartbeat: Duration::from_secs(1),
-            },
-        )
+        fixture_progress(code, &AtomicBool::new(stop), |_, _| {}, fixture_deadlines())
+    }
+    fn fixture_deadlines() -> Deadlines {
+        Deadlines {
+            stop: Duration::from_millis(200),
+            start: Duration::from_secs(1),
+            progress: Duration::from_millis(250),
+            heartbeat: Duration::from_secs(1),
+        }
+    }
+    // Launching Python on a busy runner can take longer than the simulated
+    // heartbeat deadline. Consume one fixture-only byte before monitor owns
+    // the pipe. The child still has to read the real config before reporting.
+    fn wait_for_fixture(child: &mut Child) -> Result<(), String> {
+        let output = child.stdout.as_mut().ok_or("missing fixture stdout")?;
+        #[cfg(unix)]
+        nonblocking(output.as_raw_fd())?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut byte = [0; 1];
+        while Instant::now() < deadline {
+            match read_progress(output, &mut byte) {
+                Ok(1) if byte[0] == b'R' => return Ok(()),
+                Ok(_) => return Err("fixture closed or invalid before config".into()),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("fixture interpreter launch timed out".into())
     }
     fn fixture_progress(
         code: &str,
@@ -593,17 +613,30 @@ mod tests {
         progress: impl FnMut(u32, &Progress),
         deadlines: Deadlines,
     ) -> (Result<record::RecordResult, String>, Duration, u32) {
-        let child = loppi_protocol::platform::command(if cfg!(windows) {
+        let script = format!(
+            r#"import json, sys, time
+sys.stdout.buffer.write(b'R')
+sys.stdout.buffer.flush()
+stream = sys.stdin.buffer
+size = int.from_bytes(stream.read(4), 'little')
+json.loads(stream.read(size))
+{code}"#
+        );
+        let mut child = loppi_protocol::platform::command(if cfg!(windows) {
             "python.exe"
         } else {
             "/usr/bin/python3"
         })
-        .args(["-c", code])
+        .args(["-c", &script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+        if let Err(error) = wait_for_fixture(&mut child) {
+            drop(OwnedChild(child));
+            panic!("capture fixture startup: {error}");
+        }
         let pid = child.id();
         let config = Config {
             session: ingestion::Session {
@@ -679,16 +712,32 @@ mod tests {
             "import time,json; message={'ready':True,'frames':0,'blocks':0,'dropped_packets':0,'finished':False,'error':None}\nwhile True: print(json.dumps(message),flush=True); time.sleep(0.04)",
             false,
         );
-        assert!(result.err().unwrap().contains("durable progress timed out"));
+        assert_eq!(
+            result.err().as_deref(),
+            Some("capture durable progress timed out")
+        );
         assert!(elapsed < Duration::from_secs(2));
     }
     #[test]
     fn a_false_success_frame_cannot_mask_a_failed_child_exit() {
-        let (result, _, _) = fixture(
+        let mut saw_final_frame = false;
+        let (result, _, _) = fixture_progress(
             "import json,sys; print(json.dumps({'ready':True,'frames':48000,'blocks':1,'dropped_packets':0,'finished':True,'error':None}),flush=True); sys.exit(70)",
-            false,
+            &AtomicBool::new(false),
+            |_, p| {
+                saw_final_frame |= p.ready && p.finished && p.frames == 48000 && p.error.is_none()
+            },
+            fixture_deadlines(),
         );
-        assert!(result.err().unwrap().contains("capture source exited"));
+        assert!(
+            saw_final_frame,
+            "missing final success frame: {:?}",
+            result.as_ref().err()
+        );
+        assert_eq!(
+            result.err().as_deref(),
+            Some("capture source exited with code 70")
+        );
     }
     #[test]
     fn successful_child_drains_final_progress_before_reaping() {

@@ -3,6 +3,7 @@ mod health;
 mod index;
 #[cfg(test)]
 mod tests;
+use crate::knowledge::TEXT_WHITESPACE;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 pub use index::init;
 use loppi_protocol::{
@@ -343,7 +344,19 @@ fn coverage(db: &Connection, r: &TimeRange, m: i64) -> Result<Value> {
     if pending > 0 {
         issues.push(json!({"code":"coarse_pending","count":pending}));
     }
-    let counts:(i64,i64,i64)=sql(db.query_row("SELECT (SELECT count(*) FROM context_visible WHERE kind='coarse' AND started_ms<?2 AND ended_ms>?1 AND (source='microphone' AND ?3&1!=0 OR source='system' AND ?3&2!=0)),(SELECT count(*) FROM context_visible WHERE kind='precise' AND started_ms<?2 AND ended_ms>?1 AND (source='microphone' AND ?3&1!=0 OR source='system' AND ?3&2!=0)),(SELECT count(*) FROM audio_blocks WHERE started_ms<?2 AND ended_ms>?1 AND media_path IS NOT NULL AND (source='microphone' AND ?3&1!=0 OR source='system' AND ?3&2!=0))",params![r.from_ms,r.to_ms,m],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))))?;
+    let counts: (i64, i64, i64) = sql(db.query_row(
+        &format!("SELECT
+            (SELECT count(*) FROM context_visible WHERE kind='coarse' AND started_ms<?2 AND ended_ms>?1
+              AND (source='microphone' AND ?3&1!=0 OR source='system' AND ?3&2!=0)
+              AND trim(text,{TEXT_WHITESPACE})!=''),
+            (SELECT count(*) FROM context_visible WHERE kind='precise' AND started_ms<?2 AND ended_ms>?1
+              AND (source='microphone' AND ?3&1!=0 OR source='system' AND ?3&2!=0)
+              AND trim(text,{TEXT_WHITESPACE})!=''),
+            (SELECT count(*) FROM audio_blocks WHERE started_ms<?2 AND ended_ms>?1
+              AND media_path IS NOT NULL AND (source='microphone' AND ?3&1!=0 OR source='system' AND ?3&2!=0))"),
+        params![r.from_ms, r.to_ms, m],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ))?;
     Ok(
         json!({"coverage_state":"observed_only","issues":issues,"gaps":relevant.iter().take(12).collect::<Vec<_>>(),"gaps_truncated":relevant.len()>12,"gap_summary":health::gaps(db,r,m)?,"coarse_segments":counts.0,"precise_segments":counts.1,"retained_audio_blocks":counts.2,"note":"Coverage describes recorded material, not all real-world activity. Text and retained audio are independent."}),
     )
@@ -383,7 +396,18 @@ fn list(db: &Connection, q: &Query, a: &api::ListArgs, id: Uuid) -> Result<Value
     // accepted rows in this one. Retain one lookahead even on exact pages.
     while start < range.to_ms && items.len() <= page.limit {
         let end = start.saturating_add(SLICE).min(range.to_ms);
-        for t in crate::events::timeline(db, start, end)? {
+        let projection = crate::events::project_timeline(db, start, end, a.include_materials)?;
+        for t in projection.items.into_iter().chain(projection.materials) {
+            // A moment is a first-class evidence ref below. Its UI playback
+            // wrapper is not another event. Keep the underlying audio only
+            // when the caller explicitly asks for the material track.
+            if t.id.is_none()
+                && t.manual_range_id.is_none()
+                && t.has_moments
+                && (!a.include_materials || t.processing_state == "moment_only")
+            {
+                continue;
+            }
             if a.tag_id.is_some_and(|tag| {
                 t.workflow
                     .as_ref()
@@ -428,14 +452,15 @@ fn list(db: &Connection, q: &Query, a: &api::ListArgs, id: Uuid) -> Result<Value
         return page.finish(id, json!({}), items, coverage(db, &range, m)?);
     }
     // Moments without an event remain discoverable, including marks with no text.
-    let mut stmt=sql(db.prepare("SELECT kind,item_id,started_ms FROM context_visible c WHERE kind IN ('note','ocr','mark') AND started_ms>=?1 AND started_ms<?2 AND NOT EXISTS(SELECT 1 FROM named_events e WHERE e.deleted_ms IS NULL AND e.started_ms<=c.started_ms AND e.ended_ms>c.started_ms) AND (started_ms>?3 OR started_ms=?3 AND kind||':'||item_id>?4) ORDER BY started_ms,kind||':'||item_id LIMIT ?5"))?;
+    let mut stmt=sql(db.prepare("SELECT kind,item_id,started_ms FROM context_visible c WHERE kind IN ('note','ocr','mark') AND started_ms>=?1 AND started_ms<?2 AND NOT EXISTS(SELECT 1 FROM named_events e WHERE e.deleted_ms IS NULL AND e.source_mask&?6!=0 AND e.started_ms<=c.started_ms AND e.ended_ms>c.started_ms) AND (started_ms>?3 OR started_ms=?3 AND kind||':'||item_id>?4) ORDER BY started_ms,kind||':'||item_id LIMIT ?5"))?;
     let rows = sql(stmt.query_map(
         params![
             range.from_ms,
             range.to_ms,
             page.cursor.time,
             page.cursor.key,
-            page.limit as i64 + 1
+            page.limit as i64 + 1,
+            m
         ],
         |r| {
             Ok((
@@ -743,7 +768,7 @@ fn record(db: &Connection, kind: &str, id: &str) -> Result<Option<Value>> {
             let summary: Option<String> = r.get(1)?;
             let transcript: Option<String> = r.get(2)?;
             let ocr: Option<String> = r.get(3)?;
-            Ok(json!({"ocr_state":r.get::<_,Option<String>>(0)?,"has_summary":summary.is_some(),"text_origin":if transcript.is_some(){"image_understanding"}else{"ocr"},"summary_characters":summary.as_ref().map(|s|s.chars().count()).unwrap_or(0),"transcript_start":if summary.is_some() || transcript.is_some(){summary.as_ref().map(|s|s.chars().count()).unwrap_or(0)+1}else{0},"text_available":summary.as_ref().is_some_and(|s|!s.is_empty()) || transcript.as_ref().or(ocr.as_ref()).is_some_and(|s|!s.is_empty())}))
+            Ok(json!({"ocr_state":r.get::<_,Option<String>>(0)?,"has_summary":summary.is_some(),"text_origin":if transcript.is_some(){"image_understanding"}else{"ocr"},"summary_characters":summary.as_ref().map(|s|s.chars().count()).unwrap_or(0),"transcript_start":if summary.is_some() || transcript.is_some(){summary.as_ref().map(|s|s.chars().count()).unwrap_or(0)+1}else{0},"text_available":summary.as_ref().is_some_and(|s|!s.trim().is_empty()) || transcript.as_ref().or(ocr.as_ref()).is_some_and(|s|!s.trim().is_empty())}))
         }).optional())?
     } else {
         None
@@ -773,7 +798,7 @@ fn record(db: &Connection, kind: &str, id: &str) -> Result<Option<Value>> {
         false
     };
     Ok(Some(
-        json!({"ref":reference,"kind":kind,"item_id":id,"source":source,"started_ms":start,"ended_ms":end,"from":api::timestamp(start),"to":api::timestamp(end),"text":text,"content_version":version,"person_id":person_id,"person_name":person_name,"identity_origin":origin,"corrected":corrected,"audio_available":audio,"text_available":!text.is_empty(),"screenshot":screenshot,"event_ids":event_ids,"citation_label":format!("{} · {}",api::timestamp(start),kind),"content_kind":if kind=="ocr"{"screenshot_text"}else{"source"}}),
+        json!({"ref":reference,"kind":kind,"item_id":id,"source":source,"started_ms":start,"ended_ms":end,"from":api::timestamp(start),"to":api::timestamp(end),"text":text,"content_version":version,"person_id":person_id,"person_name":person_name,"identity_origin":origin,"corrected":corrected,"audio_available":audio,"text_available":!text.trim().is_empty(),"screenshot":screenshot,"event_ids":event_ids,"citation_label":format!("{} · {}",api::timestamp(start),kind),"content_kind":if kind=="ocr"{"screenshot_text"}else{"source"}}),
     ))
 }
 fn event_ids(db: &Connection, start: i64, end: i64, source: Option<&str>) -> Result<Vec<String>> {
@@ -839,7 +864,23 @@ fn read(db: &Connection, q: &Query, a: &api::ReadArgs, id: Uuid) -> Result<Value
         page.range(a.selector.time.as_ref(), false, true)?
     };
     let mode = a.transcript.as_deref().unwrap_or("best_available");
-    let mut stmt=sql(db.prepare("SELECT kind,item_id,started_ms FROM context_preferred c WHERE started_ms<?2 AND ended_ms>?1 AND (source IS NULL OR source='microphone' AND ?3&1!=0 OR source='system' AND ?3&2!=0) AND ((kind IN ('note','ocr','mark') AND ?4) OR (kind IN ('coarse','precise') AND (?5='best_available' OR kind=?5))) AND (?5!='best_available' OR kind!='coarse' OR NOT EXISTS(SELECT 1 FROM context_records p WHERE p.kind='precise' AND p.source=c.source AND ((?10=0 AND p.started_ms<=c.started_ms AND p.ended_ms>=c.ended_ms) OR (?10=1 AND p.started_ms<c.ended_ms AND p.ended_ms>c.started_ms)))) AND (kind NOT IN ('coarse','precise') OR length(trim(text))>=?9) AND (started_ms>?6 OR started_ms=?6 AND kind||':'||item_id>=?7) ORDER BY started_ms,kind||':'||item_id LIMIT ?8"))?;
+    // Apply availability and the caller's minimum before the cursor limit.
+    // A blank/missing precise result cannot suppress a readable fallback.
+    let mut stmt = sql(db.prepare(&format!(
+        "SELECT kind,item_id,started_ms FROM context_preferred c
+         WHERE started_ms<?2 AND ended_ms>?1
+           AND (source IS NULL OR source='microphone' AND ?3&1!=0 OR source='system' AND ?3&2!=0)
+           AND ((kind IN ('note','ocr','mark') AND ?4)
+             OR (kind IN ('coarse','precise') AND (?5='best_available' OR kind=?5)
+                 AND length(trim(text,{TEXT_WHITESPACE}))>=?9))
+           AND (?5!='best_available' OR kind!='coarse' OR NOT EXISTS(
+              SELECT 1 FROM context_records p WHERE p.kind='precise' AND p.source=c.source
+                AND ((?10=0 AND p.started_ms<=c.started_ms AND p.ended_ms>=c.ended_ms)
+                  OR (?10=1 AND p.started_ms<c.ended_ms AND p.ended_ms>c.started_ms))
+                AND length(trim(p.text,{TEXT_WHITESPACE}))>=max(1,?9)))
+           AND (started_ms>?6 OR started_ms=?6 AND kind||':'||item_id>=?7)
+         ORDER BY started_ms,kind||':'||item_id LIMIT ?8"
+    )))?;
     for row in sql(stmt.query_map(
         params![
             range.from_ms,
@@ -864,7 +905,7 @@ fn read(db: &Connection, q: &Query, a: &api::ReadArgs, id: Uuid) -> Result<Value
         let (kind, item_id, time) = sql(row)?;
         if let Some(mut value) = record(db, &kind, &item_id)? {
             if kind == "coarse" && mode == "best_available" {
-                value["overlaps_precise"]=json!(sql(db.query_row("SELECT EXISTS(SELECT 1 FROM context_records p WHERE p.kind='precise' AND p.source=?3 AND p.started_ms<?2 AND p.ended_ms>?1)",params![value["started_ms"].as_i64(),value["ended_ms"].as_i64(),value["source"].as_str()],|r|r.get::<_,bool>(0)))?);
+                value["overlaps_precise"]=json!(sql(db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM context_records p WHERE p.kind='precise' AND p.source=?3 AND p.started_ms<?2 AND p.ended_ms>?1 AND trim(p.text,{TEXT_WHITESPACE})!='')"),params![value["started_ms"].as_i64(),value["ended_ms"].as_i64(),value["source"].as_str()],|r|r.get::<_,bool>(0)))?);
             }
             items.push(Item {
                 time,
@@ -911,8 +952,8 @@ fn search(db: &Connection, q: &Query, a: &api::SearchArgs, id: Uuid) -> Result<V
         "instr(lower(text),lower(?4))>0"
     };
     let statement=format!("WITH hits AS (
-        SELECT kind,item_id,started_ms,kind||':'||item_id AS key,text FROM context_preferred WHERE kind!='mark' AND started_ms<?2 AND ended_ms>?1 AND (source IS NULL OR source='microphone' AND ?3&1!=0 OR source='system' AND ?3&2!=0) AND (?5 IS NULL OR person_id=?5) AND {condition}
-        UNION ALL SELECT 'event_field',event_id,started_ms,'event_field:'||event_id||':'||field,text FROM context_event_search WHERE started_ms<?2 AND ended_ms>?1 AND source_mask&?3!=0 AND {derived_condition} AND (?5 IS NULL OR EXISTS(SELECT 1 FROM context_visible v WHERE v.kind='precise' AND v.person_id=?5 AND v.started_ms<context_event_search.ended_ms AND v.ended_ms>context_event_search.started_ms AND (v.source='microphone' AND context_event_search.source_mask&?3&1!=0 OR v.source='system' AND context_event_search.source_mask&?3&2!=0))))
+        SELECT kind,item_id,started_ms,kind||':'||item_id AS key,text FROM context_preferred WHERE kind!='mark' AND started_ms<?2 AND ended_ms>?1 AND (source IS NULL OR source='microphone' AND ?3&1!=0 OR source='system' AND ?3&2!=0) AND (?5 IS NULL OR person_id=?5) AND {condition} AND trim(text,{TEXT_WHITESPACE})!=''
+        UNION ALL SELECT 'event_field',event_id,started_ms,'event_field:'||event_id||':'||field,text FROM context_event_search WHERE started_ms<?2 AND ended_ms>?1 AND source_mask&?3!=0 AND {derived_condition} AND trim(text,{TEXT_WHITESPACE})!='' AND (?5 IS NULL OR EXISTS(SELECT 1 FROM context_visible v WHERE v.kind='precise' AND v.person_id=?5 AND v.started_ms<context_event_search.ended_ms AND v.ended_ms>context_event_search.started_ms AND (v.source='microphone' AND context_event_search.source_mask&?3&1!=0 OR v.source='system' AND context_event_search.source_mask&?3&2!=0))))
         SELECT kind,item_id,started_ms,key,text FROM hits WHERE started_ms<?6 OR started_ms=?6 AND key<?7 ORDER BY started_ms DESC,key DESC LIMIT ?8");
     let mut stmt = sql(db.prepare(&statement))?;
     let mut items = Vec::new();

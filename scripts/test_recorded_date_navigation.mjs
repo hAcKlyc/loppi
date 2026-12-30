@@ -67,6 +67,7 @@ const { createRoot } = await import('react-dom/client');
 const { mockIPC, clearMocks } = await import('@tauri-apps/api/mocks');
 const { default: App } = await import('../src/App.tsx');
 const days = [ancient, long, short, recent];
+const materialDay = day(2026, 10, 30);
 const state = { revision: 1, enabled_intent: true, paused_intent: true, storage_paused: false, microphone_enabled: true, system_enabled: true, capture_state: 'paused', microphone_phase: 'idle', system_phase: 'idle', microphone_recording: false, system_recording: false };
 const requests = [];
 let holdDay = null, deferred = [], failAdjacent = false, malformed = false, momentsOnly = false, empty = false;
@@ -79,7 +80,10 @@ mockIPC((command, args) => {
   const r = args.request;
   requests.push(r);
   const available = empty ? [] : momentsOnly ? [today] : days;
-  if (r.type === 'calendar_days') return { type: r.type, days: available.filter(at => at >= r.boundaries[0] && at < r.boundaries.at(-1)) };
+  if (r.type === 'calendar_days') {
+    const inMonth = at => at >= r.boundaries[0] && at < r.boundaries.at(-1);
+    return { type: r.type, days: available.filter(inMonth), material_days: empty ? [] : [materialDay].filter(inMonth) };
+  }
   if (r.type === 'calendar_adjacent') {
     if (failAdjacent) return Promise.reject(new Error('synthetic availability failure'));
     const result = { type: r.type, newer_ms: available.find(at => at >= r.to_ms) ?? null, older_ms: available.findLast(at => at < r.from_ms) ?? null };
@@ -87,7 +91,9 @@ mockIPC((command, args) => {
     if (r.from_ms === holdDay) return new Promise(resolve => deferred.push(() => resolve(result)));
     return result;
   }
-  if (r.type === 'timeline') return { type: r.type, gaps: [], items: !momentsOnly && available.includes(r.from_ms) ? [{ id: `fixture-${r.from_ms}`, manual_range_id: null, title: 'synthetic record', summary: null, started_ms: r.from_ms + 1000, ended_ms: r.from_ms + 5000, sources: 'microphone', revision: 1, processing_state: 'transcribed', recording_sources: [], coarse_segments: [], precise_segments: [] }] : [] };
+  if (r.type === 'timeline') return { type: r.type, gaps: [],
+    materials: r.include_materials && r.from_ms===materialDay ? [{ id:null, title:null, manual_range_id:null, started_ms:r.from_ms + 1000, ended_ms:r.from_ms + 5000, sources:'microphone', processing_state:'raw_audio', has_audio:true }] : [],
+    items: !momentsOnly && available.includes(r.from_ms) ? [{ id: `fixture-${r.from_ms}`, manual_range_id: null, title: 'synthetic record', summary: null, started_ms: r.from_ms + 1000, ended_ms: r.from_ms + 5000, sources: 'microphone', revision: 1, processing_state: 'transcribed', recording_sources: [], coarse_segments: [], precise_segments: [] }] : [] };
   if (r.type === 'moments') return { type: r.type, moments: momentsOnly && r.from_ms === today ? [{ id: 'point', kind: 'mark', anchor_ms: today + 1000 }] : [] };
   if (r.type === 'cloud_status') return { type: r.type, queues: [] };
   if (r.type === 'people') return { type: r.type, people: [] };
@@ -109,6 +115,15 @@ try {
   assert.equal(newer().getAttribute('data-tooltip'), null, 'disabled date buttons have no tooltip');
   assert.equal(older().getAttribute('data-tooltip'), '前一天');
   assert.equal(q('.date-step-controls button'), newer(), 'left arrow moves newer');
+  const rawDayButton = () => q('.calendar-grid button[data-material]');
+  await click(q('.date-choice'));
+  await until(rawDayButton);
+  assert.equal(rawDayButton().getAttribute('aria-label'),'2026年10月30日，仅有素材');
+  await click(rawDayButton());
+  await until(() => selected()==='2026-10-30' && q('.day-map-event.raw') && !newer().disabled);
+  assert(!q('.event-card') && q('.record-count').textContent==='0','map-only day is accessible without adding any records');
+  await click(newer());
+  await until(() => selected()==='2026-10-31' && !older().disabled);
   await click(q('.date-today'));
   await until(() => selected() === '2026-11-01' && !older().disabled);
   assert(q('.list-empty'), 'today remains directly selectable without records');
@@ -118,6 +133,8 @@ try {
   await click(dateTrigger);
   assert.equal(document.activeElement, previousMonth());
   await click(previousMonth());
+  await until(rawDayButton);
+  assert(!rawDayButton().disabled,'the uncached month retains material-only dates too');
   await click(nextMonth());
   assert(nextMonth().disabled);
   assert.equal(document.activeElement, previousMonth(), 'reaching the current month keeps focus on a usable month control');

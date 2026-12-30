@@ -1,0 +1,153 @@
+{
+  "source": "1365c7a16ddbae31f2034da2589535be71d84365",
+  "version": "0.1.34",
+  "status": "not_released",
+  "local_offline_checks": 27,
+  "handshake_trials": 18,
+  "lifecycle_checks": 15,
+  "bench": {
+    "healthy": {
+      "shell": {
+        "median": 672.5,
+        "p95": 781,
+        "maximum": 795
+      },
+      "timeline_ready": {
+        "median": 686.5,
+        "p95": 789,
+        "maximum": 795
+      },
+      "handshake_ready": {
+        "median": 467.5,
+        "p95": 543,
+        "maximum": 576
+      },
+      "trials": 30,
+      "quit_ms": {
+        "median": 234.14999999999998,
+        "p95": 394.2,
+        "maximum": 399.2
+      }
+    },
+    "repeat": {
+      "shell": {
+        "median": 647.5,
+        "p95": 753,
+        "maximum": 776
+      },
+      "timeline_ready": {
+        "median": 864.0,
+        "p95": 966,
+        "maximum": 998
+      },
+      "handshake_ready": {
+        "median": 464.0,
+        "p95": 524,
+        "maximum": 553
+      },
+      "trials": 30,
+      "quit_ms": {
+        "median": 227.45,
+        "p95": 407.0,
+        "maximum": 442.6
+      }
+    },
+    "history": {
+      "shell": {
+        "median": 639.0,
+        "p95": 737,
+        "maximum": 761
+      },
+      "timeline_ready": {
+        "median": 1133.5,
+        "p95": 1300,
+        "maximum": 1382
+      },
+      "handshake_ready": {
+        "median": 915.0,
+        "p95": 1068,
+        "maximum": 1178
+      },
+      "trials": 30,
+      "quit_ms": {
+        "median": 345.9,
+        "p95": 429.5,
+        "maximum": 452.0
+      }
+    }
+  },
+  "packages": {
+    "macos-arm64": {
+      "dmg": "loppi_0.1.34_macos-arm64-dev.dmg",
+      "dmg_bytes": 185407782,
+      "dmg_sha256": "19ca1104e6da8b82594e5d03ab38fada47859e2b20b7e1740c718e27fe06fb74",
+      "runtime_execution": "native"
+    },
+    "macos-x86_64": {
+      "dmg": "loppi_0.1.34_macos-x86_64-dev.dmg",
+      "dmg_bytes": 187968245,
+      "dmg_sha256": "c91d5d34558259c91900ce787bea5c62a1daf64f9c3e2c018de215990242544a",
+      "runtime_execution": "rosetta"
+    }
+  },
+  "upgrades": {
+    "030-macos-arm64": {
+      "normal": 3,
+      "injected_interruption": 3,
+      "old_build": "c349f6a79751741b4bfe71c824ee3cd982ff600d"
+    },
+    "032-macos-arm64": {
+      "normal": 3,
+      "injected_interruption": 3,
+      "old_build": "68d95b9d7754ccac214941ad926b545ff6a8868c"
+    },
+    "030-macos-x86_64": {
+      "normal": 3,
+      "injected_interruption": 3,
+      "old_build": "c349f6a79751741b4bfe71c824ee3cd982ff600d"
+    },
+    "032-macos-x86_64": {
+      "normal": 3,
+      "injected_interruption": 3,
+      "old_build": "68d95b9d7754ccac214941ad926b545ff6a8868c"
+    }
+  },
+  "screens": {
+    "aarch64-before-0-ready.png": "70944fd776edd7c1588ebd5c6de299f7d567b60b208d994207161129f0cede33",
+    "aarch64-after-0-ready.png": "4dbe7082662579e8131b217d728c315b762535fe1016ffbacef254e53c128be3",
+    "aarch64-mixed-0-reopened.png": "c1be397a95e315270679bb71db2b49e851295332e73a4ab0d4ae8f2ba3c174d5",
+    "aarch64-long-0-waiting.png": "0457be3b04174c3f2704ebf53a2f149c3d6b2a2a172a6fd4dfce0e94376cca58",
+    "aarch64-play-unconfirmed.png": "6d2452294ce0270b5b629674e372ed82dd6e1265d2ee6a639253a250ac2e99aa",
+    "aarch64-play-replaying.png": "077b9f9b5d59130c0e3b4aff9fd79b240bfc6e62593f372c03b9a1b2ca848fd6",
+    "calendar_adjacent-2100.png": "bf1fc28c7ccac363d05142224f82b118db4e414cf881dfdd096ea6041ed804da",
+    "x86_64-play-unconfirmed.png": "e5cdaa17d1c5f90f44ba9d885d836e746ddcba7ce7f832ea3cbe987319d72f9c"
+  },
+  "hardware_remaining": [
+    "signed_in_place_update",
+    "recording_boundary_during_update",
+    "physical_windows",
+    "physical_intel_mac"
+  ],
+  "lock_release_to_screen_ms": {
+    "macos-arm64_blocked": 130.5,
+    "macos-arm64_slow": 164.5,
+    "macos-arm64_long": 115.8,
+    "macos-arm64_twenty": 151.0,
+    "macos-x86_64_slow": 145.6
+  },
+  "fault_clear_to_screen_approx_ms": {
+    "once": 340.3,
+    "lost": 526,
+    "calendar_adjacent": 342.8,
+    "moments": 335.4
+  },
+  "ci": {
+    "url": "https://github.com/hAcKlyc/loppi/actions/runs/52768843176",
+    "status": "queued",
+    "jobs": {
+      "offline": "queued",
+      "build_inputs / prepare": "success",
+      "offline-windows": "success"
+    }
+  }
+}

@@ -6,7 +6,9 @@
 
 时间使用 time.date 或 time.from/to。read 的 selector 恰好选择 event_id、time、refs 之一。refs 来自先前响应，不能推断编码；refs 模式只传 selector、limit、cursor。
 
-分页原样携带 page.next_cursor 与原查询。page.truncated/has_more 为 true 表示尚有内容，不能把首屏当完整结果。正文的 fragment 是片段，不是完整引文。工具的 structuredContent 与文本 JSON 是同一份结果。
+从 0.1.34 起，`loppi_list_context` 默认仅列已建事件、手动范围和独立现场记录。手动范围带有 `manual_range_id`。仅在查询原始素材时传 `include_materials: true`，返回的 `data.items` 会包含额外的未整理范围，可能只有录音。要找未归入事件的转录，直接用 `loppi_search_context` 或按时间调用 `loppi_read_context`。
+
+分页原样携带 page.next_cursor 与原查询，包括 include_materials 的取值。升级旧版或改变筛选后从第一页开始。page.truncated/has_more 为 true 表示尚有内容，不能把首屏当完整结果。正文的 fragment 是片段，不是完整引文。工具的 structuredContent 与文本 JSON 是同一份结果。
 
 loppi_digest 使用 time、sources、mode、limit、cursor，返回 data.events。默认 mode=compact，每个事件一行：event_id、标题、时间、topics 和 key_points_count，不展开要点正文。标题最多 160 字，topics 最多 6 条、每条 80 字；title_truncated/topics_truncated 标识截断，topics_count 给出总数。理解不可用时 key_points_count=null，不能当成零条。需要完整内容时按 event_id 读取 event section。
 

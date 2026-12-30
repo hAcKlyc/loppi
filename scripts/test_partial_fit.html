@@ -4,7 +4,7 @@
 import "/scripts/fixture-controls.ts";
 import React from 'react'; import {createRoot} from 'react-dom/client';
 import {TimelineView} from '/src/TimelineView.tsx'; import '/src/App.css';
-const date=new Date(2026,9,23),start=date.getTime()+15*3600000;
+const date=new Date(2020,0,15),start=date.getTime()+15*3600000;
 const base={id:null,manual_range_id:null,title:null,summary:null,sources:'microphone',revision:null,fit_state:null,manual_asr_state:null,recording_sources:[],coarse_segments:[],precise_segments:[],preview:{text:'模拟粗转正文',source:'microphone',is_precise:false}};
 const items=[{...base,started_ms:start+3600000,ended_ms:start+4500000,processing_state:'fit_failed'},
  {...base,id:'fixture-event',title:'模拟会议',summary:'已保存的讨论摘要。',started_ms:start,ended_ms:start+3600000,processing_state:'partial_transcript',fit_state:'fit_failed',transcription:{total:4,complete:4,empty:1,boundary_clipped:false}}];
@@ -14,13 +14,14 @@ createRoot(document.getElementById('root')).render(React.createElement(App));
 const frames=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
 document.getElementById('run').onclick=async()=>{const out=document.getElementById('result');try{
  const assert=(v,m)=>{if(!v)throw Error(m)};
- assert(document.querySelectorAll('.event-card').length===2,'失败素材被隐藏');
+ assert(document.querySelectorAll('.event-card').length===1,'未确认素材不应进入主列表');
  assert(document.body.textContent.includes('部分整理失败'),'局部异常没有独立说明');
  assert(document.body.textContent.includes('精转完成 · 1 段无文字'),'精转进度被整理异常覆盖');
- assert(document.body.textContent.includes('模拟粗转正文'),'整理失败时丢失已保存的摘录');
- document.querySelector('.event-card').click();await frames();assert(selected?.processing_state==='fit_failed','失败入口不可点击');
+ assert(!document.body.textContent.includes('模拟粗转正文'),'未确认素材不应展示为事件');
+ document.querySelector('.day-map-event.raw').click();await frames();
+ assert(selected?.processing_state==='fit_failed'&&selected.preview.text==='模拟粗转正文','未保留失败素材的原始入口和转写');
  assert(!document.querySelector('.coarse-filter'),'仍存在粗转切换按钮');
  assert(document.querySelector('.create-event'),'新建事件入口消失');
- out.textContent='PASS：局部整理异常与精转进度并列，固定展示策略保留失败素材入口，无粗转切换按钮。';
+ out.textContent='PASS：局部整理异常与精转进度并列，分布图保留失败素材入口，无粗转切换按钮。';
 }catch(e){out.textContent='FAIL：'+e.message}};
 </script></html>
