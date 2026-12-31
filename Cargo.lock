@@ -2338,7 +2338,7 @@ dependencies = [
  "loppi-protocol",
  "rpassword",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "uuid",
 ]
 
@@ -2370,7 +2370,7 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "sherpa-onnx",
  "tar",
  "tempfile",
@@ -2415,7 +2415,7 @@ dependencies = [
  "iana-time-zone",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "uuid",
  "windows-sys 0.61.2",
 ]
