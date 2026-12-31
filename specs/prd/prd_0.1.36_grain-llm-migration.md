@@ -2,7 +2,7 @@
 type: prd
 status: in-progress
 created: 2026-12-31
-updated: 2026-12-31
+updated: 2027-01-01
 scope: "五类生成任务和凭据验证统一通过 Grain 调用 deepseek-flash，保留现有产品行为，用冻结样本对比效果、速度、费用和工具调用成功率。不增加用户功能。"
 issue: "产品需求 / 讨论收敛"
 research: "specs/research/2026-12-31-lightweight-agent/rust/README.md"
@@ -295,3 +295,11 @@ R8 首次独立审查发现真实队列的发送序号按单次领取校验，�
 - [x] [同集复验](../research/2026-12-31-grain-migration/OPTIMIZATION.md)覆盖五类业务 360 对。整例 336 → 347，首次原生工具执行 285 → 286，单位费用下降 19.1%。五类主场景数值达标。单场重建少交付一次，另有一次缺要点。连续回放均完成 12 段，内容通过 10 → 9。
 - [x] [历史原文查询单独实验](../research/2026-12-31-grain-migration/optimization/HISTORY.md)。定向构造例有效，真实回放未验证稳定收益，未注册到正式产品。
 - [ ] 长录音中的动作状态、时间与适用条件仍有误判。正式录音、升级和 Windows 验收仍待完成，继续保留当前版本。
+
+## 0.1.35 发布范围与验收决定 · 2027-01-01
+
+本节记录后续需求及本次发布采用的验收范围。前文各轮结论保留当时的证据归属。
+
+- 基于 `4fc6cd0` 集成版本，包含[单条事件删除](devplan_261231_event_delete.md)、[工作流修复](devplan_261231_workflow_recovery.md)和 [Grain 优化与 Mac 桌面回归](../research/2026-12-31-grain-migration/OPTIMIZATION.md)。IPC 保持 32，采集、系统权限和安装器未改动。
+- 用户追加[最近事件按需选读](../research/2026-12-31-grain-migration/optimization/RECENT_EVENTS.md)。自动整理有可读事件且剩余额度允许时可在同一次领取中先读再提交，最多两轮，每轮单独计量。其他场景保留一轮。回看不扩大写入权限。R29 的 12 次指代回放有 11 次补出目标名，6 次直接提交对照均未回看。该专项未重跑全部线上样本。
+- 本机 Apple Silicon 隔离桌面回归、真实云任务及 28 组工程检查有记录。用户明确接受已有 Mac 实测和本次 macOS、Windows 双端 CI 作为发布依据，双端通过后直接合入 main 并由 Release 构建三平台。现场录音与权限、正式覆盖升级、Windows 桌面流程未实测，保留这些缺口，不将远端构建或自动化记为真机实测。长录音中的动作、时间和指代仍可能有误。
