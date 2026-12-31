@@ -94,7 +94,7 @@ def build(arm, root):
         edit(
             "cloud/grain.rs",
             "let arguments = decode_json(",
-            prefix + 'mark("called"); let arguments = decode_json(',
+            prefix + 'mark(if Some(name) == submit { "called" } else { "lookup" }); let arguments = decode_json(',
         )
         edit(
             "cloud/grain.rs",

@@ -265,6 +265,16 @@ def quantile(a, q=0.5):
     return round(sorted(a)[math.ceil(q * len(a)) - 1], 3) if a else None
 
 
+def requests(window):
+    for attempt, run in enumerate(window.get("attempts", [{}]), 1):
+        # Older replays have a single request per attempt and no nested timing.
+        turns = run.get("turns", [run])
+        for number, turn in enumerate(turns, 1):
+            if number == len(turns):
+                turn = dict(turn, us=run.get("us"), code=run.get("code"))
+            yield attempt, number, turn
+
+
 def collect(root, review):
     detail = []
     packets = {}
@@ -336,7 +346,7 @@ def collect(root, review):
         row["retry_yuan"] = 0
         pos = 0
         for num, t in enumerate(wins, 1):
-            for index, a in enumerate(t.get("attempts", [{}]), 1):
+            for index, number, a in requests(t):
                 metered = "wire" in a or group == "verification"
                 u = collections.defaultdict(lambda: None, fees[pos] if metered else {})
                 detail.append(
@@ -346,6 +356,7 @@ def collect(root, review):
                         arm=arm,
                         window=num,
                         attempt=index,
+                        turn=number,
                         sent_ms=u["sent"],
                         input=u["input"],
                         cached=u["cached"],
@@ -359,6 +370,7 @@ def collect(root, review):
                                 "wire",
                                 "done",
                                 "first",
+                                "lookup",
                                 "called",
                                 "validated",
                                 "executed",

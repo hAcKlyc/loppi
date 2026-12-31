@@ -28,7 +28,7 @@ python3 scripts/grain_eval/run.py --root "$GRAIN_OUT" --jobs 12 --allow-paid
 python3 scripts/grain_eval/score.py "$GRAIN_OUT"
 ```
 
-完整运行预计 768 次首次发送（764 次计划请求及两例双侧无需改动对照），另计正常自动重试。运行器仅对明确允许的子进程设置 LOPPI_REAL_UNDERSTANDING_ALLOW=1。可用 `--only e13 e14` 或 `--repeat 1` 选择子集，用 `--structured` 限制为四类工具和连续回放。每个配对内部顺次执行。重启时跳过目录中已有的结果，含失败。队列仍处于等待重试时，脚本把已记录的费用保存为 .partial。若进程在请求发出后、落盘前中断，先核对费用，避免重复发送。切勿并行写相同结果目录。
+完整运行预计 768 次首次发送（764 次计划请求及两例双侧无需改动对照），另计按需回看后的提交请求和自动重试。运行器仅对明确允许的子进程设置 LOPPI_REAL_UNDERSTANDING_ALLOW=1。可用 `--only e13 e14` 或 `--repeat 1` 选择子集，用 `--structured` 限制为四类工具和连续回放。每个配对内部顺次执行。重启时跳过目录中已有的结果，含失败。队列仍处于等待重试时，脚本把已记录的费用保存为 .partial。若进程在请求发出后、落盘前中断，先核对费用，避免重复发送。切勿并行写相同结果目录。
 
 ## 评分
 
@@ -38,4 +38,4 @@ score.py 生成本地 packets.json，用去除组别的随机外观编号展示�
 python3 scripts/grain_eval/score.py "$GRAIN_OUT" --export "$GRAIN_OUT/aggregate"
 ```
 
-observations.csv 按样本、遍次和版本配对。attempts.csv 按窗口与请求展开，wire、done、first、called、validated、executed、us 均是相对该窗口就绪的微秒数，sent_ms 为用量记录的发出时刻。连续回放的任务级时长按窗口求和，工具阶段总数应从逐尝试表读取。metrics.json 按场景汇总，时延只取两侧均成功的对。金额按固定空闲价格估算，成本包括失败与自动重试。发布报告前核对样本数、哈希、窗口数、费用和脱敏字段。
+observations.csv 按样本、遍次和版本配对。attempts.csv 按窗口与请求展开。同一次尝试（attempt）中的回看和提交分属不同轮（turn），lookup 标记回看，called 标记提交。once 仍指每窗只发一次即成功，正常回看不计入重试。wire、done、first、called、validated、executed、us 均是相对该窗口就绪的微秒数，sent_ms 为用量记录的发出时刻。连续回放的任务级时长按窗口求和，工具阶段总数应从逐尝试表读取。metrics.json 按场景汇总，时延只取两侧均成功的对。金额按固定空闲价格估算，成本包括失败与自动重试。发布报告前核对样本数、哈希、窗口数、费用和脱敏字段。

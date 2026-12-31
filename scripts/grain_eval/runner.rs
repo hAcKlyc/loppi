@@ -15,14 +15,32 @@ thread_local! {static TIMES:RefCell<(Instant,Value,String)>=RefCell::new((Instan
 
 pub fn mark(key: &str) {
     TIMES.with_borrow_mut(|(start, t, _)| {
-        if t[key].is_null() {
-            t[key] = json!(start.elapsed().as_micros());
+        let now = json!(start.elapsed().as_micros());
+        // Track each model response without counting a normal continuation as a retry.
+        if key == "wire" {
+            if t["turns"].is_null() {
+                t["turns"] = json!([]);
+            }
+            t["turns"].as_array_mut().unwrap().push(json!({}));
+        }
+        if let Some(turn) = t["turns"].as_array_mut().and_then(|a| a.last_mut()) {
+            if turn[key].is_null() {
+                turn[key] = now.clone();
+            }
+        }
+        if t[key].is_null() || key == "done" {
+            t[key] = now;
         }
     });
 }
 pub fn received(reason: &Value) {
     mark("done");
-    TIMES.with_borrow_mut(|(_, t, _)| t["finish"] = reason.clone());
+    TIMES.with_borrow_mut(|(_, t, _)| {
+        t["finish"] = reason.clone();
+        if let Some(turn) = t["turns"].as_array_mut().and_then(|a| a.last_mut()) {
+            turn["finish"] = reason.clone();
+        }
+    });
 }
 pub fn preview(body: &str) {
     mark("first");
