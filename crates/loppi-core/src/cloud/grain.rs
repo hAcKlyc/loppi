@@ -60,6 +60,10 @@ impl ToolDelta {
         }
     }
 
+    pub(super) fn payload_bytes(&self) -> usize {
+        self.id.len() + self.name.len() + self.arguments.len()
+    }
+
     pub fn finish(self) -> Value {
         if self.invalid {
             return json!([]);
@@ -203,6 +207,9 @@ fn request(ctx: &LlmContext, model: &str, kind: &str) -> Result<Value, Failure> 
     let mut body = json!({"model":model,"thinking":{"type":if thinking {"enabled"}else{"disabled"}},
         "stream":true,"stream_options":{"include_usage":true},
         "messages":[{"role":"system","content":ctx.system_prompt},{"role":"user","content":content}]});
+    if kind == "candidate" {
+        body["top_p"] = json!(0.95);
+    }
     if let Some(t) = ctx.tools.first() {
         body["tools"] = json!([{"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}}]);
         body["tool_choice"] = if thinking {
@@ -411,6 +418,10 @@ mod tests {
 
     fn reply(kind: &str, chunks: &[Value]) -> Result<Value, Failure> {
         run(kind, "deepseek-flash", "rules", "material", |body| {
+            assert_eq!(
+                body.get("top_p"),
+                (kind == "candidate").then(|| json!(0.95)).as_ref()
+            );
             if let Some(t) = body["tools"].as_array() {
                 assert_eq!(t.len(), 1);
                 assert!(body.get("response_format").is_none());

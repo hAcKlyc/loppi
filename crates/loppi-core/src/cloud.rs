@@ -352,7 +352,11 @@ fn streamed_chat(
     mut on_content: Option<&mut dyn FnMut(&str)>,
     observed_usage: &mut Value,
 ) -> Result<Value, Failure> {
-    let mut reader = BufReader::new(response.take(8_000_001));
+    // A short token can arrive in its own SSE envelope, including model,
+    // timestamp and request ID. Bound transport separately from saved text.
+    const PAYLOAD_LIMIT: usize = 8_000_000;
+    const WIRE_LIMIT: usize = 4 * PAYLOAD_LIMIT;
+    let mut reader = BufReader::new(response.take(WIRE_LIMIT as u64 + 1));
     let mut bytes = 0;
     let mut line = String::new();
     let mut data = String::new();
@@ -361,28 +365,34 @@ fn streamed_chat(
     let mut tool = grain::ToolDelta::default();
     loop {
         line.clear();
-        let count = reader.read_line(&mut line).map_err(|e| {
-            let mut failure = Failure::from(
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) {
-                    timeout_code(deadline).to_owned()
-                } else {
-                    "provider_read_failed".to_owned()
-                },
-            );
-            failure.context.cause = Some("response_body".into());
-            failure
-        })?;
+        let count = reader
+            .by_ref()
+            .take(PAYLOAD_LIMIT as u64 + 1)
+            .read_line(&mut line)
+            .map_err(|e| {
+                let mut failure = Failure::from(
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) {
+                        timeout_code(deadline).to_owned()
+                    } else {
+                        "provider_read_failed".to_owned()
+                    },
+                );
+                failure.context.cause = Some("response_body".into());
+                failure
+            })?;
         bytes += count;
-        if bytes > 8_000_000 {
+        if count > PAYLOAD_LIMIT || bytes > WIRE_LIMIT {
             return Err("provider_response_too_large".to_owned().into());
         }
         if count == 0 {
             return Err("provider_incomplete_output".to_owned().into());
         }
         if line.trim().is_empty() {
+            // SSE appends LF for every data line, then drops the final LF.
+            data.pop();
             if data.is_empty() {
                 continue;
             }
@@ -397,10 +407,13 @@ fn streamed_chat(
             let chunk: Value =
                 serde_json::from_str(&data).map_err(|_| "provider_invalid_json".to_owned())?;
             tool.push(&chunk);
-            if let Some(delta) = chunk
+            let delta = chunk
                 .pointer("/choices/0/delta/content")
-                .and_then(Value::as_str)
-            {
+                .and_then(Value::as_str);
+            if content.len() + tool.payload_bytes() + delta.map_or(0, str::len) > PAYLOAD_LIMIT {
+                return Err("provider_response_too_large".to_owned().into());
+            }
+            if let Some(delta) = delta {
                 content.push_str(delta);
                 if let Some(update) = on_content.as_mut() {
                     update(&content);
@@ -421,10 +434,15 @@ fn streamed_chat(
             }
             data.clear();
         } else if let Some(value) = line.strip_prefix("data:") {
-            if !data.is_empty() {
-                data.push('\n');
+            let value = value
+                .strip_prefix(' ')
+                .unwrap_or(value)
+                .trim_end_matches(['\r', '\n']);
+            if data.len() + value.len() > PAYLOAD_LIMIT {
+                return Err("provider_response_too_large".to_owned().into());
             }
-            data.push_str(value.trim_start().trim_end_matches(['\r', '\n']));
+            data.push_str(value);
+            data.push('\n');
         }
     }
 }
@@ -1540,6 +1558,53 @@ mod tests {
                 .unwrap()
                 .code,
             "provider_deadline"
+        );
+    }
+
+    #[test]
+    fn stream_limits_separate_sse_overhead_from_content_and_tool_arguments() {
+        let read = |stream: &str| {
+            streamed_chat(
+                stream.as_bytes(),
+                Instant::now() + Duration::from_secs(15),
+                None,
+                &mut Value::Null,
+            )
+        };
+        let mut stream = format!(": {}\n", "x".repeat(1000)).repeat(8000);
+        stream.push_str("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+        assert_eq!(
+            complete_chat_content(&read(&stream).unwrap()).unwrap(),
+            "ok"
+        );
+        let oversized_frame = format!(
+            "data:\ndata: {}{{\ndata: {}}}\n\n",
+            " ".repeat(3_999_999),
+            " ".repeat(3_999_998)
+        );
+        assert_eq!(
+            read(&oversized_frame).unwrap_err().code,
+            "provider_response_too_large"
+        );
+        let overhead = format!(": {}\n", "x".repeat(1000)).repeat(32_000);
+        assert_eq!(
+            read(&overhead).unwrap_err().code,
+            "provider_response_too_large"
+        );
+        let frame = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{
+                "content":"a".repeat(1000),
+                "tool_calls":[{"index":0,"function":{"arguments":"b".repeat(1000)}}]
+            }}]})
+        );
+        assert_eq!(
+            read(&frame.repeat(4001)).unwrap_err().code,
+            "provider_response_too_large"
+        );
+        assert_eq!(
+            read(&"x".repeat(8_000_001)).unwrap_err().code,
+            "provider_response_too_large"
         );
     }
 
