@@ -3,6 +3,8 @@
 mod grain;
 use crate::usage::Meter;
 use base64::Engine;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use grain::turns::probe;
 use loppi_protocol::CloudProvider;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -182,7 +184,9 @@ impl ChatHttp {
             .runtime
             .block_on(async {
                 if let Some((meter, model, id, flight)) = admission {
-                    let permit = meter.admit(model, None, None)?;
+                    let previous = std::mem::take(id);
+                    let permit = meter
+                        .admit_llm(model, (!previous.is_empty()).then_some(previous.as_str()))?;
                     let (usage, active) = permit.start();
                     *id = usage;
                     *flight = Some(active);
@@ -345,12 +349,13 @@ fn json_response(response: Result<ureq::Response, ureq::Error>) -> Result<Value,
 // Streaming lets thinking responses make observable progress without discarding
 // a paid request at the old 60s boundary. The request still has an absolute
 // deadline, an idle-read timeout, and a bounded total response. Reasoning is
-// consumed but never retained, published or logged.
+// replayed only within an active tool conversation, never published or logged.
 fn streamed_chat(
     response: impl Read,
     deadline: Instant,
     mut on_content: Option<&mut dyn FnMut(&str)>,
     observed_usage: &mut Value,
+    keep_reasoning: bool,
 ) -> Result<Value, Failure> {
     // A short token can arrive in its own SSE envelope, including model,
     // timestamp and request ID. Bound transport separately from saved text.
@@ -361,6 +366,7 @@ fn streamed_chat(
     let mut line = String::new();
     let mut data = String::new();
     let mut content = String::new();
+    let mut reasoning = String::new();
     let mut finish = Value::Null;
     let mut tool = grain::ToolDelta::default();
     loop {
@@ -400,13 +406,25 @@ fn streamed_chat(
                 if finish.is_null() {
                     return Err("provider_incomplete_output".to_owned().into());
                 }
+                let mut message = json!({"content":content,"tool_calls":tool.finish()});
+                if keep_reasoning && finish == "tool_calls" {
+                    message["reasoning_content"] = Value::String(reasoning);
+                }
                 return Ok(
-                    json!({"choices":[{"message":{"content":content, "tool_calls":tool.finish()},"finish_reason":finish}],"usage":std::mem::take(observed_usage)}),
+                    json!({"choices":[{"message":message,"finish_reason":finish}],"usage":std::mem::take(observed_usage)}),
                 );
             }
             let chunk: Value =
                 serde_json::from_str(&data).map_err(|_| "provider_invalid_json".to_owned())?;
             tool.push(&chunk);
+            if keep_reasoning {
+                if let Some(part) = chunk
+                    .pointer("/choices/0/delta/reasoning_content")
+                    .and_then(Value::as_str)
+                {
+                    reasoning.push_str(part);
+                }
+            }
             let delta = chunk
                 .pointer("/choices/0/delta/content")
                 .and_then(Value::as_str);
@@ -503,7 +521,7 @@ pub fn chat(
     meter: &dyn Meter,
 ) -> Result<Value, Failure> {
     run_query(
-        kind,
+        scene(kind)?,
         key,
         model,
         system,
@@ -523,7 +541,7 @@ pub fn describe_image(
     meter: &dyn Meter,
 ) -> Result<Value, Failure> {
     run_query(
-        "screenshot",
+        scene("screenshot")?,
         key,
         model,
         crate::moments::IMAGE_SYSTEM,
@@ -545,7 +563,7 @@ pub fn chat_markdown(
     on_content: &mut dyn FnMut(&str),
 ) -> Result<String, Failure> {
     match run_query(
-        "workflow",
+        scene("workflow")?,
         key,
         model,
         system,
@@ -567,8 +585,25 @@ fn image_content(png_base64: &str) -> Value {
     ])
 }
 
+// Request budgets belong to the business entry points. None leaves stopping
+// entirely to Grain (normal text completion or a terminating tool).
+fn scene(kind: &str) -> Result<grain::Scene<'_>, Failure> {
+    let (max_turns, submit) = match kind {
+        "candidate" | "reorganization" => (Some(1), Some(grain::submit_tool(kind)?)),
+        "event" | "screenshot" => (Some(1), Some(grain::submit_tool(kind)?)),
+        "workflow" | "verification" => (Some(1), None),
+        _ => return Err("invalid_fit_input".to_owned().into()),
+    };
+    Ok(grain::Scene {
+        kind,
+        max_turns,
+        queries: vec![],
+        submit,
+    })
+}
+
 fn run_query(
-    kind: &str,
+    scene: grain::Scene<'_>,
     key: &str,
     model: &str,
     system: &str,
@@ -576,12 +611,14 @@ fn run_query(
     deadline: Instant,
     meter: &dyn Meter,
     endpoint: &str,
-    on_content: Option<&mut dyn FnMut(&str)>,
+    mut on_content: Option<&mut dyn FnMut(&str)>,
 ) -> Result<Value, Failure> {
     if model != "deepseek-flash" {
         return Err("model_unsupported".to_owned().into());
     }
-    grain::run(kind, model, system, user, |mut body| {
+    let has_queries = !scene.queries.is_empty();
+    let mut usage_id = String::new();
+    grain::run(scene, model, system, user, |mut body| {
         let thinking = body["thinking"]["type"] == "enabled";
         if thinking {
             body["reasoning_effort"] = json!("low");
@@ -596,7 +633,6 @@ fn run_query(
             }
         }
         remaining(deadline)?;
-        let mut usage_id = String::new();
         let mut flight = None;
         if offline_test() && endpoint == DEEPSEEK_URL {
             return Err("test_offline".to_owned().into());
@@ -624,7 +660,16 @@ fn run_query(
                 })
                 .and_then(|response| {
                     let mut usage = Value::Null;
-                    let result = streamed_chat(response, deadline, on_content, &mut usage);
+                    let preview = on_content
+                        .as_mut()
+                        .map(|f| &mut **f as &mut dyn FnMut(&str));
+                    let result = streamed_chat(
+                        response,
+                        deadline,
+                        preview,
+                        &mut usage,
+                        thinking && has_queries,
+                    );
                     if result.is_err() && !usage.is_null() {
                         observe_usage(
                             meter,
@@ -643,7 +688,7 @@ fn run_query(
     })
 }
 
-// Local HTTP fixtures exercise the same single-turn adapter as production.
+// Local HTTP fixtures exercise the same Grain adapter as production.
 #[cfg(test)]
 pub(crate) fn chat_content(
     key: &str,
@@ -656,7 +701,7 @@ pub(crate) fn chat_content(
     endpoint: &str,
 ) -> Result<Value, Failure> {
     run_query(
-        kind,
+        scene(kind)?,
         key,
         model,
         system,
@@ -1569,6 +1614,7 @@ mod tests {
                 Instant::now() + Duration::from_secs(15),
                 None,
                 &mut Value::Null,
+                false,
             )
         };
         let mut stream = format!(": {}\n", "x".repeat(1000)).repeat(8000);
@@ -1624,6 +1670,7 @@ mod tests {
             deadline,
             Some(&mut |body| prefixes.push(body.to_owned())),
             &mut Value::Null,
+            false,
         )
         .unwrap();
         assert_eq!(prefixes, ["{\"ok\":", "{\"ok\":true}"]);
@@ -1639,6 +1686,7 @@ mod tests {
                 deadline,
                 Some(&mut |body| prefixes.push(body.to_owned())),
                 &mut observed,
+                false,
             )
             .unwrap_err()
             .code,
@@ -1647,9 +1695,15 @@ mod tests {
         assert_eq!(prefixes, ["{\"ok\":", "{\"ok\":true}"]);
         assert_eq!(observed["prompt_tokens"], 20);
         assert_eq!(
-            streamed_chat(&b"data: [DONE]\n\n"[..], deadline, None, &mut Value::Null)
-                .unwrap_err()
-                .code,
+            streamed_chat(
+                &b"data: [DONE]\n\n"[..],
+                deadline,
+                None,
+                &mut Value::Null,
+                false
+            )
+            .unwrap_err()
+            .code,
             "provider_incomplete_output"
         );
     }
@@ -1715,6 +1769,7 @@ mod tests {
                         deadline,
                         Some(&mut |body| prefixes.push(body.to_owned())),
                         &mut Value::Null,
+                        false,
                     )
                 });
             match mode {

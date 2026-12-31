@@ -191,6 +191,8 @@ CLI 的 `transcribe-range` 返回 `range_id` 和 `tasks`；每条任务有可用
 
 ## Grain 回归与模型对照
 
-用 `cargo test --locked -p loppi-core cloud::` 运行含真实 Grain 的离线用例。检查工具名、分片、重复键、未提交和中断，也要确认预览、超时与用量。业务成功以目标发布记录为准。框架已停止只说明这一轮结束。
+用 `cargo test --locked -p loppi-core cloud::` 运行含真实 Grain 的离线用例。检查工具名、分片、重复键、未提交和中断，也要确认预览、超时与用量。业务成功以目标发布记录为准。只收到中间查询结果时即使达到上限也不能发布。
+
+多轮回归在测试中临时注册查询工具。验证不配上限时原生停止、配置上限时没有额外请求、同轮两个查询只计一轮及逐轮回填。可在明确授权后，用已签名的评测二进制运行 `LOPPI_REAL_UNDERSTANDING_ALLOW=1 <core-G> live_dependent_queries_and_native_submit --ignored --nocapture`。真实付费探针只用随机值，要求连续两次依赖查询后提交第二次结果，预期三次发送、三次用量回调。
 
 迁移对照见[离线准备与显式付费回放](../../scripts/grain_eval/README.md)。用相同业务输入比较两侧首发与最终有效交付。旧版无工具调用率，不能把两组格式合格率相减当成工具选择率。

@@ -1,9 +1,9 @@
-//! One Grain turn per queue claim. Core owns the borrowed meter, HTTP and publication.
+//! One Grain run per queue claim. Core owns the borrowed meter, HTTP and publication.
 use super::{Failure, complete_chat_content, decode_json, image_content};
 use async_trait::async_trait;
 use futures::{
     StreamExt,
-    channel::oneshot,
+    channel::{mpsc, oneshot},
     executor::block_on,
     future::{Either, select},
     stream,
@@ -11,17 +11,22 @@ use futures::{
 use grain_agent_core::*;
 use loppi_protocol::OutputFinishReason;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 // DeepSeek streams the function name and raw JSON separately. Do not decode
 // arguments to a map until UniqueJson has checked nested duplicate keys.
 #[derive(Default)]
-pub(super) struct ToolDelta {
+struct CallParts {
     id: String,
     name: String,
     arguments: String,
-    seen: bool,
+}
+
+#[derive(Default)]
+pub(super) struct ToolDelta {
+    calls: Vec<CallParts>,
+    bytes: usize,
     invalid: bool,
 }
 
@@ -38,40 +43,62 @@ impl ToolDelta {
         if calls.is_null() {
             return;
         }
-        let Some([part]) = calls.as_array().map(Vec::as_slice) else {
+        let Some(parts) = calls.as_array() else {
             self.invalid = true;
             return;
         };
-        if part["index"] != 0 || (!part["type"].is_null() && part["type"] != "function") {
+        if parts.is_empty() {
             self.invalid = true;
         }
-        self.seen = true;
-        if let Some(id) = part["id"].as_str() {
-            if !self.id.is_empty() && self.id != id {
+        for part in parts {
+            let Some(index) = part["index"].as_u64() else {
+                self.invalid = true;
+                return;
+            };
+            if index == self.calls.len() as u64 {
+                self.calls.push(CallParts::default());
+            }
+            let Some(call) = self.calls.get_mut(index as usize) else {
+                self.invalid = true;
+                return;
+            };
+            if !part["type"].is_null() && part["type"] != "function" {
                 self.invalid = true;
             }
-            self.id = id.into();
-        }
-        if let Some(name) = part["function"]["name"].as_str() {
-            self.name.push_str(name);
-        }
-        if let Some(args) = part["function"]["arguments"].as_str() {
-            self.arguments.push_str(args);
+            if let Some(id) = part["id"].as_str() {
+                if !call.id.is_empty() && call.id != id {
+                    self.invalid = true;
+                }
+                if call.id.is_empty() {
+                    self.bytes += id.len();
+                    call.id = id.into();
+                }
+            }
+            if let Some(name) = part["function"]["name"].as_str() {
+                self.bytes += name.len();
+                call.name.push_str(name);
+            }
+            if let Some(args) = part["function"]["arguments"].as_str() {
+                self.bytes += args.len();
+                call.arguments.push_str(args);
+            }
         }
     }
 
     pub(super) fn payload_bytes(&self) -> usize {
-        self.id.len() + self.name.len() + self.arguments.len()
+        self.bytes
     }
 
     pub fn finish(self) -> Value {
         if self.invalid {
             return json!([]);
         }
-        if !self.seen {
+        if self.calls.is_empty() {
             return Value::Null;
         }
-        json!([{"id":self.id,"type":"function","function":{"name":self.name,"arguments":self.arguments}}])
+        Value::Array(self.calls.into_iter().map(|call| {
+            json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})
+        }).collect())
     }
 }
 
@@ -140,7 +167,7 @@ impl AgentTool for Submit {
     }
 }
 
-fn tool(kind: &str) -> Result<Option<Arc<dyn AgentTool>>, Failure> {
+pub(super) fn submit_tool(kind: &str) -> Result<Arc<dyn AgentTool>, Failure> {
     let (name, description, parameters) = match kind {
         "candidate" | "reorganization" => {
             let mut schema: Value = serde_json::from_str(include_str!("../events/fit_schema.json"))
@@ -182,40 +209,88 @@ fn tool(kind: &str) -> Result<Option<Arc<dyn AgentTool>>, Failure> {
                 "additionalProperties":false,"required":["summary","transcript"]
             }),
         ),
-        "workflow" | "verification" => return Ok(None),
         _ => return Err("invalid_fit_input".to_owned().into()),
     };
-    Ok(Some(Arc::new(Submit(ToolDefinition {
+    Ok(Arc::new(Submit(ToolDefinition {
         name: name.into(),
         label: name.into(),
         description: description.into(),
         parameters,
         execution_mode: None,
-    }))))
+    })))
 }
 
-fn request(ctx: &LlmContext, model: &str, kind: &str) -> Result<Value, Failure> {
-    let [Message::User(user)] = ctx.messages.as_slice() else {
-        return Err(invalid());
-    };
-    let content = match user.content.as_slice() {
-        [UserContent::Text(t)] => json!(t.text),
-        [UserContent::Image(png)] => image_content(&png.data),
-        _ => return Err(invalid()),
-    };
+pub(super) struct Scene<'a> {
+    pub kind: &'a str,
+    pub max_turns: Option<usize>,
+    pub queries: Vec<Arc<dyn AgentTool>>,
+    pub submit: Option<Arc<dyn AgentTool>>,
+}
+
+fn wire_message(msg: &Message) -> Result<Value, Failure> {
+    Ok(match msg {
+        Message::User(user) => {
+            let content = match user.content.as_slice() {
+                [UserContent::Text(t)] => json!(t.text),
+                [UserContent::Image(png)] => image_content(&png.data),
+                _ => return Err(invalid()),
+            };
+            json!({"role":"user","content":content})
+        }
+        Message::Assistant(m) => {
+            let mut message = json!({"role":"assistant","content":null});
+            let mut calls = Vec::new();
+            for block in &m.content {
+                match block {
+                    AssistantContent::Text(t) => message["content"] = json!(t.text),
+                    AssistantContent::Thinking(t) => message["reasoning_content"] = json!(t.thinking),
+                    AssistantContent::ToolCall(c) => calls.push(json!({
+                        "id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments.to_string()}
+                    })),
+                    AssistantContent::Image(_) => return Err(invalid()),
+                }
+            }
+            if !calls.is_empty() {
+                message["tool_calls"] = Value::Array(calls);
+            }
+            message
+        }
+        Message::ToolResult(r) => {
+            let mut text = String::new();
+            for part in &r.content {
+                let UserContent::Text(t) = part else {
+                    return Err(invalid());
+                };
+                text.push_str(&t.text);
+            }
+            json!({"role":"tool","tool_call_id":r.tool_call_id,"content":text})
+        }
+    })
+}
+
+fn request(
+    ctx: &LlmContext,
+    model: &str,
+    kind: &str,
+    submit: Option<&str>,
+) -> Result<Value, Failure> {
+    let mut messages = vec![json!({"role":"system","content":ctx.system_prompt})];
+    for message in &ctx.messages {
+        messages.push(wire_message(message)?);
+    }
     let thinking = !matches!(kind, "screenshot" | "event");
     let mut body = json!({"model":model,"thinking":{"type":if thinking {"enabled"}else{"disabled"}},
-        "stream":true,"stream_options":{"include_usage":true},
-        "messages":[{"role":"system","content":ctx.system_prompt},{"role":"user","content":content}]});
+        "stream":true,"stream_options":{"include_usage":true},"messages":messages});
     if kind == "candidate" {
         body["top_p"] = json!(0.95);
     }
-    if let Some(t) = ctx.tools.first() {
-        body["tools"] = json!([{"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}}]);
-        body["tool_choice"] = if thinking {
-            json!("auto")
-        } else {
-            json!({"type":"function","function":{"name":t.name}})
+    if !ctx.tools.is_empty() {
+        body["tools"] = Value::Array(ctx.tools.iter().map(|t|
+            json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})
+        ).collect());
+        body["tool_choice"] = match (thinking, ctx.tools.as_slice(), submit) {
+            (false, [_], Some(name)) => json!({"type":"function","function":{"name":name}}),
+            _ => json!("auto"),
         };
     } else if kind == "verification" {
         body["response_format"] = json!({"type":"json_object"});
@@ -227,48 +302,65 @@ fn invalid() -> Failure {
     "provider_incomplete_output".to_owned().into()
 }
 
-fn assistant(response: &Value, ctx: &LlmContext, model: &str) -> Result<AssistantMessage, Failure> {
+fn assistant(
+    response: &Value,
+    ctx: &LlmContext,
+    model: &str,
+    submit: Option<&str>,
+) -> Result<AssistantMessage, Failure> {
     let choice = &response["choices"][0];
-    let calls = &choice["message"]["tool_calls"];
-    let (content, stop_reason) = if let Some(tool) = ctx.tools.first() {
-        if choice["finish_reason"] != "tool_calls" {
-            complete_chat_content(response)?;
-            return Err(invalid());
-        }
-        let Some([call]) = calls.as_array().map(Vec::as_slice) else {
-            return Err(invalid());
-        };
-        let id = call["id"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
+    let message = &choice["message"];
+    let mut content = Vec::new();
+    let stop_reason = if choice["finish_reason"] == "tool_calls" {
+        let calls = message["tool_calls"]
+            .as_array()
+            .filter(|c| !c.is_empty())
             .ok_or_else(invalid)?;
-        if call["function"]["name"] != tool.name {
-            return Err(invalid());
+        if let Some(reasoning) = message["reasoning_content"].as_str() {
+            content.push(AssistantContent::Thinking(ThinkingContent {
+                thinking: reasoning.into(),
+                signature: None,
+                provider_metadata: None,
+            }));
         }
-        let arguments = decode_json(
-            call["function"]["arguments"].as_str().ok_or_else(invalid)?,
-            OutputFinishReason::ToolCalls,
-        )?;
-        (
-            AssistantContent::ToolCall(ToolCall {
+        if let Some(text) = message["content"].as_str().filter(|s| !s.is_empty()) {
+            content.push(AssistantContent::Text(TextContent { text: text.into() }));
+        }
+        let mut ids = std::collections::HashSet::new();
+        for call in calls {
+            let id = call["id"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(invalid)?;
+            let name = call["function"]["name"].as_str().ok_or_else(invalid)?;
+            // A batch may contain several queries, but a submission stands alone.
+            if !ids.insert(id)
+                || !ctx.tools.iter().any(|t| t.name == name)
+                || (Some(name) == submit && calls.len() != 1)
+            {
+                return Err(invalid());
+            }
+            let arguments = decode_json(
+                call["function"]["arguments"].as_str().ok_or_else(invalid)?,
+                OutputFinishReason::ToolCalls,
+            )?;
+            content.push(AssistantContent::ToolCall(ToolCall {
                 id: id.into(),
-                name: tool.name.clone(),
+                name: name.into(),
                 arguments,
-            }),
-            StopReason::ToolUse,
-        )
+            }));
+        }
+        StopReason::ToolUse
     } else {
-        if !calls.is_null() {
+        let text = complete_chat_content(response)?;
+        if submit.is_some() || !message["tool_calls"].is_null() {
             return Err(invalid());
         }
-        let text = complete_chat_content(response)?;
-        (
-            AssistantContent::Text(TextContent { text: text.into() }),
-            StopReason::Stop,
-        )
+        content.push(AssistantContent::Text(TextContent { text: text.into() }));
+        StopReason::Stop
     };
     Ok(AssistantMessage {
-        content: vec![content],
+        content,
         api: "chat-completions".into(),
         provider: "deepseek".into(),
         model: model.into(),
@@ -279,10 +371,10 @@ fn assistant(response: &Value, ctx: &LlmContext, model: &str) -> Result<Assistan
     })
 }
 
-// Grain requires a 'static provider. Hand one request to the calling thread
+// Grain requires a 'static provider. Hand each request to the calling thread
 // so the borrowed meter, key and live preview never escape or need a new runtime.
 type Exchange = (LlmContext, oneshot::Sender<AssistantMessage>);
-struct Provider(Mutex<Option<oneshot::Sender<Exchange>>>);
+struct Provider(mpsc::UnboundedSender<Exchange>);
 
 #[async_trait]
 impl LlmStream for Provider {
@@ -295,11 +387,7 @@ impl LlmStream for Provider {
     ) -> Result<AssistantStream, StreamError> {
         let (tx, rx) = oneshot::channel();
         self.0
-            .lock()
-            .map_err(|_| StreamError::Aborted)?
-            .take()
-            .ok_or(StreamError::Aborted)?
-            .send((ctx.clone(), tx))
+            .unbounded_send((ctx.clone(), tx))
             .map_err(|_| StreamError::Aborted)?;
         let result = rx.await.map_err(|_| StreamError::Aborted)?;
         Ok(stream::iter([
@@ -313,14 +401,22 @@ impl LlmStream for Provider {
 }
 
 pub(super) fn run(
-    kind: &str,
+    scene: Scene<'_>,
     model: &str,
     system: &str,
     user: &str,
-    send: impl FnOnce(Value) -> Result<Value, Failure>,
+    mut send: impl FnMut(Value) -> Result<Value, Failure>,
 ) -> Result<Value, Failure> {
-    let tool = tool(kind)?;
-    let structured = tool.is_some();
+    let Scene {
+        kind,
+        max_turns,
+        queries,
+        submit,
+    } = scene;
+    if max_turns == Some(0) {
+        return Err(invalid());
+    }
+    let submit_name = submit.as_ref().map(|t| t.definition().name.clone());
     let content = if kind == "screenshot" {
         UserContent::Image(ImageContent {
             data: user.into(),
@@ -335,7 +431,7 @@ pub(super) fn run(
     });
     let context = AgentContext {
         system_prompt: system.into(),
-        tools: tool.into_iter().collect(),
+        tools: queries.into_iter().chain(submit).collect(),
         ..Default::default()
     };
     let mut config = AgentLoopConfig::new(
@@ -360,28 +456,45 @@ pub(super) fn run(
         }),
     );
     config.tool_execution = ToolExecutionMode::Sequential;
-    config.should_stop_after_turn = Some(Arc::new(|_| Box::pin(async { true })));
-    let (tx, rx) = oneshot::channel::<Exchange>();
-    let agent = std::pin::pin!(run_agent_loop(
+    if let Some(limit) = max_turns {
+        config.should_stop_after_turn = Some(Arc::new(move |turn| {
+            Box::pin(async move {
+                turn.new_messages
+                    .iter()
+                    .filter(|m| m.as_assistant().is_some())
+                    .count()
+                    >= limit
+            })
+        }));
+    }
+    let (tx, mut rx) = mpsc::unbounded();
+    let mut agent = std::pin::pin!(run_agent_loop(
         vec![prompt],
         context,
         config,
         Arc::new(|_| Box::pin(async {})),
         CancellationToken::new(),
-        Arc::new(Provider(Mutex::new(Some(tx)))),
+        Arc::new(Provider(tx)),
     ));
-    // Pause Grain at its one provider call. HTTP drives its existing Tokio
-    // runtime on this thread only after the outer executor has returned.
-    let Either::Left((Ok((ctx, reply)), agent)) = block_on(select(rx, agent)) else {
-        return Err(invalid());
+    // Only service HTTP here, outside block_on. Grain drives tool execution,
+    // conversation history and the decision to request another response.
+    let submit = submit_name.as_deref();
+    let mut messages = loop {
+        match block_on(select(agent.as_mut(), rx.next())) {
+            Either::Left((out, _)) => break out.map_err(|_| invalid())?,
+            Either::Right((Some((ctx, reply)), _)) => {
+                let response = send(request(&ctx, model, kind, submit)?)?;
+                reply
+                    .send(assistant(&response, &ctx, model, submit)?)
+                    .map_err(|_| invalid())?;
+            }
+            Either::Right((None, _)) => return Err(invalid()),
+        }
     };
-    let response = send(request(&ctx, model, kind)?)?;
-    reply
-        .send(assistant(&response, &ctx, model)?)
-        .map_err(|_| invalid())?;
-    let mut messages = block_on(agent).map_err(|_| invalid())?;
     match messages.pop() {
-        Some(AgentMessage::Standard(Message::ToolResult(r))) if structured => {
+        Some(AgentMessage::Standard(Message::ToolResult(r)))
+            if Some(r.tool_name.as_str()) == submit =>
+        {
             if r.is_error {
                 // A completed submission with invalid fields must retain the
                 // publisher's retry class. Only interrupted streams are transient.
@@ -395,7 +508,7 @@ pub(super) fn run(
             Ok(r.details)
         }
         Some(AgentMessage::Standard(Message::Assistant(m)))
-            if !structured && m.stop_reason == StopReason::Stop =>
+            if submit.is_none() && m.stop_reason == StopReason::Stop =>
         {
             let [AssistantContent::Text(t)] = m.content.as_slice() else {
                 return Err(invalid());
@@ -417,39 +530,46 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn reply(kind: &str, chunks: &[Value]) -> Result<Value, Failure> {
-        run(kind, "deepseek-flash", "rules", "material", |body| {
-            assert_eq!(
-                body.get("top_p"),
-                (kind == "candidate").then(|| json!(0.95)).as_ref()
-            );
-            if let Some(t) = body["tools"].as_array() {
-                assert_eq!(t.len(), 1);
-                assert!(body.get("response_format").is_none());
-                if matches!(kind, "screenshot" | "event") {
-                    assert_eq!(
-                        body["tool_choice"]["function"]["name"],
-                        t[0]["function"]["name"]
-                    );
-                    assert_eq!(body["thinking"]["type"], "disabled");
+        run(
+            crate::cloud::scene(kind)?,
+            "deepseek-flash",
+            "rules",
+            "material",
+            |body| {
+                assert_eq!(
+                    body.get("top_p"),
+                    (kind == "candidate").then(|| json!(0.95)).as_ref()
+                );
+                if let Some(t) = body["tools"].as_array() {
+                    assert_eq!(t.len(), 1);
+                    assert!(body.get("response_format").is_none());
+                    if matches!(kind, "screenshot" | "event") {
+                        assert_eq!(
+                            body["tool_choice"]["function"]["name"],
+                            t[0]["function"]["name"]
+                        );
+                        assert_eq!(body["thinking"]["type"], "disabled");
+                    } else {
+                        assert_eq!(body["tool_choice"], "auto");
+                        assert_eq!(body["thinking"]["type"], "enabled");
+                    }
                 } else {
-                    assert_eq!(body["tool_choice"], "auto");
-                    assert_eq!(body["thinking"]["type"], "enabled");
+                    assert!(matches!(kind, "workflow" | "verification"))
                 }
-            } else {
-                assert!(matches!(kind, "workflow" | "verification"))
-            }
-            let mut s = String::new();
-            for c in chunks {
-                s.push_str(&format!("data: {c}\n\n"))
-            }
-            s.push_str("data: [DONE]\n\n");
-            streamed_chat(
-                s.as_bytes(),
-                Instant::now() + Duration::from_secs(1),
-                None,
-                &mut Value::Null,
-            )
-        })
+                let mut s = String::new();
+                for c in chunks {
+                    s.push_str(&format!("data: {c}\n\n"))
+                }
+                s.push_str("data: [DONE]\n\n");
+                streamed_chat(
+                    s.as_bytes(),
+                    Instant::now() + Duration::from_secs(1),
+                    None,
+                    &mut Value::Null,
+                    false,
+                )
+            },
+        )
     }
 
     fn call(name: &str, args: &str) -> Value {
@@ -462,8 +582,8 @@ mod tests {
 
     #[test]
     fn automatic_fit_has_no_manual_reorganization_instructions_or_fields() {
-        let automatic = tool("candidate").unwrap().unwrap();
-        let manual = tool("reorganization").unwrap().unwrap();
+        let automatic = submit_tool("candidate").unwrap();
+        let manual = submit_tool("reorganization").unwrap();
         for (tool, system, is_manual) in [
             (automatic, crate::events::FIT_SYSTEM, false),
             (manual, crate::events::reorganization::SYSTEM, true),
@@ -691,16 +811,25 @@ mod tests {
     #[test]
     fn failure_does_not_lose_retry_metadata() {
         for error in ["provider_deadline", "provider_http_429", "queue_deferred"] {
-            let failed = run("candidate", "deepseek-flash", "rules", "material", |_| {
-                Err(Failure {
-                    code: error.into(),
-                    retry_after_ms: Some(314),
-                    context: Default::default(),
-                })
-            })
+            let failed = run(
+                crate::cloud::scene("candidate").unwrap(),
+                "deepseek-flash",
+                "rules",
+                "material",
+                |_| {
+                    Err(Failure {
+                        code: error.into(),
+                        retry_after_ms: Some(314),
+                        context: Default::default(),
+                    })
+                },
+            )
             .unwrap_err();
             assert_eq!(failed.code, error);
             assert_eq!(failed.retry_after_ms, Some(314));
         }
     }
 }
+
+#[cfg(test)]
+pub(super) mod turns;

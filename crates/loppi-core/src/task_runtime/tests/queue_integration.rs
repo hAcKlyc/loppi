@@ -829,3 +829,110 @@ fn asr_real_grace() {
         }
     });
 }
+
+// Use the real task gate, usage recorder and publisher for both the local
+// fixture and the opt-in DeepSeek probe. Only synthetic values cross the wire.
+fn queued_queries(key: &str, endpoint: Option<&str>, middle: &str, answer: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let shared = isolated_core(tmp.path());
+    let id = Uuid::new_v4();
+    {
+        let mut s = shared.store.lock().unwrap();
+        events::set_configured(&s.db, LLM, MODEL).unwrap();
+        let tx = s.db.transaction().unwrap();
+        crate::moments::save_capture(
+            &tx,
+            &crate::moments::CaptureResult {
+                id,
+                relative: Path::new("screenshots").join(format!("{id}.png")),
+                triggered_ms: 1000,
+                captured_ms: 1001,
+                ocr_text: None,
+                ocr_state: "failed",
+            },
+            1002,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let task = claim(&shared, LLM);
+    let meter = Recorder::task(&shared, &task).unwrap();
+    let result = crate::cloud::probe(key, endpoint, &meter, middle, answer);
+    assert_eq!(result, json!({"summary":"ok","transcript":answer}));
+    let active = {
+        let s = shared.store.lock().unwrap();
+        let (generation,charges,active):(i64,i64,String)=s.db.query_row(
+            "SELECT submit_attempts,possible_charges,active_request FROM cloud_tasks WHERE id=?1",
+            [task.id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!((generation, charges), (task.submit_attempts + 1, 3));
+        let counts:(i64,i64,i64,i64,i64)=s.db.query_row(
+            "SELECT count(*),sum(input_tokens),sum(cached_tokens),sum(output_tokens),sum(cost_nano) FROM usage_requests WHERE task_id=?1 AND state='reported'",
+            [task.id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+        assert_eq!(counts.0, 3);
+        eprintln!(
+            "turns={} in={} hit={} out={} cost_nano={}",
+            counts.0, counts.1, counts.2, counts.3, counts.4
+        );
+        active
+    };
+    assert!(matches!(meter.admit_llm(MODEL,None),Err(e) if e=="queue_deferred"));
+    assert!(matches!(meter.admit_llm(MODEL,Some("stale")),Err(e) if e=="queue_deferred"));
+    assert!(matches!(meter.admit_llm(MODEL,Some(&active)),Err(e) if e=="paid_retry_exhausted"));
+    crate::publish_cloud(&shared, &task, false, |db| {
+        crate::moments::publish_image(db, &task, result.clone(), now_ms()?)
+    })
+    .unwrap();
+    crate::publish_cloud::<()>(&shared, &task, false, |_| panic!("second publication")).unwrap();
+    let s = shared.store.lock().unwrap();
+    let saved = crate::moments::list(&s.db, 0, 2000, 0, 20)
+        .unwrap()
+        .remove(0);
+    assert_eq!(saved.image_transcript.as_deref(), Some(answer));
+}
+
+#[test]
+fn queued_grain_queries_admit_each_turn_and_publish_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for (name, args) in [
+            ("first_lookup", json!({"key":"start"})),
+            ("second_lookup", json!({"key":"middle"})),
+            (
+                "submit_screenshot",
+                json!({"summary":"ok","transcript":"answer"}),
+            ),
+        ] {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_http(&mut socket);
+            let call = json!({"index":0,"id":name,"type":"function","function":{"name":name,"arguments":args.to_string()}});
+            let data = json!({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":4,"prompt_cache_hit_tokens":0}});
+            let body = format!("data: {data}\n\ndata: [DONE]\n\n");
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    queued_queries("fixture", Some(&url), "middle", "answer");
+    server.join().unwrap();
+}
+
+#[test]
+#[ignore = "Paid synthetic DeepSeek probe. Requires a signed Core test build and explicit opt-in."]
+fn live_dependent_queries_and_native_submit() {
+    assert_eq!(
+        std::env::var("LOPPI_REAL_UNDERSTANDING_ALLOW").as_deref(),
+        Ok("1")
+    );
+    let db = Connection::open_with_flags(
+        loppi_protocol::data_dir().unwrap().join("loppi.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let account = events::credential_reference(&db, LLM).unwrap().unwrap();
+    let key = crate::cloud::credential(LLM, &account).unwrap().unwrap();
+    queued_queries(
+        &key,
+        None,
+        &Uuid::new_v4().to_string(),
+        &Uuid::new_v4().to_string(),
+    );
+}
