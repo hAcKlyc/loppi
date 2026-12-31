@@ -1,0 +1,229 @@
+{
+  "candidate": {
+    "A": {
+      "once": 72,
+      "ok": 72,
+      "attempts": 72,
+      "windows": 72,
+      "input": 469023,
+      "cached": 455040,
+      "output": 120205,
+      "unknown": 0,
+      "called": 72,
+      "validated": 72,
+      "executed": 72,
+      "wire": 72,
+      "yuan": 0.5039037999999998,
+      "recorded": 0.5039037999999998,
+      "retries": 0,
+      "retry_yuan": 0,
+      "n": 72,
+      "unit": 0.006998663888888886,
+      "pairs": 71,
+      "seconds_pairs": 71,
+      "seconds": [
+        3.11,
+        20.86
+      ],
+      "first_pairs": 0,
+      "network_pairs": 71,
+      "network": [
+        3.089,
+        20.835
+      ],
+      "post_pairs": 71,
+      "post": [
+        0.006,
+        0.021
+      ],
+      "scored": 72,
+      "passed": 65,
+      "errors": 3,
+      "chars": 0,
+      "edits": 0,
+      "applicable": 63,
+      "coverage": 0.9841269841269841,
+      "by_round": [
+        21,
+        22,
+        22
+      ],
+      "stable": 20,
+      "reasons": {
+        "status": 1,
+        "status missing": 1,
+        "missing": 3,
+        "certainty": 1,
+        "points": 1
+      }
+    },
+    "G": {
+      "once": 70,
+      "ok": 71,
+      "attempts": 75,
+      "windows": 72,
+      "input": 492813,
+      "cached": 478080,
+      "output": 155476,
+      "unknown": 0,
+      "called": 72,
+      "validated": 70,
+      "executed": 70,
+      "wire": 72,
+      "yuan": 0.6461985999999998,
+      "recorded": 0.6461985999999998,
+      "retries": 3,
+      "retry_yuan": 0.054510800000000005,
+      "n": 72,
+      "unit": 0.009101388732394364,
+      "pairs": 71,
+      "seconds_pairs": 71,
+      "seconds": [
+        3.269,
+        38.599
+      ],
+      "first_pairs": 0,
+      "network_pairs": 71,
+      "network": [
+        3.248,
+        35.612
+      ],
+      "post_pairs": 71,
+      "post": [
+        0.005,
+        0.025
+      ],
+      "scored": 72,
+      "passed": 65,
+      "errors": 2,
+      "chars": 0,
+      "edits": 0,
+      "applicable": 63,
+      "coverage": 0.9603174603174603,
+      "by_round": [
+        21,
+        23,
+        21
+      ],
+      "stable": 20,
+      "reasons": {
+        "status": 2,
+        "undelivered": 1,
+        "missing": 3,
+        "correction missing": 1
+      }
+    }
+  },
+  "workflow": {
+    "A": {
+      "once": 72,
+      "ok": 72,
+      "attempts": 72,
+      "windows": 72,
+      "input": 17214,
+      "cached": 4608,
+      "output": 17150,
+      "unknown": 0,
+      "called": 0,
+      "validated": 0,
+      "executed": 0,
+      "wire": 72,
+      "yuan": 0.08129815999999998,
+      "recorded": 0.08129815999999998,
+      "retries": 0,
+      "retry_yuan": 0,
+      "n": 72,
+      "unit": 0.001129141111111111,
+      "pairs": 72,
+      "seconds_pairs": 72,
+      "seconds": [
+        1.256,
+        2.015
+      ],
+      "first_pairs": 72,
+      "first": [
+        1.191,
+        1.918
+      ],
+      "network_pairs": 72,
+      "network": [
+        1.235,
+        2.001
+      ],
+      "post_pairs": 72,
+      "post": [
+        0.002,
+        0.007
+      ],
+      "scored": 72,
+      "passed": 72,
+      "errors": 0,
+      "chars": 0,
+      "edits": 0,
+      "applicable": 72,
+      "coverage": 1.0,
+      "by_round": [
+        24,
+        24,
+        24
+      ],
+      "stable": 24,
+      "reasons": {}
+    },
+    "G": {
+      "once": 72,
+      "ok": 72,
+      "attempts": 72,
+      "windows": 72,
+      "input": 17214,
+      "cached": 4608,
+      "output": 17547,
+      "unknown": 0,
+      "called": 0,
+      "validated": 0,
+      "executed": 0,
+      "wire": 72,
+      "yuan": 0.08288616000000001,
+      "recorded": 0.08288616000000001,
+      "retries": 0,
+      "retry_yuan": 0,
+      "n": 72,
+      "unit": 0.001151196666666667,
+      "pairs": 72,
+      "seconds_pairs": 72,
+      "seconds": [
+        1.204,
+        1.925
+      ],
+      "first_pairs": 72,
+      "first": [
+        1.141,
+        1.848
+      ],
+      "network_pairs": 72,
+      "network": [
+        1.191,
+        1.912
+      ],
+      "post_pairs": 72,
+      "post": [
+        0.002,
+        0.004
+      ],
+      "scored": 72,
+      "passed": 72,
+      "errors": 0,
+      "chars": 0,
+      "edits": 0,
+      "applicable": 72,
+      "coverage": 1.0,
+      "by_round": [
+        24,
+        24,
+        24
+      ],
+      "stable": 24,
+      "reasons": {}
+    }
+  }
+}
