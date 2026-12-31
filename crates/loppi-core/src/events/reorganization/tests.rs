@@ -569,7 +569,7 @@ fn real_model_reorganization() {
         let meter = Meter(RefCell::new(Vec::new()));
         fs::write(out.join(format!("{case}-input.json")), &sent).unwrap();
         let result = crate::cloud::chat(
-            "reorganization",
+            crate::cloud::scene("reorganization").unwrap(),
             &key,
             &model,
             super::SYSTEM,

@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::cell::RefCell;
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 // GUI 一次进入日期页会并发发起 timeline/calendar_days/moments/people/cloud_status，
@@ -51,8 +51,9 @@ struct Reader {
     db: Connection,
     cache: RefCell<Option<Cached>>,
 }
+#[derive(Clone)]
 pub struct Pool {
-    readers: Vec<Mutex<Reader>>,
+    readers: Arc<[Mutex<Reader>]>,
 }
 pub struct Snapshot<'a> {
     reader: MutexGuard<'a, Reader>,
@@ -74,10 +75,12 @@ impl Pool {
                 cache: RefCell::new(None),
             }));
         }
-        Ok(Self { readers })
+        Ok(Self {
+            readers: readers.into(),
+        })
     }
     pub fn shrink(&self) {
-        for slot in &self.readers {
+        for slot in self.readers.iter() {
             if let Ok(reader) = slot.try_lock() {
                 *reader.cache.borrow_mut() = None;
             }

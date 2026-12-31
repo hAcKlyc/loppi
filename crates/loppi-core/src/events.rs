@@ -20,6 +20,7 @@ pub mod detail;
 #[cfg(test)]
 mod gui_read_tests;
 pub mod rebuild;
+pub(crate) mod recent;
 pub mod reorganization;
 mod summary;
 mod understanding;

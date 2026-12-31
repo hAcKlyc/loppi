@@ -1,7 +1,9 @@
-//! Only these tests register lookup tools. No application data is queried.
+//! Synthetic lookup tools exercise the generic loop without application data.
 use super::*;
 use crate::cloud::{scene, streamed_chat};
 use std::time::{Duration, Instant};
+
+mod recent;
 
 const MODEL: &str = "deepseek-flash";
 struct Lookup(ToolDefinition, String, String);
@@ -203,7 +205,7 @@ fn submit_cannot_share_a_batch_and_a_later_transport_error_survives() {
 }
 
 #[test]
-fn current_scenes_explicitly_budget_one_model_response() {
+fn scenes_without_lookups_budget_one_model_response() {
     for kind in [
         "candidate",
         "event",

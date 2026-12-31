@@ -2072,15 +2072,19 @@ fn process_cloud_task(
             }
             // Capture prior-event summaries under the same gate as cleanup,
             // including context outside this candidate's own time range.
-            let (input, request) = {
+            let (input, request, recent) = {
                 let mut store = shared.store.lock().map_err(|e| e.to_string())?;
                 let input = events::llm_input(&store.db, task)?;
-                let request: serde_json::Value =
+                let mut request: serde_json::Value =
                     serde_json::from_str(&input).map_err(|_| "invalid_fit_input".to_owned())?;
                 if events::settle_claimed_fit(&mut store.db, task, &request, now)? {
                     return Ok(());
                 }
-                (input, request)
+                // The optional directory belongs to this query only. Keep the
+                // immutable publication snapshot and its merge targets unchanged.
+                let recent =
+                    events::recent::prepare(&store.db, task, &shared.readers, &mut request)?;
+                (input, request, recent)
             };
             let key = active_cloud_credential(shared, task.provider)?;
             let meter = usage::Recorder::task(shared, task)?;
@@ -2089,10 +2093,13 @@ fn process_cloud_task(
                 "reorganization" => events::reorganization::SYSTEM,
                 _ => events::FIT_SYSTEM,
             };
-            let system = events::workflow::classification_system(base_system, &request);
+            let mut system = events::workflow::classification_system(base_system, &request);
+            if recent.is_some() {
+                system.push_str(events::recent::PROMPT);
+            }
             let provider_input = events::provider_input(request)?;
             let output = cloud::chat(
-                &task.target_kind,
+                cloud::scene(&task.target_kind)?.with_recent_events(recent),
                 &key,
                 &task.model_id,
                 &system,

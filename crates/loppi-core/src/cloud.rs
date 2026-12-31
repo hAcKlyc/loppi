@@ -496,7 +496,7 @@ Example output:
 
 pub fn verify_llm(key: &str, model: &str, meter: &dyn Meter) -> Result<(), String> {
     let result = chat(
-        "verification",
+        scene("verification")?,
         key,
         model,
         VERIFY_SYSTEM,
@@ -512,7 +512,7 @@ pub fn verify_llm(key: &str, model: &str, meter: &dyn Meter) -> Result<(), Strin
 }
 
 pub fn chat(
-    kind: &str,
+    scene: grain::Scene<'_>,
     key: &str,
     model: &str,
     system: &str,
@@ -521,7 +521,7 @@ pub fn chat(
     meter: &dyn Meter,
 ) -> Result<Value, Failure> {
     run_query(
-        scene(kind)?,
+        scene,
         key,
         model,
         system,
@@ -587,7 +587,7 @@ fn image_content(png_base64: &str) -> Value {
 
 // Request budgets belong to the business entry points. None leaves stopping
 // entirely to Grain (normal text completion or a terminating tool).
-fn scene(kind: &str) -> Result<grain::Scene<'_>, Failure> {
+pub(crate) fn scene(kind: &str) -> Result<grain::Scene<'_>, Failure> {
     let (max_turns, submit) = match kind {
         "candidate" | "reorganization" => (Some(1), Some(grain::submit_tool(kind)?)),
         "event" | "screenshot" => (Some(1), Some(grain::submit_tool(kind)?)),

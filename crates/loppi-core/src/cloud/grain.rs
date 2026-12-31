@@ -219,7 +219,9 @@ pub(super) fn submit_tool(kind: &str) -> Result<Arc<dyn AgentTool>, Failure> {
     })))
 }
 
-pub(super) struct Scene<'a> {
+mod recent;
+
+pub(crate) struct Scene<'a> {
     pub kind: &'a str,
     pub max_turns: Option<usize>,
     pub queries: Vec<Arc<dyn AgentTool>>,
