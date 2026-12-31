@@ -1242,6 +1242,7 @@ fn live_activity_granularity() {
                     .unwrap();
                 let input = llm_input(&db, &task).unwrap();
                 match crate::cloud::chat(
+                    crate::cloud::scene("candidate").unwrap(),
                     &key,
                     &model,
                     FIT_SYSTEM,

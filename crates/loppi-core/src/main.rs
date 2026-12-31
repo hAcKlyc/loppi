@@ -2072,26 +2072,34 @@ fn process_cloud_task(
             }
             // Capture prior-event summaries under the same gate as cleanup,
             // including context outside this candidate's own time range.
-            let input = {
-                let store = shared.store.lock().map_err(|e| e.to_string())?;
-                events::llm_input(&store.db, task)?
+            let (input, request, recent) = {
+                let mut store = shared.store.lock().map_err(|e| e.to_string())?;
+                let input = events::llm_input(&store.db, task)?;
+                let mut request: serde_json::Value =
+                    serde_json::from_str(&input).map_err(|_| "invalid_fit_input".to_owned())?;
+                if events::settle_claimed_fit(&mut store.db, task, &request, now)? {
+                    return Ok(());
+                }
+                // The optional directory belongs to this query only. Keep the
+                // immutable publication snapshot and its merge targets unchanged.
+                let recent =
+                    events::recent::prepare(&store.db, task, &shared.readers, &mut request)?;
+                (input, request, recent)
             };
             let key = active_cloud_credential(shared, task.provider)?;
             let meter = usage::Recorder::task(shared, task)?;
-            let base_system = if task.target_kind == "event" {
-                events::rebuild::SYSTEM
-            } else {
-                events::FIT_SYSTEM
+            let base_system = match task.target_kind.as_str() {
+                "event" => events::rebuild::SYSTEM,
+                "reorganization" => events::reorganization::SYSTEM,
+                _ => events::FIT_SYSTEM,
             };
-            let mut request: serde_json::Value =
-                serde_json::from_str(&input).map_err(|_| "invalid_fit_input".to_owned())?;
-            let system = events::workflow::classification_system(base_system, &request);
-            if let Some(object) = request.as_object_mut() {
-                object.remove("classification");
+            let mut system = events::workflow::classification_system(base_system, &request);
+            if recent.is_some() {
+                system.push_str(events::recent::PROMPT);
             }
-            let provider_input =
-                serde_json::to_string(&request).map_err(|error| error.to_string())?;
+            let provider_input = events::provider_input(request)?;
             let output = cloud::chat(
+                cloud::scene(&task.target_kind)?.with_recent_events(recent),
                 &key,
                 &task.model_id,
                 &system,
@@ -3641,9 +3649,7 @@ fn handle_request(
                     loppi_protocol::CloudProvider::Asr => "bigmodel".to_owned(),
                 };
                 let allowed = match provider {
-                    loppi_protocol::CloudProvider::Llm => {
-                        matches!(chosen.as_str(), "deepseek-flash" | "deepseek-v4-pro")
-                    }
+                    loppi_protocol::CloudProvider::Llm => chosen == "deepseek-flash",
                     loppi_protocol::CloudProvider::Asr => chosen == "bigmodel",
                 };
                 let _outbound = shared

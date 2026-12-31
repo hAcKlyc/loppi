@@ -82,6 +82,10 @@ pub fn init(db: &Connection, now: i64) -> Result<(), String> {
 
 // Network adapters report usage before parsing business output. No secret or body is persisted.
 pub trait Meter {
+    fn admit_llm(&self, model: &str, _previous: Option<&str>) -> Result<Dispatch<'_>, String> {
+        self.admit(model, None, None)
+    }
+
     // A remote ID with no duration is a query. It requires a fresh admission
     // but creates neither a new paid submission nor a new usage record.
     fn admit(
@@ -185,11 +189,10 @@ impl<'a> Recorder<'a> {
             purpose: "verification",
         }
     }
-}
-impl Meter for Recorder<'_> {
-    fn admit(
+    fn admit_request(
         &self,
         model: &str,
+        previous: Option<&str>,
         remote: Option<Uuid>,
         audio_ms: Option<i64>,
     ) -> Result<Dispatch<'_>, String> {
@@ -207,9 +210,10 @@ impl Meter for Recorder<'_> {
                 return Err("queue_deferred".into());
             }
             let mut store = self.shared.store.lock().map_err(|_| "queue_deferred")?;
-            authorize(
+            authorize_request(
                 &mut store.db,
                 task,
+                previous,
                 model,
                 &self.connection,
                 remote,
@@ -217,6 +221,19 @@ impl Meter for Recorder<'_> {
                 crate::now_ms()?,
             )
         })
+    }
+}
+impl Meter for Recorder<'_> {
+    fn admit_llm(&self, model: &str, previous: Option<&str>) -> Result<Dispatch<'_>, String> {
+        self.admit_request(model, previous, None, None)
+    }
+    fn admit(
+        &self,
+        model: &str,
+        remote: Option<Uuid>,
+        audio_ms: Option<i64>,
+    ) -> Result<Dispatch<'_>, String> {
+        self.admit_request(model, None, remote, audio_ms)
     }
     fn observation_failed(&self) {
         self.shared.logs.emit(
@@ -278,8 +295,7 @@ pub(crate) fn reject_request(db: &Connection, id: &str) -> Result<(), String> {
     tx.commit().map_err(|e| e.to_string())
 }
 
-// A crash before commit sends nothing. A crash after commit is an uncertain
-// delivery, with the budget and usage identity already durable together.
+#[cfg(test)]
 pub(crate) fn authorize(
     db: &mut Connection,
     task: &CloudTask,
@@ -289,15 +305,52 @@ pub(crate) fn authorize(
     audio_ms: Option<i64>,
     now: i64,
 ) -> Result<String, String> {
+    authorize_request(db, task, None, model, connection, remote, audio_ms, now)
+}
+
+// A crash before commit sends nothing. A crash after commit is an uncertain
+// delivery, with the budget and usage identity already durable together.
+fn authorize_request(
+    db: &mut Connection,
+    task: &CloudTask,
+    previous: Option<&str>,
+    model: &str,
+    connection: &str,
+    remote: Option<Uuid>,
+    audio_ms: Option<i64>,
+    now: i64,
+) -> Result<String, String> {
     let tx = db.transaction().map_err(|_| "queue_deferred")?;
-    let ready:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cloud_queues q
+    // One publication/preview generation per run. A continuation must own
+    // the last admitted request, and pays from the same task budget.
+    let generation = task.submit_attempts + i64::from(previous.is_some());
+    let ready: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM cloud_queues q
         JOIN cloud_credential_refs c USING(provider) JOIN cloud_tasks t USING(provider)
         WHERE q.provider=?1 AND q.configured=1 AND q.paused=0 AND q.blocked_reason IS NULL
         AND q.cooldown_ms<=?2 AND c.account=?3 AND t.id=?4 AND t.target_version=?5
-        AND t.attempts=?6 AND t.submit_attempts=?7 AND t.state=?8 AND coalesce(t.remote_id,t.id)=?9)",
-        params![events::provider_name(task.provider),now,connection,task.id.to_string(),task.target_version,
-            task.attempts,task.submit_attempts,if task.provider==CloudProvider::Llm {"processing"}else{"submitted"},task.remote_id.to_string()],
-        |r|r.get(0)).map_err(|_|"queue_deferred")?;
+        AND t.attempts=?6 AND t.submit_attempts=?7 AND t.state=?8 AND coalesce(t.remote_id,t.id)=?9
+        AND (?10 IS NULL OR t.active_request=?10))",
+            params![
+                events::provider_name(task.provider),
+                now,
+                connection,
+                task.id.to_string(),
+                task.target_version,
+                task.attempts,
+                generation,
+                if task.provider == CloudProvider::Llm {
+                    "processing"
+                } else {
+                    "submitted"
+                },
+                task.remote_id.to_string(),
+                previous
+            ],
+            |r| r.get(0),
+        )
+        .map_err(|_| "queue_deferred")?;
     if !ready || !events::task_current(&tx, task)? || crate::cleanup::next_job(&tx)?.is_some() {
         return Err("queue_deferred".into());
     }
@@ -331,11 +384,11 @@ pub(crate) fn authorize(
     if task.provider == CloudProvider::Llm {
         let updated = tx
             .execute(
-                "UPDATE cloud_tasks SET submit_attempts=submit_attempts+1,
+                "UPDATE cloud_tasks SET submit_attempts=?4,
             possible_charges=possible_charges+1,active_request=?2,updated_ms=?3,
             next_attempt_ms=?3+min(600000,30000*(attempts+1)*(attempts+1))
             WHERE id=?1 AND possible_charges<3",
-                params![task.id.to_string(), id, now],
+                params![task.id.to_string(), id, now, task.submit_attempts + 1],
             )
             .map_err(|_| "queue_deferred")?;
         if updated != 1 {
@@ -1037,7 +1090,7 @@ mod transport_tests {
                     store: &store,
                     task: task.clone(),
                 },
-                false,
+                "verification",
                 &endpoint,
             )
             .unwrap_err();
@@ -1094,7 +1147,7 @@ mod transport_tests {
                     store: &store,
                     task: task.clone(),
                 },
-                false,
+                "verification",
                 &format!("http://{closed_addr}/test"),
             )
             .unwrap_err();
@@ -1162,7 +1215,7 @@ mod transport_tests {
                     store: &store,
                     task: t,
                 },
-                false,
+                "verification",
                 &endpoint,
             )
         };

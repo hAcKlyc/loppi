@@ -118,8 +118,9 @@ type Props = {
 	onPeopleRetry?: () => void;
 	onClose: () => void;
 	onEdit: (item: TimelineItem) => void;
-	onTools: (item: TimelineItem, mode?: "split" | "merge" | "delete") => void;
+	onTools: (item: TimelineItem, mode?: "split" | "merge") => void;
 	onQueue: (section?: WorkflowSection) => void;
+	onDelete: (id: string, revision: number) => void;
 	onDataAction: (kind: "export" | "cleanup", item: TimelineItem) => void;
 	onChanged: (manualRangeId?: string) => void;
 	onConfirmedEvent: (eventId: string) => Promise<void>;
@@ -299,6 +300,7 @@ function ActiveDetail({
 	onEdit,
 	onTools,
 	onQueue,
+	onDelete,
 	onDataAction,
 	onChanged,
 	onConfirmedEvent,
@@ -764,6 +766,9 @@ function ActiveDetail({
 						Math.min(current, response.event.ended_ms),
 					),
 				);
+				// A seek can replace a mixed page with a precise-only window.
+				if (allCoarse.length === 0 && allPrecise.length > 0)
+					setTranscriptSource("best");
 				setDetail({
 					...response.event,
 					coarse_segments: uniqueSegments(allCoarse),
@@ -870,6 +875,36 @@ function ActiveDetail({
 		],
 	);
 
+	const loadMoments = useCallback(async () => {
+		const request = ++momentsRequest.current;
+		setMomentsError(null);
+		try {
+			const all: Moment[] = [];
+			while (true) {
+				const response = await core<{
+					type: "moments";
+					id: string;
+					moments: Moment[];
+				}>({
+					type: "moments",
+					from_ms: detail.started_ms,
+					to_ms: detail.ended_ms,
+					offset: all.length,
+					limit: 200,
+				});
+				if (request !== momentsRequest.current) return;
+				all.push(...response.moments);
+				if (response.moments.length < 200) break;
+			}
+			if (request === momentsRequest.current) {
+				setMoments(all);
+				setMomentsReady(true);
+			}
+		} catch (error) {
+			if (request === momentsRequest.current) setMomentsError(userError(error));
+		}
+	}, [detail.started_ms, detail.ended_ms]);
+
 	useLayoutEffect(
 		() =>
 			onCleanup((ranges) => {
@@ -884,6 +919,7 @@ function ActiveDetail({
 				setMoments([]);
 				setMomentsReady(false);
 				setMomentsError(null);
+				if (!item.id && !suspended && refreshToken >= 0) void loadMoments();
 
 				++detailRequest.current;
 				snapshotVersion.current = undefined;
@@ -911,7 +947,7 @@ function ActiveDetail({
 				setPlaying(false);
 				void load(offset.current, false, false, "after", target);
 			}),
-		[load],
+		[load, item.id, suspended, refreshToken, loadMoments],
 	);
 
 	const priorDraft = useRef<string | null>(null);
@@ -985,42 +1021,16 @@ function ActiveDetail({
 		[],
 	);
 
-	const loadMoments = useCallback(async () => {
-		const request = ++momentsRequest.current;
-		setMomentsError(null);
-		try {
-			const all: Moment[] = [];
-			while (true) {
-				const response = await core<{
-					type: "moments";
-					id: string;
-					moments: Moment[];
-				}>({
-					type: "moments",
-					from_ms: detail.started_ms,
-					to_ms: detail.ended_ms,
-					offset: all.length,
-					limit: 200,
-				});
-				if (request !== momentsRequest.current) return;
-				all.push(...response.moments);
-				if (response.moments.length < 200) break;
-			}
-			if (request === momentsRequest.current) {
-				setMoments(all);
-				setMomentsReady(true);
-			}
-		} catch (error) {
-			if (request === momentsRequest.current) setMomentsError(userError(error));
-		}
-	}, [detail.started_ms, detail.ended_ms]);
-
+	// A fixed range already owns its bounds. A named event must first
+	// confirm its current bounds, even after a failed read.
+	const momentsScopeReady = detailReady || !item.id;
 	useEffect(() => {
-		if (!suspended && detailReady && refreshToken >= 0) void loadMoments();
+		if (!suspended && momentsScopeReady && refreshToken >= 0)
+			void loadMoments();
 		return () => {
 			momentsRequest.current += 1;
 		};
-	}, [detailReady, loadMoments, refreshToken, suspended]);
+	}, [momentsScopeReady, loadMoments, refreshToken, suspended]);
 
 	useEffect(() => {
 		if (
@@ -1745,17 +1755,14 @@ function ActiveDetail({
 						)}
 						{assigning === segment.id && precise && speakerAnchor.current && (
 							<SpeakerPicker
-								peopleReady={peopleReady && speakersReady}
-								peopleError={speakersError || peopleError}
-								onPeopleRetry={
-									speakersError
-										? () => void load(offset.current)
-										: onPeopleRetry
-								}
+								peopleReady={peopleReady}
+								peopleError={peopleError}
+								onPeopleRetry={onPeopleRetry}
+								canApplyGroup={!!precise.speaker_revision}
 								key={segment.id}
 								anchor={speakerAnchor.current}
 								people={people}
-								localSpeakers={localSpeakers}
+								localSpeakers={speakersReady ? localSpeakers : []}
 								currentGroup={precise.speaker}
 								personId={precise.person_id}
 								confirmed={precise.person_origin === "manual"}
@@ -1779,9 +1786,7 @@ function ActiveDetail({
 			updateSpeaker,
 			peopleReady,
 			speakersReady,
-			speakersError,
 			peopleError,
-			load,
 			onPeopleRetry,
 			people,
 			localSpeakers,
@@ -2127,25 +2132,44 @@ function ActiveDetail({
 									导出
 								</Button>
 								<hr className="detail-menu-separator" />
-								<Button
-									tone="quiet"
-									className="detail-menu-cleanup"
-									disabled={
-										busy ||
-										!detailReady ||
-										Boolean(detailError) ||
-										transcriptStale
-									}
-									onClick={() =>
-										menuAction(() => {
-											stopAudio();
-											leave();
-											onDataAction("cleanup", detail);
-										})
-									}
-								>
-									清理数据
-								</Button>
+								{detail.id ? (
+									<Button
+										tone="quiet"
+										className="detail-menu-cleanup"
+										disabled={busy || suspended || detail.revision == null}
+										onClick={() => {
+											const { id, revision } = detail;
+											if (!id || revision == null || !menu.current?.open)
+												return;
+											menuAction(() => {
+												stopAudio();
+												onDelete(id, revision);
+											});
+										}}
+									>
+										删除事件
+									</Button>
+								) : (
+									<Button
+										tone="quiet"
+										className="detail-menu-cleanup"
+										disabled={
+											busy ||
+											!detailReady ||
+											Boolean(detailError) ||
+											transcriptStale
+										}
+										onClick={() =>
+											menuAction(() => {
+												stopAudio();
+												leave();
+												onDataAction("cleanup", detail);
+											})
+										}
+									>
+										清理数据
+									</Button>
+								)}
 							</div>
 						</details>
 						<IconButton
@@ -2703,7 +2727,7 @@ function ActiveDetail({
 								retry={() => void loadMoments()}
 							/>
 						)}
-						{!momentsReady && !detailReady && detailError ? (
+						{!momentsReady && !momentsScopeReady && detailError ? (
 							<div className="notes-stream">
 								<LoadError
 									message="详情读取失败，现场记录暂未加载"

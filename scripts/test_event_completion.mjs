@@ -171,8 +171,8 @@ try{
  assert.match(q('.detail-status').textContent,/重新整理中/);assert(!q('.event-completion-trigger'));
  await settle(()=>q('.detail-status-link').click());assert.equal(actions.at(-1),'queue');
  await reset();
- assert.deepEqual([...document.querySelectorAll('.detail-menu-items button')].map(el=>el.textContent),['编辑','调整分段','导出','清理数据']);
- for(const [label,action] of [['编辑','edit'],['调整分段','split'],['导出','export'],['清理数据','cleanup']]){
+ assert.deepEqual([...document.querySelectorAll('.detail-menu-items button')].map(el=>el.textContent),['编辑','调整分段','导出','删除事件']);
+ for(const [label,action] of [['编辑','edit'],['调整分段','split'],['导出','export']]){
   const summary=q('.detail-menu summary'), drawer=q('dialog.drawer-layer');
   await settle(()=>{summary.focus();summary.click()});assert(q('.detail-menu').open);
   await settle(()=>{

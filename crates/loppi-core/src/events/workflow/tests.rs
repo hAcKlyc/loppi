@@ -224,6 +224,63 @@ fn changing_classifier_during_historical_organization_preserves_summary_and_retr
 }
 
 #[test]
+fn delete_event_is_atomic_and_stops_queued_and_live_outputs() {
+    let mut db = database();
+    let (_, strategy) = settings(&db, Input::Coarse, false);
+    block(&db);
+    let range = transcribe_range(&mut db, START, END, EventSources::Microphone, NOW).unwrap();
+    let id = event(&mut db, json!([OTHER_TAG]));
+    complete(&mut db, id);
+    let other = event_with_sources(&mut db, json!([OTHER_TAG]), 2);
+    let queued = change(&mut db, run(id, strategy, ManualInput::Configured), NOW);
+    let run_id = Uuid::parse_str(queued["data"]["run_id"].as_str().unwrap()).unwrap();
+    let task = take_task(&mut db, CloudProvider::Llm, NOW + 1).unwrap().unwrap();
+    let live = LiveOutput::default();
+    let stream = live.start(task.id, 1).unwrap();
+    stream.update("生成中");
+    db.execute(
+        "UPDATE named_events SET summary='摘要',understanding_json='{\"topics\":[\"主题\"]}' WHERE id=?1",
+        [id.to_string()],
+    ).unwrap();
+    for (owner, kind) in [(id, "event"), (range, "range")] {
+        db.execute(
+            "INSERT INTO workflow_runs(id,event_id,kind,strategy_id,name,prompt,started_ms,ended_ms,
+               source_mask,input,automatic,created_ms,body,completed_ms)
+             SELECT ?1,?2,?3,strategy_id,name,prompt,started_ms,ended_ms,source_mask,input,
+               automatic,created_ms,'已生成',?4 FROM workflow_runs WHERE id=?5",
+            params![Uuid::new_v4().to_string(), owner.to_string(), kind, NOW, run_id.to_string()],
+        ).unwrap();
+    }
+
+    assert!(delete_event(&mut db, id, 1, NOW + 2).is_err());
+    db.execute_batch("CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON event_workflow
+                      BEGIN SELECT RAISE(ABORT, 'simulated write error'); END;").unwrap();
+    assert!(delete_event(&mut db, id, 2, NOW + 2).unwrap_err().contains("simulated write error"));
+    db.execute_batch("DROP TRIGGER fail_delete").unwrap();
+    assert_eq!(read_output(&db, &live, id, run_id, None).unwrap()["data"]["output"]["body_markdown"], "生成中");
+    assert_eq!(event_detail(&db, id, 0, 10).unwrap().summary.as_deref(), Some("摘要"));
+
+    delete_event(&mut db, id, 2, NOW + 3).unwrap();
+    assert_eq!(read_output(&db, &live, id, run_id, None).unwrap_err(), "event_not_found");
+    publish(&mut db, &task, "迟到结果", NOW + 4).unwrap();
+    refresh(&mut db, NOW + 5).unwrap();
+    assert!(!task_current(&db, &task).unwrap());
+    assert!(event_detail(&db, id, 0, 10).is_err());
+    let gone: bool = db.query_row(
+        "SELECT deleted_ms IS NOT NULL AND title='' AND summary IS NULL AND understanding_json IS NULL
+            AND NOT EXISTS(SELECT 1 FROM context_event_search WHERE event_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM event_workflow WHERE event_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM workflow_runs WHERE event_id=?1)
+          FROM named_events WHERE id=?1",
+        [id.to_string()], |r| r.get(0),
+    ).unwrap();
+    assert!(gone);
+    assert!(status(&db, &other.to_string(), NOW + 5).unwrap().is_some());
+    let range_scope = scope(&db, &range.to_string()).unwrap().unwrap();
+    assert_eq!(read_result(&db, &range_scope, strategy, None, None).unwrap()["body_markdown"], "已生成");
+}
+
+#[test]
 fn workflow_output_streams_attempt_scoped_deltas_and_reads_the_whole_saved_body() {
     let mut db = database();
     let (_, strategy) = settings(&db, Input::Coarse, false);
@@ -743,7 +800,246 @@ fn a_fixed_manual_range_requires_its_whole_visible_scope() {
 }
 
 #[test]
-fn partial_precise_only_waits_for_a_recoverable_missing_source() {
+fn completed_empty_window_and_recording_gap_allow_precise_minutes() {
+    let mut db = database();
+    let (tag, strategy) = settings(&db, Input::Precise, false);
+    block(&db);
+    db.execute_batch(
+        "UPDATE audio_blocks SET ended_ms=3000,frames=96000 WHERE id='block';
+         INSERT INTO media_gaps(id,source,started_ms,ended_ms,reason)
+           VALUES('gap','microphone',3000,4000,'source_failure');
+         INSERT INTO audio_blocks(id,session_id,source,started_ms,ended_ms,sample_start,frames,bytes,media_path,retention_decision,analysis_state,speech_active)
+           VALUES('tail','session','microphone',4000,6000,144000,96000,100,'media/tail.opus','retain','complete',1);",
+    )
+    .unwrap();
+    let id = event(&mut db, json!([tag]));
+    complete(&mut db, id);
+    let first = take_task(&mut db, CloudProvider::Asr, NOW + 1)
+        .unwrap()
+        .unwrap();
+    publish_asr(
+        &mut db,
+        &first,
+        &[crate::cloud::AsrUtterance {
+            start_ms: 0,
+            end_ms: 1_000,
+            text: "精转会议内容".into(),
+            speaker: None,
+            words: None,
+        }],
+        NOW + 2,
+    )
+    .unwrap();
+    let action = || run(id, strategy, ManualInput::Configured);
+    assert_eq!(
+        change(&mut db, action(), NOW + 3)["error"]["code"],
+        "precise_input_unavailable"
+    );
+    let tail = take_task(&mut db, CloudProvider::Asr, NOW + 4)
+        .unwrap()
+        .unwrap();
+    publish_asr(&mut db, &tail, &[], NOW + 5).unwrap();
+
+    let detail = event_detail(&db, id, 0, 10).unwrap();
+    assert_eq!(detail.processing_state, "partial_transcript");
+    let progress = detail.transcription.unwrap();
+    assert_eq!(
+        (progress.total, progress.complete, progress.empty),
+        (2, 2, 1)
+    );
+    assert_eq!(detail.audio_coverage[0].duration_ms, 1_000);
+    let result = change(&mut db, action(), NOW + 6);
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["data"]["state"], "queued");
+    assert_eq!(result["data"]["input"], "precise");
+    assert_eq!(counts(&db), (2, 1));
+    assert!(
+        take_task(&mut db, CloudProvider::Asr, NOW + 7)
+            .unwrap()
+            .is_none()
+    );
+    let next = take_task(&mut db, CloudProvider::Llm, NOW + 8)
+        .unwrap()
+        .unwrap();
+    let (_, input) = task_input(&db, &next).unwrap();
+    assert!(input.contains("精转会议内容"));
+    assert!(!input.contains("确认周四交付"));
+}
+
+#[test]
+fn all_empty_windows_still_require_explicit_retry_or_coarse_input() {
+    let mut db = database();
+    let (tag, strategy) = settings(&db, Input::Precise, false);
+    block(&db);
+    let id = event(&mut db, json!([tag]));
+    complete(&mut db, id);
+    let task = take_task(&mut db, CloudProvider::Asr, NOW + 1)
+        .unwrap()
+        .unwrap();
+    publish_asr(&mut db, &task, &[], NOW + 2).unwrap();
+
+    let result = change(&mut db, run(id, strategy, ManualInput::Configured), NOW + 3);
+    assert_eq!(result["error"]["code"], "precise_input_unavailable");
+    assert_eq!(result["error"]["details"]["precise_state"], "no_transcript");
+    assert!(
+        take_task(&mut db, CloudProvider::Asr, NOW + 4)
+            .unwrap()
+            .is_none()
+    );
+    let waiting = change(
+        &mut db,
+        run(id, strategy, ManualInput::PreparePrecise),
+        NOW + 5,
+    );
+    assert_eq!(waiting["data"]["state"], "waiting_precise");
+    let retry = take_task(&mut db, CloudProvider::Asr, NOW + 6)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.id, task.id);
+    assert_eq!(counts(&db), (1, 0));
+}
+
+#[test]
+fn empty_result_remains_retryable_next_to_a_whitespace_only_result() {
+    let mut db = database();
+    let (tag, strategy) = settings(&db, Input::Precise, false);
+    block(&db);
+    db.execute("INSERT INTO audio_blocks(id,session_id,source,started_ms,ended_ms,sample_start,frames,bytes,media_path,retention_decision,analysis_state,speech_active)
+        VALUES('sys','session','system',?1,?2,0,?3,100,'media/sys.opus','retain','complete',1)", params![START,END,(END-START)*48]).unwrap();
+    let id = event_with_sources(&mut db, json!([tag]), 3);
+    complete(&mut db, id);
+    let empty = take_task(&mut db, CloudProvider::Asr, NOW + 1)
+        .unwrap()
+        .unwrap();
+    publish_asr(&mut db, &empty, &[], NOW + 2).unwrap();
+    let blank = take_task(&mut db, CloudProvider::Asr, NOW + 3)
+        .unwrap()
+        .unwrap();
+    publish_asr(
+        &mut db,
+        &blank,
+        &[crate::cloud::AsrUtterance {
+            start_ms: 0,
+            end_ms: 1000,
+            text: " \t　".into(),
+            speaker: None,
+            words: None,
+        }],
+        NOW + 4,
+    )
+    .unwrap();
+    let detail = event_detail(&db, id, 0, 10).unwrap();
+    assert_eq!(detail.processing_state, "no_transcript");
+    assert_eq!(detail.transcription.unwrap().empty, 2);
+    let result = change(
+        &mut db,
+        run(id, strategy, ManualInput::PreparePrecise),
+        NOW + 5,
+    );
+    assert_eq!(result["data"]["state"], "waiting_precise");
+    let retry = take_task(&mut db, CloudProvider::Asr, NOW + 6)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.id, empty.id);
+    assert_eq!(counts(&db), (2, 0));
+}
+
+#[test]
+fn reattached_correction_is_usable_by_waiting_and_manual_strategies() {
+    let mut db = database();
+    let (tag, strategy) = settings(&db, Input::Precise, true);
+    block(&db);
+    let id = event(&mut db, json!([tag]));
+    complete(&mut db, id);
+    let task = take_task(&mut db, CloudProvider::Asr, NOW + 1)
+        .unwrap()
+        .unwrap();
+    let utterance = |text: &str| crate::cloud::AsrUtterance {
+        start_ms: 0,
+        end_ms: 1000,
+        text: text.into(),
+        speaker: None,
+        words: None,
+    };
+    publish_asr(&mut db, &task, &[utterance("原句")], NOW + 2).unwrap();
+    let segment = event_detail(&db, id, 0, 10).unwrap().precise_segments[0].id;
+    let tx = db.transaction().unwrap();
+    crate::knowledge::correct_text(&tx, segment, "人工修订", NOW + 3).unwrap();
+    retranscribe_event_in(&tx, id, 2, NOW + 4).unwrap();
+    tx.commit().unwrap();
+    let replacement = take_task(&mut db, CloudProvider::Asr, NOW + 5)
+        .unwrap()
+        .unwrap();
+    publish_asr(&mut db, &replacement, &[utterance("")], NOW + 6).unwrap();
+    let detail = event_detail(&db, id, 0, 10).unwrap();
+    assert_eq!(detail.processing_state, "transcribed");
+    assert_eq!(detail.precise_segments[0].text, "人工修订");
+    refresh(&mut db, NOW + 7).unwrap();
+    assert_eq!(counts(&db).1, 1);
+    let manual = change(&mut db, run(id, strategy, ManualInput::Configured), NOW + 8);
+    assert_eq!(manual["data"]["reused"], true);
+    let llm = take_task(&mut db, CloudProvider::Llm, NOW + 9)
+        .unwrap()
+        .unwrap();
+    assert!(task_input(&db, &llm).unwrap().1.contains("人工修订"));
+}
+
+#[test]
+fn blank_utterance_crossing_a_confirmed_boundary_does_not_block_minutes() {
+    for (start, end) in [(START + 500, END), (START, END - 500)] {
+        let mut db = database();
+        let (_, strategy) = settings(&db, Input::Precise, false);
+        block(&db);
+        db.execute("DELETE FROM coarse_segments", []).unwrap();
+        db.execute("INSERT INTO audio_blocks(id,session_id,source,started_ms,ended_ms,sample_start,frames,bytes,media_path,retention_decision,analysis_state,speech_active)
+            VALUES('sys','session','system',?1,?2,0,?3,100,'media/sys.opus','retain','complete',1)", params![START,END,(END-START)*48]).unwrap();
+        transcribe_range(&mut db, START, END, EventSources::Both, NOW).unwrap();
+        for n in 0..2 {
+            let task = take_task(&mut db, CloudProvider::Asr, NOW + 1 + 2 * n)
+                .unwrap()
+                .unwrap();
+            let (start_ms, end_ms, text) = if task.source.as_deref() == Some("system") {
+                if start > START {
+                    (0, 1000, " \t　")
+                } else {
+                    (4000, 5000, " \t　")
+                }
+            } else {
+                (1200, 1800, "有效发言")
+            };
+            let sentence = crate::cloud::AsrUtterance {
+                start_ms,
+                end_ms,
+                text: text.into(),
+                speaker: None,
+                words: None,
+            };
+            publish_asr(&mut db, &task, &[sentence], NOW + 2 + 2 * n).unwrap();
+        }
+        let target = change(
+            &mut db,
+            Action::ConfirmRange {
+                started_ms: start,
+                ended_ms: end,
+                sources: EventSources::Both,
+                title: None,
+            },
+            NOW + 6,
+        );
+        let id = Uuid::parse_str(target["data"]["event_id"].as_str().unwrap()).unwrap();
+        asr::refresh(&mut db, NOW + 7).unwrap();
+        let detail = event_detail(&db, id, 0, 10).unwrap();
+        let progress = detail.transcription.unwrap();
+        assert_eq!(progress.empty, 1);
+        assert!(!progress.boundary_clipped);
+        let result = change(&mut db, run(id, strategy, ManualInput::Configured), NOW + 8);
+        assert_eq!(result["data"]["state"], "queued", "{result}");
+        assert_eq!(counts(&db), (2, 1));
+    }
+}
+
+#[test]
+fn partial_precise_waits_for_repairable_clipping_but_not_an_empty_source() {
     for clipped in [false, true] {
         let mut db = database();
         let (_, strategy) = settings(&db, Input::Precise, false);
@@ -798,7 +1094,9 @@ fn partial_precise_only_waits_for_a_recoverable_missing_source() {
             }
         }
         let scope = scope(&db, &id.to_string()).unwrap().unwrap();
-        assert!(!ready_precise(&db, &scope).unwrap());
+        assert_eq!(ready_precise(&db, &scope).unwrap(), !clipped);
+        refresh(&mut db, NOW + 6).unwrap();
+        assert_eq!(counts(&db), (2, if clipped { 0 } else { 1 }));
         db.execute("UPDATE audio_blocks SET media_path=NULL WHERE id='sys'", [])
             .unwrap();
         if clipped {
@@ -1145,4 +1443,979 @@ fn correction_previews_then_adds_and_cancels_only_unsubmitted_actions() {
         event_state(&db, &id.to_string(), &asr_version(1, START, END)).unwrap(),
         "asr_skipped"
     );
+}
+
+fn evidence_text(start_ms: i64, end_ms: i64) -> crate::cloud::AsrUtterance {
+    crate::cloud::AsrUtterance {
+        start_ms,
+        end_ms,
+        text: "测试句".into(),
+        speaker: None,
+        words: None,
+    }
+}
+fn evidence_task(db: &mut Connection, p: CloudProvider, t: i64) -> CloudTask {
+    take_task(db, p, NOW + t).unwrap().unwrap()
+}
+
+#[test]
+fn converting_exact_range_preserves_saved_minutes() {
+    let mut db = database();
+    let (_, strategy) = settings(&db, Input::Precise, false);
+    block(&db);
+    let range = transcribe_range(&mut db, START, END, EventSources::Microphone, NOW).unwrap();
+    let t = evidence_task(&mut db, CloudProvider::Asr, 1);
+    publish_asr(&mut db, &t, &[evidence_text(100, 500)], NOW + 2).unwrap();
+    let run = change(
+        &mut db,
+        Action::Run {
+            event_id: range,
+            strategy_id: strategy,
+            expected_revision: 1,
+            config_revision: 2,
+            input: ManualInput::Configured,
+        },
+        NOW + 3,
+    );
+    let run_id = Uuid::parse_str(run["data"]["run_id"].as_str().unwrap()).unwrap();
+    let t = evidence_task(&mut db, CloudProvider::Llm, 4);
+    publish(&mut db, &t, "旧纪要", NOW + 5).unwrap();
+    let result = |id| Action::Result {
+        event_id: id,
+        strategy_id: strategy,
+        version_id: Some(run_id),
+        cursor: None,
+    };
+    assert_eq!(
+        read(&db, &result(range), NOW + 6).unwrap()["data"]["body_markdown"],
+        "旧纪要"
+    );
+    let target = change(
+        &mut db,
+        Action::ConfirmRange {
+            started_ms: START,
+            ended_ms: END,
+            sources: EventSources::Microphone,
+            title: None,
+        },
+        NOW + 7,
+    );
+    let new = Uuid::parse_str(target["data"]["event_id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        read(&db, &result(range), NOW + 8).unwrap_err(),
+        "event_not_found"
+    );
+    assert_eq!(
+        read(&db, &result(new), NOW + 8).unwrap()["data"]["body_markdown"],
+        "旧纪要"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM workflow_runs WHERE body='旧纪要'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        event_detail(&db, new, 0, 10)
+            .unwrap()
+            .precise_segments
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn overlapping_failed_range_does_not_block_fully_covered_event() {
+    let mut db = database();
+    let (_, strategy) = settings(&db, Input::Precise, false);
+    block(&db);
+    db.execute("DELETE FROM coarse_segments", []).unwrap();
+    transcribe_range(&mut db, START, START + 2000, EventSources::Microphone, NOW).unwrap();
+    let a = evidence_task(&mut db, CloudProvider::Asr, 1);
+    task_failed(&db, &a, "provider_invalid_timing", NOW + 2).unwrap();
+    transcribe_range(&mut db, START, END, EventSources::Microphone, NOW + 3).unwrap();
+    let b = evidence_task(&mut db, CloudProvider::Asr, 4);
+    assert_eq!((b.start, b.end), (START, END));
+    publish_asr(
+        &mut db,
+        &b,
+        &[evidence_text(0, 1800), evidence_text(2000, 5000)],
+        NOW + 5,
+    )
+    .unwrap();
+    let target = change(
+        &mut db,
+        Action::ConfirmRange {
+            started_ms: START,
+            ended_ms: END,
+            sources: EventSources::Microphone,
+            title: None,
+        },
+        NOW + 6,
+    );
+    let new = Uuid::parse_str(target["data"]["event_id"].as_str().unwrap()).unwrap();
+    asr::refresh(&mut db, NOW + 7).unwrap();
+    let detail = event_detail(&db, new, 0, 10).unwrap();
+    assert_eq!(detail.precise_segments.len(), 2);
+    assert_eq!(detail.processing_state, "transcribed");
+    assert_eq!(detail.transcription.unwrap().total, 1);
+    // If even part of the failed interval becomes uncovered it must block again.
+    db.execute(
+        "UPDATE event_asr_refs SET started_ms=?2 WHERE task_id=?1",
+        params![b.id.to_string(), START + 500],
+    )
+    .unwrap();
+    let partial = change(
+        &mut db,
+        run(new, strategy, ManualInput::Configured),
+        NOW + 7,
+    );
+    assert_eq!(
+        partial["error"]["details"]["precise_state"],
+        "partial_asr_failed"
+    );
+    db.execute(
+        "UPDATE event_asr_refs SET started_ms=?2 WHERE task_id=?1",
+        params![b.id.to_string(), START],
+    )
+    .unwrap();
+    let res = change(
+        &mut db,
+        run(new, strategy, ManualInput::Configured),
+        NOW + 8,
+    );
+    assert_eq!(res["data"]["state"], "queued");
+    assert_eq!(counts(&db), (2, 1));
+    // Only the already covered part still has audio. The missing tail
+    // cannot be repaired by another upload of that same part.
+    db.execute(
+        "UPDATE event_asr_refs SET ended_ms=?2 WHERE task_id=?1",
+        params![b.id.to_string(), START + 1000],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE audio_blocks SET ended_ms=?1,frames=48000",
+        [START + 1000],
+    )
+    .unwrap();
+    let choice = change(
+        &mut db,
+        run(new, strategy, ManualInput::Configured),
+        NOW + 9,
+    );
+    assert_eq!(choice["error"]["details"]["prepare_precise"], false);
+}
+
+#[test]
+fn partial_failure_no_missing_audio_to_retry() {
+    for empty in [false, true] {
+        let mut db = database();
+        let (tag, strategy) = settings(&db, Input::Precise, false);
+        block(&db);
+        db.execute("INSERT INTO audio_blocks(id,session_id,source,started_ms,ended_ms,sample_start,frames,bytes,media_path,retention_decision,analysis_state,speech_active) VALUES('sys','session','system',?1,?2,0,?3,100,'media/sys.opus','retain','complete',1)", params![START,END,(END-START)*48]).unwrap();
+        let id = event_with_sources(&mut db, json!([tag]), 3);
+        complete(&mut db, id);
+        for i in 0..2 {
+            let t = evidence_task(&mut db, CloudProvider::Asr, 1 + 2 * i);
+            if t.source.as_deref() == Some("system") {
+                task_failed(&db, &t, "provider_invalid_timing", NOW + 2 + 2 * i).unwrap();
+            } else {
+                let lines = if empty {
+                    vec![]
+                } else {
+                    vec![evidence_text(0, 2000)]
+                };
+                publish_asr(&mut db, &t, &lines, NOW + 2 + 2 * i).unwrap();
+            }
+        }
+        db.execute(
+            "UPDATE audio_blocks SET media_path=NULL WHERE source='system'",
+            [],
+        )
+        .unwrap();
+        let res = change(&mut db, run(id, strategy, ManualInput::Configured), NOW + 5);
+        assert_eq!(res["error"]["details"]["prepare_precise"], false);
+        assert_eq!(
+            res["error"]["details"]["precise_state"],
+            if empty {
+                "asr_failed"
+            } else {
+                "partial_asr_failed"
+            }
+        );
+        assert!(
+            take_task(&mut db, CloudProvider::Asr, NOW + 7)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(counts(&db), (2, 0));
+    }
+}
+
+#[test]
+fn prior_input_error_allows_shortened_transcript() {
+    let mut db = database();
+    let (tag, strategy) = settings(&db, Input::Precise, true);
+    block(&db);
+    let id = event(&mut db, json!([tag]));
+    complete(&mut db, id);
+    let t = evidence_task(&mut db, CloudProvider::Asr, 1);
+    let phrases = (0..90)
+        .map(|i| evidence_text(i * 50, i * 50 + 49))
+        .collect::<Vec<_>>();
+    publish_asr(&mut db, &t, &phrases, NOW + 2).unwrap();
+    let ids = event_detail(&db, id, 0, 100).unwrap().precise_segments;
+    let tx = db.transaction().unwrap();
+    for seg in &ids {
+        crate::knowledge::correct_text(&tx, seg.id, &"甲".repeat(2000), NOW + 3).unwrap();
+    }
+    tx.commit().unwrap();
+    let s = scope(&db, &id.to_string()).unwrap().unwrap();
+    assert_eq!(
+        transcript(&db, &s, Input::Precise).unwrap_err(),
+        "input_too_large"
+    );
+    refresh(&mut db, NOW + 4).unwrap();
+    let tx = db.transaction().unwrap();
+    for seg in &ids[0..10] {
+        crate::knowledge::revert_text(&tx, seg.id, NOW + 5).unwrap();
+    }
+    tx.commit().unwrap();
+    let size = transcript(&db, &s, Input::Precise).unwrap().len();
+    assert!(size < INPUT_LIMIT);
+    let res = change(&mut db, run(id, strategy, ManualInput::Configured), NOW + 6);
+    assert_eq!(res["data"]["reused"], false);
+    assert_eq!(res["data"]["state"], "queued");
+    assert!(
+        take_task(&mut db, CloudProvider::Llm, NOW + 7)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn invalid_optional_understanding_keeps_independent_results() {
+    let mut db = database();
+    let (tag, _) = settings(&db, Input::Coarse, true);
+    block(&db);
+    let id = confirm_historical(&mut db);
+    let t = evidence_task(&mut db, CloudProvider::Llm, 1);
+    let sent = rebuild::input(&db, &t).unwrap();
+    let answer = json!({"events":[{"start_ms":START,"end_ms":END,"title":"有效标题","summary":"有效摘要","tag_ids":[tag]}]});
+    assert_eq!(
+        rebuild::publish(&mut db, &t, &sent, answer, NOW + 2).unwrap(),
+        1
+    );
+    let detail = event_detail(&db, id, 0, 10).unwrap();
+    assert_eq!(detail.summary.as_deref(), Some("有效摘要"));
+    assert_eq!(detail.title.as_deref(), Some("有效标题"));
+    assert_eq!(detail.workflow.unwrap().tag_state, "tagged");
+    assert_eq!(counts(&db), (1, 1));
+}
+
+#[test]
+fn hidden_empty_manual_range_does_not_block_old_scope() {
+    let mut db = database();
+    let (_, strategy) = settings(&db, Input::Precise, false);
+    block(&db);
+    db.execute("DELETE FROM coarse_segments", []).unwrap();
+    let old = transcribe_range(&mut db, START, END, EventSources::Microphone, NOW).unwrap();
+    let t = evidence_task(&mut db, CloudProvider::Asr, 1);
+    publish_asr(&mut db, &t, &[evidence_text(100, 500)], NOW + 2).unwrap();
+    let run = change(
+        &mut db,
+        Action::Run {
+            event_id: old,
+            strategy_id: strategy,
+            expected_revision: 1,
+            config_revision: 2,
+            input: ManualInput::Configured,
+        },
+        NOW + 3,
+    );
+    assert_eq!(run["ok"], true);
+    let t = evidence_task(&mut db, CloudProvider::Llm, 4);
+    publish(&mut db, &t, "旧纪要", NOW + 5).unwrap();
+    let result = Action::Result {
+        event_id: old,
+        strategy_id: strategy,
+        version_id: None,
+        cursor: None,
+    };
+    assert_eq!(
+        read(&db, &result, NOW + 6).unwrap()["data"]["body_markdown"],
+        "旧纪要"
+    );
+    transcribe_range(
+        &mut db,
+        START + 3000,
+        END,
+        EventSources::Microphone,
+        NOW + 7,
+    )
+    .unwrap();
+    let t = evidence_task(&mut db, CloudProvider::Asr, 8);
+    publish_asr(&mut db, &t, &[], NOW + 9).unwrap();
+    db.execute(
+        "UPDATE audio_blocks SET media_path=NULL,retention_decision='raw_audio'",
+        [],
+    )
+    .unwrap();
+    let detail = range_detail(&db, START, END, EventSources::Microphone, 0, 10).unwrap();
+    assert_eq!(detail.manual_range_id, Some(old));
+    assert_eq!(detail.precise_segments.len(), 1);
+    assert!(detail.workflow.is_some());
+    assert_eq!(
+        read(&db, &result, NOW + 10).unwrap()["data"]["body_markdown"],
+        "旧纪要"
+    );
+}
+
+#[test]
+fn manual_partial_request_does_not_expand_to_nonmatching_event() {
+    for in_flight in [false, true] {
+        let mut db = database();
+        let (_, strategy) = settings(&db, Input::Precise, false);
+        block(&db);
+        transcribe_range(
+            &mut db,
+            START,
+            START + 1000,
+            EventSources::Microphone,
+            NOW - 4,
+        )
+        .unwrap();
+        let first = evidence_task(&mut db, CloudProvider::Asr, -3);
+        if !in_flight {
+            publish_asr(&mut db, &first, &[evidence_text(100, 500)], NOW - 2).unwrap();
+        }
+        let id = confirm_historical(&mut db);
+        let t = evidence_task(&mut db, CloudProvider::Llm, 1);
+        let sent = rebuild::input(&db, &t).unwrap();
+        rebuild::publish(&mut db,&t,&sent,json!({"events":[{"start_ms":START,"end_ms":END,"title":"其他","summary":"非会议","tag_ids":[OTHER_TAG],"understanding":{"topics":[],"key_points":[],"mentioned_objects":[]}}]}),NOW+2).unwrap();
+        let s = scope(&db, &id.to_string()).unwrap().unwrap();
+        let (meta, auto) = recorded_status(&db, &s).unwrap().unwrap();
+        assert_eq!(meta.phase, "decided");
+        assert!(!auto);
+        assert!(
+            take_task(&mut db, CloudProvider::Asr, NOW + 3)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(counts(&db), (1, 0));
+        assert_eq!(
+            event_detail(&db, id, 0, 10).unwrap().precise_segments.len(),
+            usize::from(!in_flight)
+        );
+        let action = |input| Action::Run {
+            event_id: id,
+            strategy_id: strategy,
+            expected_revision: s.revision,
+            config_revision: 2,
+            input,
+        };
+        let choice = change(&mut db, action(ManualInput::Configured), NOW + 4);
+        assert_eq!(choice["error"]["details"]["prepare_precise"], true);
+        assert_eq!(counts(&db), (1, 0));
+        let result = change(&mut db, action(ManualInput::PreparePrecise), NOW + 5);
+        assert_eq!(result["data"]["state"], "waiting_precise");
+        let extra = evidence_task(&mut db, CloudProvider::Asr, 6);
+        assert_eq!((extra.start, extra.end), (START + 1000, END));
+        assert_eq!(counts(&db), (2, 0));
+        if in_flight {
+            publish_asr(&mut db, &first, &[evidence_text(100, 500)], NOW + 7).unwrap();
+        }
+        publish_asr(&mut db, &extra, &[evidence_text(100, 500)], NOW + 8).unwrap();
+        assert!(
+            take_task(&mut db, CloudProvider::Llm, NOW + 9)
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn automatic_event_reuses_existing_manual_transcript() {
+    let mut db = database();
+    let (_, strategy) = settings(&db, Input::Precise, false);
+    block(&db);
+    let old = transcribe_range(&mut db, START, END, EventSources::Microphone, NOW).unwrap();
+    let task = evidence_task(&mut db, CloudProvider::Asr, 1);
+    publish_asr(&mut db, &task, &[evidence_text(100, 1000)], NOW + 2).unwrap();
+    db.execute(
+        "UPDATE audio_blocks SET media_path=NULL,retention_decision='raw_audio'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        range_detail(&db, START, END, EventSources::Microphone, 0, 100)
+            .unwrap()
+            .precise_segments
+            .len(),
+        1
+    );
+    refresh_candidates(&mut db, 2_000_000, false).unwrap();
+    let t = evidence_task(&mut db, CloudProvider::Llm, 2_000_000);
+    let sent = llm_input(&db, &t).unwrap();
+    assert_eq!(publish_fit_with_input(&mut db,&t,&sent,json!({"events":[{"start_ms":START,"end_ms":END,"sources":"microphone","title":"其他","summary":"普通记录","tag_ids":[OTHER_TAG]}]}),2_030_000).unwrap(),1);
+    refresh(&mut db, 2_040_000).unwrap();
+    let key = db
+        .query_row(
+            "SELECT id FROM named_events WHERE deleted_ms IS NULL",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap();
+    let id = Uuid::parse_str(&key).unwrap();
+    let detail = event_detail(&db, id, 0, 10).unwrap();
+    assert_eq!(detail.precise_segments.len(), 1);
+    assert_eq!(detail.processing_state, "transcribed");
+    assert!(scope(&db, &old.to_string()).unwrap().is_none());
+    let generated = change(
+        &mut db,
+        Action::Run {
+            event_id: id,
+            strategy_id: strategy,
+            expected_revision: detail.revision.unwrap(),
+            config_revision: 2,
+            input: ManualInput::Configured,
+        },
+        2_050_000,
+    );
+    assert_eq!(generated["data"]["state"], "queued");
+    assert_eq!(counts(&db), (1, 1));
+}
+
+#[test]
+fn confirmed_candidate_with_no_observations_is_settled_without_claim() {
+    let mut db = database();
+    block(&db);
+    refresh_candidates(&mut db, 2_000_000, false).unwrap();
+    let id = event(&mut db, json!([OTHER_TAG]));
+    assert_eq!(
+        change(
+            &mut db,
+            Action::Complete {
+                event_id: id,
+                expected_revision: 1,
+                started_ms: None,
+                ended_ms: None
+            },
+            2_000_001
+        )["ok"],
+        true
+    );
+    assert!(
+        take_task(&mut db, CloudProvider::Llm, 2_020_000)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(db.query_row("SELECT count(*) FROM candidate_windows WHERE state='complete' AND error_code='no_coarse_text'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+}
+
+#[test]
+fn newly_confirmed_window_closes_its_own_automatic_claim_only() {
+    for manual in [false, true] {
+        let mut db = database();
+        block(&db);
+        refresh_candidates(&mut db, 2_000_000, manual).unwrap();
+        let task = evidence_task(&mut db, CloudProvider::Llm, 2_000_000);
+        let before: Value = serde_json::from_str(&llm_input(&db, &task).unwrap()).unwrap();
+        assert!(!settle_claimed_fit(&mut db, &task, &before, 2_010_000).unwrap());
+        let id = event(&mut db, json!([OTHER_TAG]));
+        assert_eq!(
+            change(
+                &mut db,
+                Action::Complete {
+                    event_id: id,
+                    expected_revision: 1,
+                    started_ms: None,
+                    ended_ms: None
+                },
+                2_030_000
+            )["ok"],
+            true
+        );
+        let request: Value = serde_json::from_str(&llm_input(&db, &task).unwrap()).unwrap();
+        assert_eq!(request["observations"], json!([]));
+        assert_eq!(
+            settle_claimed_fit(&mut db, &task, &request, 2_040_000).unwrap(),
+            !manual
+        );
+        assert_eq!(task_current(&db, &task).unwrap(), manual);
+    }
+}
+
+#[test]
+fn named_event_export_without_media() {
+    use std::io::Read;
+    let mut db = database();
+    let id = create_event(
+        &mut db,
+        START,
+        END,
+        "仅有标题",
+        EventSources::Microphone,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        event_detail(&db, id, 0, 10).unwrap().title.as_deref(),
+        Some("仅有标题")
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let export_count = |db: &Connection, name: &str, source| {
+        let dest = dir.path().join(name);
+        crate::archive::export(
+            db,
+            dir.path(),
+            START,
+            END,
+            source,
+            false,
+            false,
+            &dest,
+            &Mutex::new(()),
+        )
+        .unwrap();
+        let mut tar = tar::Archive::new(std::fs::File::open(dest).unwrap());
+        let mut body = String::new();
+        for e in tar.entries().unwrap() {
+            let mut e = e.unwrap();
+            if e.path().unwrap().to_str() == Some("manifest.json") {
+                e.read_to_string(&mut body).unwrap();
+            }
+        }
+        let manifest: Value = serde_json::from_str(&body).unwrap();
+        manifest["events"].as_u64().unwrap()
+    };
+    assert_eq!(
+        export_count(&db, "included.tar", EventSources::Microphone),
+        1
+    );
+    assert_eq!(export_count(&db, "other.tar", EventSources::System), 0);
+    delete_event(&mut db, id, 1, NOW + 1).unwrap();
+    assert_eq!(
+        export_count(&db, "deleted.tar", EventSources::Microphone),
+        0
+    );
+}
+
+#[test]
+fn inflight_rebuild_growth_does_not_retry_business_error() {
+    use crate::task_runtime::{Lane, Runtime};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let mut db = database();
+    let _ = settings(&db, Input::Coarse, true);
+    block(&db);
+    let _ = confirm_historical(&mut db);
+    let t = evidence_task(&mut db, CloudProvider::Llm, 1);
+    let small = rebuild::input(&db, &t).unwrap();
+    // Match a long multi-row event at the size boundary.
+    for i in 0..240 {
+        db.execute(
+            "INSERT INTO coarse_segments VALUES(?1,'block','session','microphone',?2,?3,?4,'test')",
+            params![
+                Uuid::new_v4().to_string(),
+                START + i * 20,
+                START + i * 20 + 18,
+                "a".repeat(1850)
+            ],
+        )
+        .unwrap();
+    }
+    let sent = rebuild::input(&db, &t).unwrap();
+    assert!(sent.len() > small.len());
+    let (rev, mut cfg) = configuration(&db).unwrap();
+    cfg.tags[0].criteria = "x".repeat(61000);
+    assert_eq!(set(&db, cfg, rev, false)["ok"], true);
+    assert_eq!(
+        rebuild::input(&db, &t).unwrap_err(),
+        "understanding_input_too_large"
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let jobs = Runtime::new(stop.clone());
+    let mut calls = 0;
+    let result=jobs.persist(Lane::Llm,||{
+        calls+=1;
+        if calls==2 {stop.store(true,Ordering::Release);}
+        rebuild::publish(&mut db,&t,&sent,json!({"events":[{"start_ms":START,"end_ms":END,"summary":"摘要","understanding":{"topics":[],"key_points":[],"mentioned_objects":[]}}]}),NOW+2)
+    });
+    assert_eq!(result.unwrap_err(), "understanding_input_too_large");
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn midnight_range_without_conflicting_owner() {
+    let mut db = database();
+    block(&db);
+    let key = transcribe_range(&mut db, START, END, EventSources::Microphone, NOW).unwrap();
+    let t = evidence_task(&mut db, CloudProvider::Asr, 1);
+    publish_asr(
+        &mut db,
+        &t,
+        &[evidence_text(100, 500), evidence_text(4000, 4900)],
+        NOW + 2,
+    )
+    .unwrap();
+    assert!(scope(&db, &key.to_string()).unwrap().is_some());
+    for (start, end) in [(START, 3000), (3000, END)] {
+        let d = timeline(&db, start, end)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.manual_range_id == Some(key))
+            .unwrap();
+        assert_eq!((d.started_ms, d.ended_ms), (START, END));
+        assert!(d.workflow.is_some());
+        assert!(
+            range_detail(&db, d.started_ms, d.ended_ms, d.sources, 0, 100)
+                .unwrap()
+                .workflow
+                .is_some()
+        );
+        assert!(
+            range_detail(&db, start, end, EventSources::Microphone, 0, 100)
+                .unwrap()
+                .workflow
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn whitespace_only_prepare_replaces_blank_task() {
+    let mut db = database();
+    let (tag, strategy) = settings(&db, Input::Precise, false);
+    block(&db);
+    let id = event(&mut db, json!([tag]));
+    complete(&mut db, id);
+    let a = evidence_task(&mut db, CloudProvider::Asr, 1);
+    let mut blank = evidence_text(0, 1000);
+    blank.text = "  ".into();
+    publish_asr(&mut db, &a, &[blank], NOW + 2).unwrap();
+    assert_eq!(
+        event_detail(&db, id, 0, 10).unwrap().processing_state,
+        "no_transcript"
+    );
+    let res = change(&mut db, run(id, strategy, ManualInput::Configured), NOW + 3);
+    assert_eq!(res["error"]["details"]["prepare_precise"], true);
+    let res = change(
+        &mut db,
+        run(id, strategy, ManualInput::PreparePrecise),
+        NOW + 4,
+    );
+    assert_eq!(res["data"]["state"], "waiting_precise");
+    let retry = evidence_task(&mut db, CloudProvider::Asr, 5);
+    assert_ne!(retry.id, a.id);
+    publish_asr(&mut db, &retry, &[evidence_text(0, 1000)], NOW + 6).unwrap();
+    assert_eq!(
+        event_detail(&db, id, 0, 10).unwrap().precise_segments.len(),
+        1
+    );
+    assert!(
+        take_task(&mut db, CloudProvider::Llm, NOW + 7)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn speaker_group_missing_when_label_absent() {
+    let mut db = database();
+    let (tag, _) = settings(&db, Input::Precise, false);
+    block(&db);
+    let id = event(&mut db, json!([tag]));
+    complete(&mut db, id);
+    let t = evidence_task(&mut db, CloudProvider::Asr, 1);
+    publish_asr(&mut db, &t, &[evidence_text(0, 1000)], NOW + 2).unwrap();
+    let seg = event_detail(&db, id, 0, 10)
+        .unwrap()
+        .precise_segments
+        .remove(0);
+    assert_eq!(seg.speaker_revision, 0);
+    assert!(crate::knowledge::object_revision(&db, "speaker_group", seg.id).is_err());
+    assert!(crate::knowledge::object_revision(&db, "segment", seg.id).is_ok());
+}
+
+#[test]
+fn prior_submitted_task_after_retention() {
+    let mut db = database();
+    let (tag, strategy) = settings(&db, Input::Precise, false);
+    block(&db);
+    let id = event(&mut db, json!([tag]));
+    complete(&mut db, id);
+    let a = evidence_task(&mut db, CloudProvider::Asr, 1);
+    mark_submit_intent(&db, &a, NOW + 2).unwrap();
+    db.execute(
+        "UPDATE cloud_tasks SET state='failed',error_code='provider_read_failed' WHERE id=?1",
+        [a.id.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE audio_blocks SET media_path=NULL,retention_decision='raw_audio'",
+        [],
+    )
+    .unwrap();
+    let res = change(&mut db, run(id, strategy, ManualInput::Configured), NOW + 3);
+    assert_eq!(res["error"]["code"], "precise_input_unavailable");
+    assert_eq!(res["error"]["details"]["prepare_precise"], true);
+    let waiting = change(
+        &mut db,
+        run(id, strategy, ManualInput::PreparePrecise),
+        NOW + 4,
+    );
+    assert_eq!(waiting["data"]["state"], "waiting_precise");
+    let b = evidence_task(&mut db, CloudProvider::Asr, 5);
+    assert_eq!(b.id, a.id);
+    assert_eq!(b.remote_id, a.remote_id);
+    assert_eq!(b.submit_attempts, 1);
+}
+
+#[test]
+fn shared_range_repairs_only_the_scope_requested() {
+    for (confirm, failed) in [(false, false), (true, false), (true, true)] {
+        let mut db = database();
+        let (_, strategy) = settings(&db, Input::Precise, false);
+        block(&db);
+        db.execute("DELETE FROM coarse_segments", []).unwrap();
+        let range = transcribe_range(&mut db, START, END, EventSources::Microphone, NOW).unwrap();
+        let first = evidence_task(&mut db, CloudProvider::Asr, 1);
+        if failed {
+            task_failed(&db, &first, "provider_invalid_timing", NOW + 2).unwrap();
+        } else {
+            let mut blank = evidence_text(0, 1000);
+            blank.text = "　 ".into();
+            publish_asr(&mut db, &first, &[blank], NOW + 2).unwrap();
+        }
+        let action = if confirm {
+            let target = change(
+                &mut db,
+                Action::ConfirmRange {
+                    started_ms: START,
+                    ended_ms: END,
+                    sources: EventSources::Microphone,
+                    title: None,
+                },
+                NOW + 3,
+            );
+            let id = Uuid::parse_str(target["data"]["event_id"].as_str().unwrap()).unwrap();
+            run(id, strategy, ManualInput::PreparePrecise)
+        } else {
+            Action::Run {
+                event_id: range,
+                strategy_id: strategy,
+                expected_revision: 1,
+                config_revision: 2,
+                input: ManualInput::PreparePrecise,
+            }
+        };
+        let res = change(&mut db, action, NOW + 4);
+        assert_eq!(res["data"]["state"], "waiting_precise");
+        let retry = evidence_task(&mut db, CloudProvider::Asr, 5);
+        assert!(
+            take_task(&mut db, CloudProvider::Asr, NOW + 6)
+                .unwrap()
+                .is_none()
+        );
+        publish_asr(&mut db, &retry, &[evidence_text(0, 1000)], NOW + 7).unwrap();
+        assert_eq!(retry.target_kind, if confirm { "event" } else { "range" });
+        assert_ne!(retry.id, first.id);
+        if !failed {
+            let original: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM precise_segments WHERE task_id=?1",
+                    [first.id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(original, 1);
+        }
+        assert!(
+            take_task(&mut db, CloudProvider::Llm, NOW + 8)
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn automatic_naming_keeps_unresolved_range_failures_and_original_query() {
+    let mut db = database();
+    let (_, strategy) = settings(&db, Input::Precise, false);
+    block(&db);
+    db.execute("INSERT INTO audio_blocks(id,session_id,source,started_ms,ended_ms,sample_start,frames,bytes,media_path,retention_decision,analysis_state,speech_active) VALUES('sys','session','system',?1,?2,0,?3,100,'media/sys.opus','retain','complete',1)",params![START,END,(END-START)*48]).unwrap();
+    db.execute(
+        "INSERT INTO coarse_segments VALUES(?1,'sys','session','system',?2,?3,'收到','test')",
+        params![Uuid::new_v4().to_string(), START, END],
+    )
+    .unwrap();
+    transcribe_range(&mut db, START, END, EventSources::Both, NOW).unwrap();
+    let mut original = None;
+    for n in 0..2 {
+        let t = evidence_task(&mut db, CloudProvider::Asr, 1 + 2 * n);
+        if t.source.as_deref() == Some("system") {
+            mark_submit_intent(&db, &t, NOW + 2 + 2 * n).unwrap();
+            db.execute("UPDATE cloud_tasks SET state='failed',error_code='provider_read_failed' WHERE id=?1",[t.id.to_string()]).unwrap();
+            original = Some(t.remote_id);
+        } else {
+            publish_asr(&mut db, &t, &[evidence_text(10, 500)], NOW + 2 + 2 * n).unwrap();
+        }
+    }
+    db.execute(
+        "UPDATE audio_blocks SET media_path=NULL,retention_decision='raw_audio'",
+        [],
+    )
+    .unwrap();
+    refresh_candidates(&mut db, 2_000_000, false).unwrap();
+    let t = evidence_task(&mut db, CloudProvider::Llm, 2_000_000);
+    let sent = llm_input(&db, &t).unwrap();
+    assert_eq!(publish_fit_with_input(&mut db,&t,&sent,json!({"events":[{"start_ms":START,"end_ms":END,"sources":"both","title":"双轨","summary":"记录","tag_ids":[OTHER_TAG]}]}),2_030_000).unwrap(),1);
+    refresh(&mut db, 2_040_000).unwrap();
+    let id = timeline(&db, START, END)
+        .unwrap()
+        .into_iter()
+        .find_map(|row| row.id)
+        .unwrap();
+    let d = event_detail(&db, id, 0, 10).unwrap();
+    assert_eq!(d.processing_state, "partial_asr_failed");
+    let action = |input| Action::Run {
+        event_id: id,
+        strategy_id: strategy,
+        expected_revision: d.revision.unwrap(),
+        config_revision: 2,
+        input,
+    };
+    let res = change(&mut db, action(ManualInput::Configured), 2_050_000);
+    assert_eq!(res["error"]["details"]["prepare_precise"], true);
+    change(&mut db, action(ManualInput::PreparePrecise), 2_060_000);
+    let retry = take_task(&mut db, CloudProvider::Asr, 2_070_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(Some(retry.remote_id), original);
+    assert_eq!(retry.submit_attempts, 1);
+}
+
+#[test]
+fn confirmed_link_does_not_keep_an_empty_automatic_candidate_alive() {
+    for explicit in [false, true] {
+        let mut db = database();
+        block(&db);
+        refresh_candidates(&mut db, 2_000_000, false).unwrap();
+        let task = evidence_task(&mut db, CloudProvider::Llm, 2_000_000);
+        let id = event(&mut db, json!([OTHER_TAG]));
+        if explicit {
+            task_failed(&db, &task, "provider_http_403", 2_021_000).unwrap();
+        } else {
+            defer_paused(&mut db, &task, 2_021_000).unwrap();
+            db.execute(
+                "INSERT INTO event_candidate_links VALUES(?1,0,?2)",
+                params![task.target_id, id.to_string()],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            change(
+                &mut db,
+                Action::Complete {
+                    event_id: id,
+                    expected_revision: 1,
+                    started_ms: None,
+                    ended_ms: None
+                },
+                2_030_000
+            )["ok"],
+            true
+        );
+        if explicit {
+            retry_task(&db, task.id, 2_040_000).unwrap();
+        }
+        let next = take_task(&mut db, CloudProvider::Llm, 2_050_000).unwrap();
+        assert_eq!(next.map(|t| t.id), explicit.then_some(task.id));
+    }
+}
+
+#[test]
+fn cross_day_context_lists_a_whole_manual_range_once() {
+    let db = database();
+    let day = 86_400_000;
+    let id = Uuid::new_v4();
+    db.execute(
+        "INSERT INTO manual_ranges VALUES(?1,?2,?3,1,1)",
+        params![id.to_string(), day - 1000, day + 1000],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO coarse_segments VALUES(?1,'b','s','microphone',?2,?3,'跨日','test')",
+        params![Uuid::new_v4().to_string(), day - 1000, day + 1000],
+    )
+    .unwrap();
+    let q = loppi_protocol::context::Query::parse(
+        "list",
+        json!({"time":{"from":"1970-01-01T00:00:00Z","to":"1970-01-03T00:00:00Z"}}),
+    )
+    .unwrap();
+    let result = crate::context::query(&db, &q, Uuid::new_v4());
+    let items = result["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["manual_range_id"], id.to_string());
+}
+
+#[test]
+fn explicit_repair_of_a_shorter_event_never_resubmits_the_full_range() {
+    for failed in [false, true] {
+        let mut db = database();
+        let (_, strategy) = settings(&db, Input::Precise, false);
+        block(&db);
+        transcribe_range(&mut db, START, END, EventSources::Microphone, NOW - 4).unwrap();
+        let old = evidence_task(&mut db, CloudProvider::Asr, -3);
+        if failed {
+            task_failed(&db, &old, "provider_http_403", NOW - 2).unwrap();
+        } else {
+            publish_asr(&mut db, &old, &[], NOW - 2).unwrap();
+        }
+        let (a, b) = (START + 1000, START + 3000);
+        let id = Uuid::new_v4();
+        let tx = db.transaction().unwrap();
+        insert_generated_event(&tx, &id.to_string(), a, b, 1, "短事件", None, None, END).unwrap();
+        let input = json!({"classification":classification_context(&tx).unwrap()});
+        observe(
+            &tx,
+            &id.to_string(),
+            &input,
+            &json!({"tag_ids":[OTHER_TAG]}),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        complete(&mut db, id);
+        let res = change(
+            &mut db,
+            run(id, strategy, ManualInput::PreparePrecise),
+            NOW + 1,
+        );
+        assert_eq!(res["data"]["state"], "waiting_precise");
+        let fresh = evidence_task(&mut db, CloudProvider::Asr, 2);
+        assert_eq!((fresh.start, fresh.end), (a, b));
+        assert_ne!(fresh.id, old.id);
+        assert_eq!(
+            cloud_task_by_id(&db, old.id).unwrap().remote_id,
+            old.remote_id
+        );
+        assert!(
+            take_task(&mut db, CloudProvider::Asr, NOW + 3)
+                .unwrap()
+                .is_none()
+        );
+        publish_asr(&mut db, &fresh, &[evidence_text(20, 500)], NOW + 4).unwrap();
+        assert!(
+            take_task(&mut db, CloudProvider::Llm, NOW + 5)
+                .unwrap()
+                .is_some()
+        );
+    }
 }

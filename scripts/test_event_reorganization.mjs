@@ -92,15 +92,13 @@ try {
  await settle(()=>document.querySelector('.detail-menu summary').click());
  await settle(()=>button(/^调整分段$/).click());
  assert.equal(document.querySelector('.modal h2').textContent,'调整分段');
- assert.deepEqual([...document.querySelectorAll('.tool-tabs button')].map(el=>el.textContent),['拆分','合并','取消事件划分']);
+ assert.deepEqual([...document.querySelectorAll('.tool-tabs button')].map(el=>el.textContent),['拆分','合并']);
  assert(document.querySelector('.modal input[type="datetime-local"]'),'split input remains available');
  await settle(()=>button(/^合并$/).click());assert(document.querySelector('.modal select'),'merge input remains available');
- await settle(()=>button(/^取消事件划分$/).click());
- assert.match(document.querySelector('.modal').textContent,/保留原位置的录音、文字、截图和笔记/);
- assert.equal(document.querySelector('.modal .danger-button').textContent,'取消事件划分');
+ assert(!document.querySelector('.modal .danger-button'),'deletion is not a segmentation action');
  await settle(()=>button(/^返回$/).click());assert(!document.querySelector('.tool-tabs'));
  assert.equal(calls.length,2,'changing tabs or cancelling never mutates an event');
- console.log('event segmentation: grouped split/merge/cancel controls and retained-material explanation PASS');
+ console.log('event segmentation: grouped split/merge controls without deletion PASS');
  for (const [sources,label] of [['microphone','麦克风'],['system','电脑声音'],['both','双路声音']]) {
   await settle(()=>root.render(React.createElement(QueueView,{queues:[{provider:'llm',configured:true,paused:false,pending:0,processing:0,failed:1}],reviews:[],busy:false,onRefresh:async()=>{},onMutate:async()=>true,onSettings(){},tasks:[{id:sources,provider:'llm',target_kind:'reorganization',target_id:'request',source:null,sources,started_ms:today+1000,ended_ms:today+5000,state:'failed',error_code:'reorganization_revision_conflict',manual:true}]})));
   if(!document.querySelector('.task-row'))await settle(()=>document.querySelector('[aria-label="事件分析任务明细"]').click());

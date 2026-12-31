@@ -97,6 +97,12 @@ pub fn rejected_result(error: &str) -> bool {
         )
 }
 
+pub(super) fn can_query_original(attempts: i64, error: Option<&str>) -> bool {
+    attempts > 0
+        && error != Some("provider_missing_submitted_task")
+        && !error.is_some_and(rejected_result)
+}
+
 /// Explicitly replace only a failed physical request's current projections.
 /// The original input, remote ID, usage and history remain immutable. Using the
 /// current memberships handles split/merged events without rerunning siblings.
@@ -169,9 +175,116 @@ fn replace_input(tx: &Transaction<'_>, id: Uuid, now: i64, explicit: bool) -> Re
     Ok(())
 }
 
+// A task's wall-clock interval may include silence or gaps. Use the same
+// clipped physical spans for planning and for retiring obsolete failures.
+fn input_spans(db: &Connection, id: &str, a: i64, b: i64) -> Result<Vec<(i64, i64)>, String> {
+    Ok(
+        match input(db, Uuid::parse_str(id).map_err(|e| e.to_string())?)? {
+            Some(spec) => spec
+                .parts
+                .iter()
+                .map(|p| (p.start.max(a), p.end.min(b)))
+                .filter(|(a, b)| b > a)
+                .collect(),
+            None => vec![(a, b)],
+        },
+    )
+}
+
+fn covers(spans: &[(i64, i64)], mut from: i64, to: i64) -> bool {
+    for &(start, end) in spans {
+        if start > from {
+            break;
+        }
+        from = from.max(end);
+        if from >= to {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn covered_failures(
+    db: &Connection,
+    kind: &str,
+    id: &str,
+    version: &str,
+) -> Result<std::collections::HashSet<String>, String> {
+    failures_covered_by(db, kind, id, version, false)
+}
+
+fn failures_covered_by(
+    db: &Connection,
+    kind: &str,
+    id: &str,
+    version: &str,
+    include_retained_audio: bool,
+) -> Result<std::collections::HashSet<String>, String> {
+    let mut stmt = db
+        .prepare(
+            "SELECT id,source,started_ms,ended_ms,state FROM transcript_tasks
+        WHERE target_kind=?1 AND target_id=?2 AND target_version=?3 AND provider='asr'
+          AND state IN ('failed','complete') ORDER BY state='failed' DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![kind, id, version], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut failed = Vec::new();
+    let mut complete = std::collections::HashMap::new();
+    for row in rows {
+        let (key, source, a, b, state) = row.map_err(|e| e.to_string())?;
+        if state == "failed" {
+            let parts = input_spans(db, &key, a, b)?;
+            if include_retained_audio {
+                // Audio on an already transcribed span cannot repair a missing tail.
+                let mut blocks = db
+                    .prepare(
+                        "SELECT started_ms,ended_ms FROM audio_blocks
+                    WHERE source=?1 AND media_path IS NOT NULL AND started_ms<?3 AND ended_ms>?2",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let spans = complete.entry(source.clone()).or_insert_with(Vec::new);
+                for block in blocks
+                    .query_map(params![source, a, b], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| e.to_string())?
+                {
+                    spans.push(block.map_err(|e| e.to_string())?);
+                }
+            }
+            failed.push((key, source, parts));
+        } else if failed.is_empty() {
+            break;
+        } else {
+            complete
+                .entry(source)
+                .or_insert_with(Vec::new)
+                .extend(input_spans(db, &key, a, b)?);
+        }
+    }
+    for spans in complete.values_mut() {
+        spans.sort_unstable();
+    }
+    Ok(failed
+        .into_iter()
+        .filter_map(|(key, source, parts)| {
+            let spans = complete.get(&source)?;
+            (!parts.is_empty() && parts.iter().all(|&(a, b)| covers(spans, a, b))).then_some(key)
+        })
+        .collect())
+}
+
 pub(super) enum CoverageRepair {
     Retry(Uuid),
-    ReplaceEdge(Uuid, Option<(i64, i64)>),
+    Replace(Uuid, Option<(i64, i64)>),
 }
 
 pub(super) fn recoverable_coverage(
@@ -180,13 +293,19 @@ pub(super) fn recoverable_coverage(
     id: &str,
     version: &str,
 ) -> Result<Vec<CoverageRepair>, String> {
-    let mut stmt = db.prepare(
+    let mut stmt = db.prepare(&format!(
         "WITH children AS (
-           SELECT t.id,t.state,t.source,t.started_ms,t.ended_ms,count(p.id) AS segment_count,
+           SELECT t.id,t.state,t.source,t.started_ms,t.ended_ms,t.submit_attempts,t.error_code,
+              count(p.id) AS segment_count,
+              max(trim(p.text,{TEXT_WHITESPACE})!='' OR trim({PRECISE_BODY},{TEXT_WHITESPACE})!='') AS physical_text,
+              max(trim({PRECISE_BODY},{TEXT_WHITESPACE})!='')
+                  FILTER(WHERE p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms) AS has_text,
               min(p.started_ms) FILTER(WHERE p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms) AS first_text,
               max(p.ended_ms) FILTER(WHERE p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms) AS last_text,
-              max(p.started_ms<t.started_ms AND p.ended_ms>t.started_ms) AS left_clip,
-              max(p.ended_ms>t.ended_ms AND p.started_ms<t.ended_ms) AS right_clip
+              max(trim({PRECISE_BODY},{TEXT_WHITESPACE})!='')
+                  FILTER(WHERE p.started_ms<t.started_ms AND p.ended_ms>t.started_ms) AS left_clip,
+              max(trim({PRECISE_BODY},{TEXT_WHITESPACE})!='')
+                  FILTER(WHERE p.ended_ms>t.ended_ms AND p.started_ms<t.ended_ms) AS right_clip
            FROM transcript_tasks t LEFT JOIN precise_segments p ON p.task_id=t.id
            WHERE t.target_kind=?1 AND t.target_id=?2 AND t.target_version=?3
              AND t.state IN ('failed','complete')
@@ -197,16 +316,30 @@ pub(super) fn recoverable_coverage(
              CASE WHEN right_clip THEN last_text ELSE ended_ms END AS keep_to
            FROM children
          )
-         SELECT r.id,r.state='complete' AND r.clipped,r.keep_from,r.keep_to FROM repairs r
-         WHERE (r.state='failed' OR r.segment_count=0 OR (?1='event' AND r.clipped
+         SELECT r.id,r.state='complete' AND r.clipped,r.keep_from,r.keep_to,
+            r.state='failed',r.submit_attempts,r.error_code,
+            EXISTS(SELECT 1 FROM audio_blocks b WHERE b.media_path IS NOT NULL AND b.source=r.source
+              AND b.started_ms<r.ended_ms AND b.ended_ms>r.started_ms
+              AND (NOT r.clipped OR r.first_text IS NULL OR b.started_ms<r.keep_from OR b.ended_ms>r.keep_to)),
+            (r.state='complete' AND r.segment_count>0 AND NOT r.physical_text)
+              OR (?1='event' AND (original.target_kind!='event' OR original.target_id!=?2
+                    OR original.started_ms<r.started_ms OR original.ended_ms>r.ended_ms))
+         FROM repairs r JOIN cloud_tasks original ON original.id=r.id
+         -- A completed empty window already covers its audio. Offer to retry it
+         -- only when the current scope has no visible transcript at all.
+         -- Prefer reusing an empty task over replacing a physical result.
+         WHERE (r.state='failed' OR ((r.segment_count=0 OR (NOT r.physical_text AND NOT EXISTS(
+           SELECT 1 FROM children c JOIN audio_blocks b ON b.source=c.source AND b.media_path IS NOT NULL
+             AND b.started_ms<c.ended_ms AND b.ended_ms>c.started_ms
+             WHERE c.state='complete' AND c.segment_count=0)))
+           AND NOT EXISTS(
+           SELECT 1 FROM children WHERE state='complete' AND has_text
+         )) OR (?1='event' AND r.clipped
            AND (r.first_text IS NULL OR NOT EXISTS(SELECT 1 FROM precise_segments p WHERE p.task_id=r.id
              AND p.started_ms<r.keep_to AND p.ended_ms>r.keep_from
              AND (p.started_ms<r.keep_from OR p.ended_ms>r.keep_to)))))
-         AND EXISTS(SELECT 1 FROM audio_blocks b WHERE b.media_path IS NOT NULL AND b.source=r.source
-           AND b.started_ms<r.ended_ms AND b.ended_ms>r.started_ms
-           AND (NOT r.clipped OR r.first_text IS NULL OR b.started_ms<r.keep_from OR b.ended_ms>r.keep_to))
-         ORDER BY r.id",
-    ).map_err(|error| error.to_string())?;
+         ORDER BY r.id"
+    )).map_err(|error| error.to_string())?;
     let rows = stmt
         .query_map(params![kind, id, version], |row| {
             Ok((
@@ -214,22 +347,58 @@ pub(super) fn recoverable_coverage(
                 row.get::<_, bool>(1)?,
                 row.get::<_, Option<i64>>(2)?
                     .zip(row.get::<_, Option<i64>>(3)?),
+                row.get::<_, bool>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, bool>(7)?,
+                row.get::<_, bool>(8)?,
             ))
         })
         .map_err(|error| error.to_string())?;
-    rows.map(|row| {
-        let (id, clipped, keep) = row.map_err(|error| error.to_string())?;
-        let id = Uuid::parse_str(&id).map_err(|error| error.to_string())?;
-        Ok(if clipped {
-            CoverageRepair::ReplaceEdge(id, keep)
+    let mut repairs = Vec::new();
+    let mut covered = None;
+    let mut repairable = None;
+    for row in rows {
+        let (key, clipped, keep, failed, attempts, error, retained, replace_input) =
+            row.map_err(|error| error.to_string())?;
+        let query_original = failed && can_query_original(attempts, error.as_deref());
+        if failed {
+            if covered.is_none() {
+                covered = Some(covered_failures(db, kind, id, version)?);
+            }
+            if covered.as_ref().is_some_and(|set| set.contains(&key)) {
+                continue;
+            }
+            if !query_original {
+                if repairable.is_none() {
+                    repairable = Some(failures_covered_by(db, kind, id, version, true)?);
+                }
+                if !repairable.as_ref().is_some_and(|set| set.contains(&key)) {
+                    // Retrying a different track cannot make this workflow ready.
+                    return Ok(Vec::new());
+                }
+            }
+        } else if !retained {
+            continue;
+        }
+        let task = Uuid::parse_str(&key).map_err(|error| error.to_string())?;
+        // Requerying needs no audio. A fresh upload must stay within this
+        // projection and cannot reset a shared owner's request or sentences.
+        repairs.push(if clipped {
+            CoverageRepair::Replace(task, keep)
+        } else if !query_original
+            && (replace_input
+                || (kind == "event" && failed && error.as_deref().is_some_and(rejected_result)))
+        {
+            CoverageRepair::Replace(task, None)
         } else {
-            CoverageRepair::Retry(id)
-        })
-    })
-    .collect()
+            CoverageRepair::Retry(task)
+        });
+    }
+    Ok(repairs)
 }
 
-pub(super) fn replace_clipped_coverage(
+pub(super) fn replace_event_coverage(
     tx: &Transaction<'_>,
     event_id: &str,
     (start, end, mask): (i64, i64, i64),
@@ -299,11 +468,13 @@ pub(super) fn usable_precise_text(
     (start, end, mask): (i64, i64, i64),
 ) -> Result<bool, String> {
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM precise_segments p JOIN transcript_tasks t
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM precise_segments p JOIN transcript_tasks t
            ON t.id=p.task_id AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
          WHERE t.target_kind=?1 AND t.target_id=?2 AND t.target_version=?3 AND t.state='complete'
-           AND p.started_ms>=?4 AND p.ended_ms<=?5 AND trim(p.text)!=''
-           AND ((p.source='microphone' AND ?6&1!=0) OR (p.source='system' AND ?6&2!=0)))",
+           AND p.started_ms>=?4 AND p.ended_ms<=?5 AND trim({PRECISE_BODY},{TEXT_WHITESPACE})!=''
+           AND ((p.source='microphone' AND ?6&1!=0) OR (p.source='system' AND ?6&2!=0)))"
+        ),
         params![kind, id, version, start, end, mask],
         |row| row.get(0),
     )
@@ -422,7 +593,9 @@ pub fn refresh(db: &mut Connection, now: i64) -> Result<(), String> {
         AND (NOT EXISTS(SELECT 1 FROM event_workflow w WHERE w.event_id=e.id AND
         (w.auto_asr=0 OR coalesce(w.decided_version,'')<>printf('%d:%d:%d',e.source_mask,e.started_ms,e.ended_ms)))
         OR EXISTS(SELECT 1 FROM event_asr_refs r JOIN cloud_tasks t ON t.id=r.task_id
-           WHERE r.event_id=e.id AND t.manual=1 AND t.state!='superseded'))
+           WHERE r.event_id=e.id AND t.manual=1 AND t.state!='superseded'
+             AND t.target_kind='event' AND t.target_id=e.id
+             AND t.target_version=printf('%d:%d:%d',e.source_mask,e.started_ms,e.ended_ms)))
         AND (e.completed_ms IS NOT NULL OR e.ended_ms<=?1 OR EXISTS(SELECT 1 FROM named_events n WHERE n.deleted_ms IS NULL AND n.started_ms>=e.ended_ms AND n.started_ms<=?2 AND n.source_mask&e.source_mask=e.source_mask)) ORDER BY (?3 IS NOT NULL AND e.ended_ms>=?3) DESC,e.ended_ms").map_err(|e|e.to_string())?;
         stmt.query_map(params![now - SETTLE_MS, now, cutover], |r| {
             Ok((
@@ -453,6 +626,76 @@ pub fn refresh(db: &mut Connection, now: i64) -> Result<(), String> {
     tx.commit().map_err(|e| e.to_string())
 }
 
+fn planned_spans(
+    db: &Connection,
+    kind: &str,
+    target: &str,
+    version: &str,
+    source: &str,
+) -> Result<Vec<(i64, i64)>, String> {
+    let mut covered = Vec::new();
+    let mut stmt=db.prepare("SELECT t.id,t.started_ms,t.ended_ms FROM transcript_tasks t WHERE provider='asr' AND target_kind=?1 AND target_id=?2 AND target_version=?3
+           AND source=?4 AND state!='superseded' ORDER BY started_ms").map_err(|e|e.to_string())?;
+    for row in stmt
+        .query_map(params![kind, target, version, source], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?
+    {
+        let (id, a, b) = row.map_err(|e| e.to_string())?;
+        covered.extend(input_spans(db, &id, a, b)?);
+    }
+    covered.sort_unstable();
+
+    Ok(covered)
+}
+
+// An inherited range may be shorter than the new event. It grants read
+// access to its text, never permission to submit the remainder.
+pub(super) fn has_unplanned_audio(
+    db: &Connection,
+    id: &str,
+    version: &str,
+) -> Result<bool, String> {
+    let mut stmt=db.prepare("SELECT b.source,max(e.started_ms,b.started_ms),min(e.ended_ms,b.ended_ms)
+        FROM named_events e JOIN audio_blocks b INDEXED BY audio_blocks_source_end
+          ON b.started_ms<e.ended_ms AND b.ended_ms>e.started_ms
+        WHERE e.id=?1 AND b.media_path IS NOT NULL AND b.source IN (
+          CASE WHEN e.source_mask&1!=0 THEN 'microphone' END, CASE WHEN e.source_mask&2!=0 THEN 'system' END)
+        ORDER BY b.source,b.started_ms").map_err(|e|e.to_string())?;
+    let blocks = stmt
+        .query_map([id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut current = String::new();
+    let mut spans = Vec::new();
+    let mut index = 0;
+    for block in blocks {
+        let (source, a, b) = block.map_err(|e| e.to_string())?;
+        if source != current {
+            spans = planned_spans(db, "event", id, version, &source)?;
+            current = source;
+            index = 0;
+        }
+        while index < spans.len() && spans[index].1 <= a {
+            index += 1;
+        }
+        if !covers(&spans[index..], a, b) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn plan(
     tx: &Transaction<'_>,
     kind: &str,
@@ -470,33 +713,7 @@ fn plan(
         if source_bit(source) & mask == 0 {
             continue;
         }
-        let mut covered = Vec::new();
-        let mut stmt=tx.prepare("SELECT t.id,t.started_ms,t.ended_ms FROM transcript_tasks t WHERE provider='asr' AND target_kind=?1 AND target_id=?2 AND target_version=?3
-           AND source=?4 AND state!='superseded' ORDER BY started_ms").map_err(|e|e.to_string())?;
-        for row in stmt
-            .query_map(params![kind, target, version, source], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?
-        {
-            let (id, a, b) = row.map_err(|e| e.to_string())?;
-            if let Some(input) = input(tx, Uuid::parse_str(&id).map_err(|e| e.to_string())?)? {
-                covered.extend(
-                    input
-                        .parts
-                        .iter()
-                        .map(|p| (p.start.max(a), p.end.min(b)))
-                        .filter(|(a, b)| b > a),
-                );
-            } else {
-                covered.push((a, b));
-            }
-        }
-        covered.sort_unstable();
+        let covered = planned_spans(tx, kind, target, version, source)?;
         let mut covered = covered.into_iter().peekable();
         let mut stmt=tx.prepare("SELECT id,started_ms,ended_ms,frames,media_path FROM audio_blocks WHERE source=?1 AND media_path IS NOT NULL AND started_ms<?3 AND ended_ms>?2 ORDER BY started_ms,id").map_err(|e|e.to_string())?;
         let blocks = stmt
@@ -790,23 +1007,11 @@ pub fn upload_allowed(
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    let covered = |mut from: i64, to: i64| {
-        for &(start, end) in &spans {
-            if start > from {
-                break;
-            }
-            from = from.max(end);
-            if from >= to {
-                return true;
-            }
-        }
-        false
-    };
     Ok(match input {
         Some(input) => {
-            !input.parts.is_empty() && input.parts.iter().all(|p| covered(p.start, p.end))
+            !input.parts.is_empty() && input.parts.iter().all(|p| covers(&spans, p.start, p.end))
         }
-        None => covered(task.start, task.end),
+        None => covers(&spans, task.start, task.end),
     })
 }
 
@@ -1045,12 +1250,35 @@ pub fn map(
 
 /// Only obsolete ownership is cancelled. A cropped completed input is retained
 /// so restoring its boundary can reuse it without another paid request.
-pub fn cancel_orphans(tx: &Transaction<'_>, now: i64) -> Result<(), String> {
-    tx.execute("UPDATE cloud_tasks SET state='superseded',updated_ms=?1 WHERE provider='asr' AND target_kind='event'
+const ORPHAN: &str = "provider='asr' AND target_kind='event'
       AND state IN('pending','processing','submitted','failed') AND EXISTS(SELECT 1 FROM event_asr_state WHERE event_id=cloud_tasks.target_id)
       AND NOT EXISTS(SELECT 1 FROM event_asr_refs r JOIN named_events e ON e.id=r.event_id WHERE r.task_id=cloud_tasks.id
         AND e.deleted_ms IS NULL AND r.started_ms<e.ended_ms AND r.ended_ms>e.started_ms
-        AND ((cloud_tasks.source='microphone' AND e.source_mask&1!=0) OR(cloud_tasks.source='system' AND e.source_mask&2!=0)))",[now]).map_err(|e|e.to_string())?;
+        AND ((cloud_tasks.source='microphone' AND e.source_mask&1!=0) OR(cloud_tasks.source='system' AND e.source_mask&2!=0)))";
+
+pub fn cancel_orphans(tx: &Transaction<'_>, now: i64) -> Result<(), String> {
+    tx.execute(
+        &format!("UPDATE cloud_tasks SET state='superseded',updated_ms=?1 WHERE {ORPHAN}"),
+        [now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(super) fn cancel_orphans_for_event(
+    tx: &Transaction<'_>,
+    event: &str,
+    now: i64,
+) -> Result<(), String> {
+    // Start with this event's references, including inherited inputs, rather
+    // than walking every historical recognition task on an interactive delete.
+    tx.execute(
+        &format!("UPDATE cloud_tasks SET state='superseded',updated_ms=?1 WHERE id IN (
+            SELECT id FROM event_asr_refs a CROSS JOIN cloud_tasks ON cloud_tasks.id=a.task_id
+             WHERE a.event_id=?2 AND {ORPHAN})"),
+        params![now, event],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 

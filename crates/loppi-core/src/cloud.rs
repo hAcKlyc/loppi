@@ -1,7 +1,10 @@
 //! Supplier adapters. Network calls run outside the Store lock. No request or
 //! response body, credential, or transcript is written to diagnostic logs.
+mod grain;
 use crate::usage::Meter;
 use base64::Engine;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use grain::turns::probe;
 use loppi_protocol::CloudProvider;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -181,7 +184,9 @@ impl ChatHttp {
             .runtime
             .block_on(async {
                 if let Some((meter, model, id, flight)) = admission {
-                    let permit = meter.admit(model, None, None)?;
+                    let previous = std::mem::take(id);
+                    let permit = meter
+                        .admit_llm(model, (!previous.is_empty()).then_some(previous.as_str()))?;
                     let (usage, active) = permit.start();
                     *id = usage;
                     *flight = Some(active);
@@ -344,43 +349,56 @@ fn json_response(response: Result<ureq::Response, ureq::Error>) -> Result<Value,
 // Streaming lets thinking responses make observable progress without discarding
 // a paid request at the old 60s boundary. The request still has an absolute
 // deadline, an idle-read timeout, and a bounded total response. Reasoning is
-// consumed but never retained, published or logged.
+// replayed only within an active tool conversation, never published or logged.
 fn streamed_chat(
     response: impl Read,
     deadline: Instant,
     mut on_content: Option<&mut dyn FnMut(&str)>,
     observed_usage: &mut Value,
+    keep_reasoning: bool,
 ) -> Result<Value, Failure> {
-    let mut reader = BufReader::new(response.take(8_000_001));
+    // A short token can arrive in its own SSE envelope, including model,
+    // timestamp and request ID. Bound transport separately from saved text.
+    const PAYLOAD_LIMIT: usize = 8_000_000;
+    const WIRE_LIMIT: usize = 4 * PAYLOAD_LIMIT;
+    let mut reader = BufReader::new(response.take(WIRE_LIMIT as u64 + 1));
     let mut bytes = 0;
     let mut line = String::new();
     let mut data = String::new();
     let mut content = String::new();
+    let mut reasoning = String::new();
     let mut finish = Value::Null;
+    let mut tool = grain::ToolDelta::default();
     loop {
         line.clear();
-        let count = reader.read_line(&mut line).map_err(|e| {
-            let mut failure = Failure::from(
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) {
-                    timeout_code(deadline).to_owned()
-                } else {
-                    "provider_read_failed".to_owned()
-                },
-            );
-            failure.context.cause = Some("response_body".into());
-            failure
-        })?;
+        let count = reader
+            .by_ref()
+            .take(PAYLOAD_LIMIT as u64 + 1)
+            .read_line(&mut line)
+            .map_err(|e| {
+                let mut failure = Failure::from(
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) {
+                        timeout_code(deadline).to_owned()
+                    } else {
+                        "provider_read_failed".to_owned()
+                    },
+                );
+                failure.context.cause = Some("response_body".into());
+                failure
+            })?;
         bytes += count;
-        if bytes > 8_000_000 {
+        if count > PAYLOAD_LIMIT || bytes > WIRE_LIMIT {
             return Err("provider_response_too_large".to_owned().into());
         }
         if count == 0 {
             return Err("provider_incomplete_output".to_owned().into());
         }
         if line.trim().is_empty() {
+            // SSE appends LF for every data line, then drops the final LF.
+            data.pop();
             if data.is_empty() {
                 continue;
             }
@@ -388,16 +406,32 @@ fn streamed_chat(
                 if finish.is_null() {
                     return Err("provider_incomplete_output".to_owned().into());
                 }
+                let mut message = json!({"content":content,"tool_calls":tool.finish()});
+                if keep_reasoning && finish == "tool_calls" {
+                    message["reasoning_content"] = Value::String(reasoning);
+                }
                 return Ok(
-                    json!({"choices":[{"message":{"content":content},"finish_reason":finish}],"usage":std::mem::take(observed_usage)}),
+                    json!({"choices":[{"message":message,"finish_reason":finish}],"usage":std::mem::take(observed_usage)}),
                 );
             }
             let chunk: Value =
                 serde_json::from_str(&data).map_err(|_| "provider_invalid_json".to_owned())?;
-            if let Some(delta) = chunk
+            tool.push(&chunk);
+            if keep_reasoning {
+                if let Some(part) = chunk
+                    .pointer("/choices/0/delta/reasoning_content")
+                    .and_then(Value::as_str)
+                {
+                    reasoning.push_str(part);
+                }
+            }
+            let delta = chunk
                 .pointer("/choices/0/delta/content")
-                .and_then(Value::as_str)
-            {
+                .and_then(Value::as_str);
+            if content.len() + tool.payload_bytes() + delta.map_or(0, str::len) > PAYLOAD_LIMIT {
+                return Err("provider_response_too_large".to_owned().into());
+            }
+            if let Some(delta) = delta {
                 content.push_str(delta);
                 if let Some(update) = on_content.as_mut() {
                     update(&content);
@@ -418,10 +452,15 @@ fn streamed_chat(
             }
             data.clear();
         } else if let Some(value) = line.strip_prefix("data:") {
-            if !data.is_empty() {
-                data.push('\n');
+            let value = value
+                .strip_prefix(' ')
+                .unwrap_or(value)
+                .trim_end_matches(['\r', '\n']);
+            if data.len() + value.len() > PAYLOAD_LIMIT {
+                return Err("provider_response_too_large".to_owned().into());
             }
-            data.push_str(value.trim_start().trim_end_matches(['\r', '\n']));
+            data.push_str(value);
+            data.push('\n');
         }
     }
 }
@@ -457,6 +496,7 @@ Example output:
 
 pub fn verify_llm(key: &str, model: &str, meter: &dyn Meter) -> Result<(), String> {
     let result = chat(
+        scene("verification")?,
         key,
         model,
         VERIFY_SYSTEM,
@@ -472,6 +512,7 @@ pub fn verify_llm(key: &str, model: &str, meter: &dyn Meter) -> Result<(), Strin
 }
 
 pub fn chat(
+    scene: grain::Scene<'_>,
     key: &str,
     model: &str,
     system: &str,
@@ -479,15 +520,16 @@ pub fn chat(
     deadline: Instant,
     meter: &dyn Meter,
 ) -> Result<Value, Failure> {
-    chat_content(
+    run_query(
+        scene,
         key,
         model,
         system,
-        json!(user),
+        user,
         deadline,
         meter,
-        true,
         DEEPSEEK_URL,
+        None,
     )
 }
 
@@ -498,15 +540,16 @@ pub fn describe_image(
     deadline: Instant,
     meter: &dyn Meter,
 ) -> Result<Value, Failure> {
-    chat_content(
+    run_query(
+        scene("screenshot")?,
         key,
         model,
         crate::moments::IMAGE_SYSTEM,
-        image_content(png_base64),
+        png_base64,
         deadline,
         meter,
-        false,
         DEEPSEEK_URL,
+        None,
     )
 }
 
@@ -519,28 +562,134 @@ pub fn chat_markdown(
     meter: &dyn Meter,
     on_content: &mut dyn FnMut(&str),
 ) -> Result<String, Failure> {
-    let (id, response) = chat_response(
+    match run_query(
+        scene("workflow")?,
         key,
         model,
         system,
-        json!(user),
+        user,
         deadline,
         meter,
-        true,
         DEEPSEEK_URL,
         Some(on_content),
-    )?;
-    observe_usage(meter, meter.llm_response(&id, &response));
-    Ok(complete_chat_content(&response)?.to_owned())
+    )? {
+        Value::String(text) if !text.trim().is_empty() => Ok(text),
+        _ => Err("provider_missing_content".to_owned().into()),
+    }
 }
 
 fn image_content(png_base64: &str) -> Value {
     json!([
-        {"type":"text","text":"请输出这张截图的摘要和完整 Markdown 文字转录。"},
+        {"type":"text","text":"转录这张截图。"},
         {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{png_base64}"),"detail":"original"}}
     ])
 }
 
+// Request budgets belong to the business entry points. None leaves stopping
+// entirely to Grain (normal text completion or a terminating tool).
+pub(crate) fn scene(kind: &str) -> Result<grain::Scene<'_>, Failure> {
+    let (max_turns, submit) = match kind {
+        "candidate" | "reorganization" => (Some(1), Some(grain::submit_tool(kind)?)),
+        "event" | "screenshot" => (Some(1), Some(grain::submit_tool(kind)?)),
+        "workflow" | "verification" => (Some(1), None),
+        _ => return Err("invalid_fit_input".to_owned().into()),
+    };
+    Ok(grain::Scene {
+        kind,
+        max_turns,
+        queries: vec![],
+        submit,
+    })
+}
+
+fn run_query(
+    scene: grain::Scene<'_>,
+    key: &str,
+    model: &str,
+    system: &str,
+    user: &str,
+    deadline: Instant,
+    meter: &dyn Meter,
+    endpoint: &str,
+    mut on_content: Option<&mut dyn FnMut(&str)>,
+) -> Result<Value, Failure> {
+    if model != "deepseek-flash" {
+        return Err("model_unsupported".to_owned().into());
+    }
+    let has_queries = !scene.queries.is_empty();
+    let mut usage_id = String::new();
+    grain::run(scene, model, system, user, |mut body| {
+        let thinking = body["thinking"]["type"] == "enabled";
+        if thinking {
+            body["reasoning_effort"] = json!("low");
+            // Explicit paid replay may compare reasoning effort without changing
+            // production requests or reading a credential outside Core.
+            #[cfg(test)]
+            if std::env::var("LOPPI_REAL_UNDERSTANDING_ALLOW").as_deref() == Ok("1") {
+                if let Ok(effort) = std::env::var("LOPPI_REAL_UNDERSTANDING_EFFORT") {
+                    assert!(matches!(effort.as_str(), "low" | "high"));
+                    body["reasoning_effort"] = json!(effort);
+                }
+            }
+        }
+        remaining(deadline)?;
+        let mut flight = None;
+        if offline_test() && endpoint == DEEPSEEK_URL {
+            return Err("test_offline".to_owned().into());
+        }
+        let headers_started = Instant::now();
+        let response = chat_http().and_then(|client| {
+            client.send(
+                endpoint,
+                key,
+                body.to_string(),
+                deadline,
+                Some((meter, model, &mut usage_id, &mut flight)),
+            )
+        });
+        let headers_ms = headers_started.elapsed().as_millis() as u64;
+        let body_started = Instant::now();
+        let response = metered_result(
+            meter,
+            &usage_id,
+            response
+                .map_err(|mut error| {
+                    error.context.cause = Some("response_headers".into());
+                    error.context.headers_ms = Some(headers_ms);
+                    error
+                })
+                .and_then(|response| {
+                    let mut usage = Value::Null;
+                    let preview = on_content
+                        .as_mut()
+                        .map(|f| &mut **f as &mut dyn FnMut(&str));
+                    let result = streamed_chat(
+                        response,
+                        deadline,
+                        preview,
+                        &mut usage,
+                        thinking && has_queries,
+                    );
+                    if result.is_err() && !usage.is_null() {
+                        observe_usage(
+                            meter,
+                            meter.llm_response(&usage_id, &json!({"usage":usage})),
+                        );
+                    }
+                    result.map_err(|mut error| {
+                        error.context.headers_ms = Some(headers_ms);
+                        error.context.body_ms = Some(body_started.elapsed().as_millis() as u64);
+                        error
+                    })
+                }),
+        )?;
+        observe_usage(meter, meter.llm_response(&usage_id, &response));
+        Ok(response)
+    })
+}
+
+// Local HTTP fixtures exercise the same Grain adapter as production.
+#[cfg(test)]
 pub(crate) fn chat_content(
     key: &str,
     model: &str,
@@ -548,97 +697,20 @@ pub(crate) fn chat_content(
     user: Value,
     deadline: Instant,
     meter: &dyn Meter,
-    thinking: bool,
+    kind: &str,
     endpoint: &str,
 ) -> Result<Value, Failure> {
-    let (id, response) = chat_response(
-        key, model, system, user, deadline, meter, thinking, endpoint, None,
-    )?;
-    parse_metered_chat_content(meter, &id, &response)
-}
-
-fn chat_response(
-    key: &str,
-    model: &str,
-    system: &str,
-    user: Value,
-    deadline: Instant,
-    meter: &dyn Meter,
-    thinking: bool,
-    endpoint: &str,
-    on_content: Option<&mut dyn FnMut(&str)>,
-) -> Result<(String, Value), Failure> {
-    let mut body = json!({
-        "model": model,
-        "thinking": {"type": if thinking { "enabled" } else { "disabled" }},
-        "stream": true,
-        "stream_options": {"include_usage":true},
-        "messages": [
-            {"role":"system","content":system},
-            {"role":"user","content":user}
-        ]
-    });
-    if on_content.is_none() {
-        body["response_format"] = json!({"type":"json_object"});
-    }
-    // Window fitting must reconcile old facts with corrections in one call.
-    // Low effort enables that reasoning without changing screenshot requests.
-    if thinking {
-        body["reasoning_effort"] = json!("low");
-        // Explicit paid replay may compare reasoning effort without changing
-        // production requests or reading a credential outside Core.
-        #[cfg(test)]
-        if std::env::var("LOPPI_REAL_UNDERSTANDING_ALLOW").as_deref() == Ok("1") {
-            if let Ok(effort) = std::env::var("LOPPI_REAL_UNDERSTANDING_EFFORT") {
-                assert!(matches!(effort.as_str(), "low" | "high"));
-                body["reasoning_effort"] = json!(effort);
-            }
-        }
-    }
-    remaining(deadline)?;
-    let mut usage_id = String::new();
-    let mut flight = None;
-    if offline_test() && endpoint == DEEPSEEK_URL {
-        return Err("test_offline".to_owned().into());
-    }
-    let headers_started = Instant::now();
-    let response = chat_http().and_then(|client| {
-        client.send(
-            endpoint,
-            key,
-            body.to_string(),
-            deadline,
-            Some((meter, model, &mut usage_id, &mut flight)),
-        )
-    });
-    let headers_ms = headers_started.elapsed().as_millis() as u64;
-    let body_started = Instant::now();
-    let response = metered_result(
+    run_query(
+        scene(kind)?,
+        key,
+        model,
+        system,
+        user.as_str().unwrap_or_default(),
+        deadline,
         meter,
-        &usage_id,
-        response
-            .map_err(|mut error| {
-                error.context.cause = Some("response_headers".into());
-                error.context.headers_ms = Some(headers_ms);
-                error
-            })
-            .and_then(|response| {
-                let mut usage = Value::Null;
-                let result = streamed_chat(response, deadline, on_content, &mut usage);
-                if result.is_err() && !usage.is_null() {
-                    observe_usage(
-                        meter,
-                        meter.llm_response(&usage_id, &json!({"usage":usage})),
-                    );
-                }
-                result.map_err(|mut error| {
-                    error.context.headers_ms = Some(headers_ms);
-                    error.context.body_ms = Some(body_started.elapsed().as_millis() as u64);
-                    error
-                })
-            }),
-    )?;
-    Ok((usage_id, response))
+        endpoint,
+        None,
+    )
 }
 
 fn observe_usage(meter: &dyn Meter, result: Result<(), String>) {
@@ -649,6 +721,7 @@ fn observe_usage(meter: &dyn Meter, result: Result<(), String>) {
     }
 }
 
+#[cfg(test)]
 fn parse_metered_chat_content(
     meter: &dyn Meter,
     id: &str,
@@ -688,8 +761,16 @@ fn complete_chat_content(response: &Value) -> Result<&str, Failure> {
         .ok_or_else(|| "provider_missing_content".to_owned().into())
 }
 
+#[cfg(test)]
 pub(crate) fn parse_chat_content(response: &Value) -> Result<Value, Failure> {
     let content = complete_chat_content(response)?;
+    decode_json(content, loppi_protocol::OutputFinishReason::Stop)
+}
+
+fn decode_json(
+    content: &str,
+    reason: loppi_protocol::OutputFinishReason,
+) -> Result<Value, Failure> {
     serde_json::from_str::<UniqueJson>(content)
         .map(|value| value.0)
         .map_err(|error| {
@@ -704,7 +785,7 @@ pub(crate) fn parse_chat_content(response: &Value) -> Result<Value, Failure> {
                 code: code.into(),
                 retry_after_ms: None,
                 context: loppi_protocol::LogContext {
-                    finish_reason: Some(loppi_protocol::OutputFinishReason::Stop),
+                    finish_reason: Some(reason),
                     json_line: Some(error.line()),
                     json_column: Some(error.column()),
                     output_bytes: Some(content.len()),
@@ -1262,13 +1343,17 @@ mod tests {
                         .unwrap()
                         .starts_with("data:image/png;base64,")
                 );
-                assert_eq!(request["response_format"]["type"], "json_object");
+                assert!(request.get("response_format").is_none());
+                assert_eq!(
+                    request["tool_choice"]["function"]["name"],
+                    "submit_screenshot"
+                );
                 assert_eq!(request["thinking"]["type"], "disabled");
                 assert!(request.get("reasoning_effort").is_none());
                 assert_eq!(request["stream"], true);
                 let response = format!(
                     "data: {}\n\ndata: {}\n\ndata: {}\n\n{}",
-                    json!({"choices":[{"finish_reason":"stop","delta":{"content":json!({"summary":"测试图摘要","transcript":"# Hello\n\n完整转录"}).to_string()}}]}),
+                    json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{"index":0,"id":"call1","type":"function","function":{"name":"submit_screenshot","arguments":json!({"summary":"测试图摘要","transcript":"# Hello\n\n完整转录"}).to_string()}}]}}]}),
                     json!({"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":10}}),
                     json!({"choices":[],"usage":{"prompt_tokens":100_000_001}}),
                     if completes { "data: [DONE]\n\n" } else { "" },
@@ -1351,10 +1436,10 @@ mod tests {
             "fake-test-key",
             &task.model_id,
             moments::IMAGE_SYSTEM,
-            image_content(&png),
+            json!(png),
             Instant::now() + Duration::from_secs(5),
             &meter,
-            false,
+            "screenshot",
             &endpoint,
         )
         .unwrap();
@@ -1368,10 +1453,10 @@ mod tests {
             "fake-test-key",
             &task.model_id,
             moments::IMAGE_SYSTEM,
-            image_content(&png),
+            json!(png),
             Instant::now() + Duration::from_secs(5),
             &meter,
-            false,
+            "screenshot",
             &endpoint,
         )
         .unwrap_err();
@@ -1446,7 +1531,7 @@ mod tests {
                 Value::Null,
                 Instant::now() + Duration::from_secs(5),
                 &meter,
-                false,
+                "verification",
                 &endpoint,
             )
             .unwrap_err()
@@ -1522,6 +1607,54 @@ mod tests {
     }
 
     #[test]
+    fn stream_limits_separate_sse_overhead_from_content_and_tool_arguments() {
+        let read = |stream: &str| {
+            streamed_chat(
+                stream.as_bytes(),
+                Instant::now() + Duration::from_secs(15),
+                None,
+                &mut Value::Null,
+                false,
+            )
+        };
+        let mut stream = format!(": {}\n", "x".repeat(1000)).repeat(8000);
+        stream.push_str("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+        assert_eq!(
+            complete_chat_content(&read(&stream).unwrap()).unwrap(),
+            "ok"
+        );
+        let oversized_frame = format!(
+            "data:\ndata: {}{{\ndata: {}}}\n\n",
+            " ".repeat(3_999_999),
+            " ".repeat(3_999_998)
+        );
+        assert_eq!(
+            read(&oversized_frame).unwrap_err().code,
+            "provider_response_too_large"
+        );
+        let overhead = format!(": {}\n", "x".repeat(1000)).repeat(32_000);
+        assert_eq!(
+            read(&overhead).unwrap_err().code,
+            "provider_response_too_large"
+        );
+        let frame = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{
+                "content":"a".repeat(1000),
+                "tool_calls":[{"index":0,"function":{"arguments":"b".repeat(1000)}}]
+            }}]})
+        );
+        assert_eq!(
+            read(&frame.repeat(4001)).unwrap_err().code,
+            "provider_response_too_large"
+        );
+        assert_eq!(
+            read(&"x".repeat(8_000_001)).unwrap_err().code,
+            "provider_response_too_large"
+        );
+    }
+
+    #[test]
     fn streaming_discards_reasoning_requires_completion_and_preserves_usage() {
         let stream = format!(
             ": keep-alive\n\ndata: {}\n\ndata: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
@@ -1537,6 +1670,7 @@ mod tests {
             deadline,
             Some(&mut |body| prefixes.push(body.to_owned())),
             &mut Value::Null,
+            false,
         )
         .unwrap();
         assert_eq!(prefixes, ["{\"ok\":", "{\"ok\":true}"]);
@@ -1552,6 +1686,7 @@ mod tests {
                 deadline,
                 Some(&mut |body| prefixes.push(body.to_owned())),
                 &mut observed,
+                false,
             )
             .unwrap_err()
             .code,
@@ -1560,9 +1695,15 @@ mod tests {
         assert_eq!(prefixes, ["{\"ok\":", "{\"ok\":true}"]);
         assert_eq!(observed["prompt_tokens"], 20);
         assert_eq!(
-            streamed_chat(&b"data: [DONE]\n\n"[..], deadline, None, &mut Value::Null)
-                .unwrap_err()
-                .code,
+            streamed_chat(
+                &b"data: [DONE]\n\n"[..],
+                deadline,
+                None,
+                &mut Value::Null,
+                false
+            )
+            .unwrap_err()
+            .code,
             "provider_incomplete_output"
         );
     }
@@ -1628,6 +1769,7 @@ mod tests {
                         deadline,
                         Some(&mut |body| prefixes.push(body.to_owned())),
                         &mut Value::Null,
+                        false,
                     )
                 });
             match mode {

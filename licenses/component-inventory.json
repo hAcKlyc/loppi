@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "scope": "Locked third-party Cargo packages and production npm packages. The separately documented updater Cargo packages are covered in updater-third-party.txt. This is not a binary SBOM.",
-  "cargo_lock_sha256": "51739c05a69d018cf2535a0ed999ef035d2eee7f280d8a3aaea4bd116c936f2a",
+  "cargo_lock_sha256": "7ecd64b4c7d9bb07f20fce81da9dbd27cc95dbb4f211f7ff6c49e8f805e500e1",
   "npm_lock_sha256": "a9e8e358fdcf3f83c1ab3cf13d3503c230254cffea4a134828d46fb6f781fcdd",
   "packages": [
     {
@@ -252,6 +252,25 @@
       "license_file": null,
       "source": "https://static.crates.io/crates/anyhow/anyhow-1.0.104.crate",
       "archive_sha256": "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470",
+      "notices": [
+        {
+          "upstream_path": "LICENSE-APACHE",
+          "text_sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        },
+        {
+          "upstream_path": "LICENSE-MIT",
+          "text_sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ]
+    },
+    {
+      "ecosystem": "crates.io",
+      "name": "async-trait",
+      "version": "0.1.95",
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "source": "https://static.crates.io/crates/async-trait/async-trait-0.1.95.crate",
+      "archive_sha256": "1e479a42d1e9018dfd6bc42c7c719078ec5a9f697a53520cbdf076569af6fcf9",
       "notices": [
         {
           "upstream_path": "LICENSE-APACHE",
@@ -2366,6 +2385,25 @@
     },
     {
       "ecosystem": "crates.io",
+      "name": "futures",
+      "version": "0.3.34",
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "source": "https://static.crates.io/crates/futures/futures-0.3.34.crate",
+      "archive_sha256": "9a31d2a3fbaaeb2af2368bbdd904aa8e812d3c04a1ee10d3171f52d556e5d0a3",
+      "notices": [
+        {
+          "upstream_path": "LICENSE-APACHE",
+          "text_sha256": "275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427"
+        },
+        {
+          "upstream_path": "LICENSE-MIT",
+          "text_sha256": "6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd"
+        }
+      ]
+    },
+    {
+      "ecosystem": "crates.io",
       "name": "futures-channel",
       "version": "0.3.34",
       "license": "MIT OR Apache-2.0",
@@ -2823,6 +2861,21 @@
         {
           "upstream_path": "LICENSE",
           "text_sha256": "8cf56d10131ce201cf69ab74b111d3ebac1acca3833d7efb39ae357224b70edb"
+        }
+      ]
+    },
+    {
+      "ecosystem": "crates.io",
+      "name": "grain-agent-core",
+      "version": "0.0.1-beta3",
+      "license": "MIT",
+      "license_file": null,
+      "source": "https://static.crates.io/crates/grain-agent-core/grain-agent-core-0.0.1-beta3.crate",
+      "archive_sha256": "80465947e5a0ba181e7350855fa50f743fb1f4905b95d008dbc9d89ba0ed11ad",
+      "notices": [
+        {
+          "upstream_path": "MIT standard terms (declared in Cargo.toml, no standalone license file at 37e39aa198cdac7483c3527c0498ea6cf6987324)",
+          "text_sha256": "f9c4c77baa3828004ee54b8a4f2db2e88ed44a6237a493965bf551fac0fcb62d"
         }
       ]
     },
@@ -7483,6 +7536,21 @@
         {
           "upstream_path": "LICENSE",
           "text_sha256": "253cd04c6714889df2d32f3f64d669179a1c95c76ac43c40882c52eb06bc3552"
+        }
+      ]
+    },
+    {
+      "ecosystem": "crates.io",
+      "name": "tokio-macros",
+      "version": "2.7.2",
+      "license": "MIT",
+      "license_file": null,
+      "source": "https://static.crates.io/crates/tokio-macros/tokio-macros-2.7.2.crate",
+      "archive_sha256": "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e",
+      "notices": [
+        {
+          "upstream_path": "LICENSE",
+          "text_sha256": "0b83dc40cba89b9922bb84b0a9c7d2768ce37c1d7e138b7424fd4549915778c9"
         }
       ]
     },

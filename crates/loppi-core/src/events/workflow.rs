@@ -165,6 +165,25 @@ fn resolve_labels(config: &Config, ids: &[Uuid]) -> Result<Vec<Label>, String> {
         .collect()
 }
 
+fn output_labels(config: &Config, output: &Value) -> Option<Vec<Label>> {
+    serde_json::from_value::<Vec<Uuid>>(output["tag_ids"].clone())
+        .ok()
+        .and_then(|ids| resolve_labels(config, &ids).ok())
+}
+
+pub(super) fn has_valid_pending_labels(
+    db: &Connection,
+    id: &str,
+    input: &Value,
+    output: &Value,
+) -> Result<bool, String> {
+    let config = configuration(db)?.1;
+    Ok(!config.tags.is_empty() && input["classification"] == classification(&config)
+        && output_labels(&config,output).is_some()
+        && db.query_row("SELECT EXISTS(SELECT 1 FROM event_workflow WHERE event_id=?1 AND manual=0 AND tag_state='pending')",
+            [id],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())?)
+}
+
 pub fn observe(
     tx: &Transaction<'_>,
     id: &str,
@@ -181,9 +200,7 @@ pub fn observe(
     } else if config.tags.is_empty() {
         Some(resolve_labels(&config, &[OTHER_TAG])?)
     } else {
-        serde_json::from_value::<Vec<Uuid>>(output["tag_ids"].clone())
-            .ok()
-            .and_then(|ids| resolve_labels(&config, &ids).ok())
+        output_labels(&config, output)
     };
     let state = if labels.is_some() { "tagged" } else { "failed" };
     let document = labels.as_ref().map(encode).transpose()?;
@@ -396,12 +413,13 @@ fn scope(db: &Connection, id: &str) -> Result<Option<Scope>, String> {
         return Ok(named);
     }
     let range = db.query_row(
-        "SELECT m.started_ms,m.ended_ms,m.source_mask,m.revision FROM manual_ranges m WHERE m.id=?1
+        &format!("SELECT m.started_ms,m.ended_ms,m.source_mask,m.revision FROM manual_ranges m WHERE m.id=?1
            AND NOT EXISTS(SELECT 1 FROM named_events e WHERE e.deleted_ms IS NULL AND e.started_ms<m.ended_ms
               AND e.ended_ms>m.started_ms AND e.source_mask&m.source_mask!=0)
-           AND NOT EXISTS(SELECT 1 FROM manual_ranges newer WHERE newer.rowid>m.rowid
+           AND NOT EXISTS(SELECT 1 FROM ({VISIBLE_MANUAL_RANGES_SQL}) newer
+               JOIN manual_ranges n ON n.id=newer.id WHERE n.rowid>m.rowid
                AND newer.started_ms<m.ended_ms AND newer.ended_ms>m.started_ms
-               AND newer.source_mask&m.source_mask!=0)",
+               AND newer.source_mask&m.source_mask!=0)"),
         [id],
         |row| Ok(Scope { id: id.to_owned(), kind: "range", start: row.get(0)?, end: row.get(1)?,
             mask: row.get(2)?, revision: row.get(3)?, completed: true }),
@@ -486,7 +504,8 @@ pub fn skipped_asr(db: &Connection, id: &str, version: &str) -> Result<bool, Str
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM event_workflow WHERE event_id=?1 AND decided_version=?2 AND auto_asr=0)
          AND NOT EXISTS(SELECT 1 FROM event_asr_refs r JOIN cloud_tasks t ON t.id=r.task_id
-           WHERE r.event_id=?1 AND t.manual=1 AND t.state!='superseded')",
+           WHERE r.event_id=?1 AND t.manual=1 AND t.state!='superseded'
+             AND t.target_kind='event' AND t.target_id=?1 AND t.target_version=?2)",
         params![id, version], |row| row.get(0),
     ).map_err(|e| e.to_string())
 }
@@ -519,12 +538,9 @@ fn has_audio(db: &Connection, scope: &Scope) -> Result<bool, String> {
     .map_err(|e| e.to_string())
 }
 
-fn queue_precise(
-    tx: &Transaction<'_>,
-    scope: &Scope,
-    now: i64,
-    manual: bool,
-) -> Result<usize, String> {
+// Inheriting existing work never grants permission to schedule new audio.
+// Do not restore references that a previous repair deliberately replaced.
+fn inherit_initial_coverage(tx: &Transaction<'_>, scope: &Scope) -> Result<(), String> {
     if scope.kind == "event"
         && !tx
             .query_row(
@@ -536,6 +552,16 @@ fn queue_precise(
     {
         asr::inherit_coverage(tx, &scope.id, scope.start, scope.end, scope.mask)?;
     }
+    Ok(())
+}
+
+fn queue_precise(
+    tx: &Transaction<'_>,
+    scope: &Scope,
+    now: i64,
+    manual: bool,
+) -> Result<usize, String> {
+    inherit_initial_coverage(tx, scope)?;
     queue_asr(
         tx,
         scope.kind,
@@ -734,7 +760,7 @@ fn reusable_run(
          WHERE r.event_id=?1 AND r.strategy_id=?2 AND r.started_ms=?3 AND r.ended_ms=?4
            AND r.source_mask=?5 AND r.input=?6 AND r.cancelled=0 AND r.prompt=?7
            AND (r.body IS NOT NULL AND ?8 OR r.body IS NULL AND
-                (r.input_hash IS NULL OR t.state IN ('pending','processing') OR ?8 AND r.automatic=1 AND t.state='failed'))
+                ((r.input_hash IS NULL AND r.input_error IS NULL) OR t.state IN ('pending','processing') OR ?8 AND r.automatic=1 AND t.state='failed'))
          ORDER BY r.created_ms DESC,r.id DESC"
     ).map_err(|error| error.to_string())?;
     let rows = stmt
@@ -871,13 +897,14 @@ fn apply_decision(
         }
     }
     if !plan.auto_asr {
-        tx.execute(
-            "UPDATE event_asr_state SET planned_version=?2 WHERE event_id=?1 AND NOT EXISTS(
-                 SELECT 1 FROM event_asr_refs r JOIN cloud_tasks t ON t.id=r.task_id
-                 WHERE r.event_id=?1 AND t.manual=1 AND t.state!='superseded')",
-            params![scope.id, scope.version()],
-        )
-        .map_err(|error| error.to_string())?;
+        inherit_initial_coverage(tx, scope)?;
+        if skipped_asr(tx, &scope.id, &scope.version())? {
+            tx.execute(
+                "UPDATE event_asr_state SET planned_version=?2 WHERE event_id=?1",
+                params![scope.id, scope.version()],
+            )
+            .map_err(|error| error.to_string())?;
+        }
     }
     for strategy in &plan.strategies {
         create_run(tx, scope, strategy, strategy.input, true, now)?;
@@ -1020,41 +1047,43 @@ pub fn after_rebuild(
 pub fn refresh(db: &mut Connection, now: i64) -> Result<(), String> {
     let tx = db.transaction().map_err(|e| e.to_string())?;
     judge_due(&tx, now)?;
-    let waiting =
-        {
-            let mut statement = tx.prepare(
-            "SELECT r.id,r.event_id,r.started_ms,r.ended_ms,r.source_mask,r.input,r.automatic
+    let waiting = {
+        let mut statement = tx
+            .prepare(&format!(
+                "SELECT r.id,r.event_id,r.started_ms,r.ended_ms,r.source_mask,r.input,r.automatic
              FROM workflow_runs r
              WHERE r.input_hash IS NULL AND r.input_error IS NULL AND r.cancelled=0
              AND (r.input='precise' AND EXISTS(SELECT 1 FROM transcript_tasks t
                    JOIN precise_segments p ON p.task_id=t.id
                    WHERE t.target_id=r.event_id AND t.target_kind=r.kind AND t.state='complete'
                      AND p.started_ms>=max(t.started_ms,r.started_ms)
-                     AND p.ended_ms<=min(t.ended_ms,r.ended_ms) AND trim(p.text)!=''
+                     AND p.ended_ms<=min(t.ended_ms,r.ended_ms)
+                     AND trim({PRECISE_BODY},{TEXT_WHITESPACE})!=''
                      AND ((p.source='microphone' AND r.source_mask&1!=0) OR
                           (p.source='system' AND r.source_mask&2!=0)))
                OR r.input='coarse' AND EXISTS(SELECT 1 FROM coarse_segments c
                    WHERE c.started_ms>=r.started_ms AND c.ended_ms<=r.ended_ms AND trim(c.text)!=''
                      AND ((c.source='microphone' AND r.source_mask&1!=0) OR
                           (c.source='system' AND r.source_mask&2!=0))))
-             ORDER BY r.created_ms,r.id",
-        ).map_err(|e| e.to_string())?;
-            statement
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, bool>(6)?,
-                    ))
-                })
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?
-        };
+             ORDER BY r.created_ms,r.id"
+            ))
+            .map_err(|e| e.to_string())?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, bool>(6)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
     let mut dispatched = 0;
     for (id, event_id, start, end, mask, kind, automatic) in waiting {
         let Some(scope) = scope(&tx, &event_id)? else {
@@ -1791,6 +1820,16 @@ pub fn write(
             let key = id.to_string();
             track(tx, &key)?;
             asr::inherit_coverage(tx, &key, started_ms, ended_ms, mask)?;
+            // Move only finished versions belonging to this exact selection.
+            // Pending work still owns its original input and cancellation rules.
+            tx.execute(
+                "UPDATE workflow_runs SET event_id=?1,kind='event'
+                 WHERE kind='range' AND body IS NOT NULL AND started_ms=?2 AND ended_ms=?3
+                   AND source_mask=?4 AND event_id IN (SELECT id FROM manual_ranges
+                     WHERE started_ms=?2 AND ended_ms=?3 AND source_mask=?4)",
+                params![key, started_ms, ended_ms, mask],
+            )
+            .map_err(|error| error.to_string())?;
             if coarse {
                 if title.is_none() {
                     tx.execute("UPDATE named_events SET title_locked=0 WHERE id=?1", [&key])
@@ -1876,8 +1915,14 @@ pub fn write(
             };
             if selected == Input::Precise && !ready_precise(tx, &scope)? {
                 let current = precise_state(tx, &scope)?;
-                let can_prepare = has_audio(tx, &scope)?
-                    || matches!(current.as_str(), "pending_asr" | "transcribing");
+                let repairs =
+                    asr::recoverable_coverage(tx, scope.kind, &scope.id, &scope.version())?;
+                let can_prepare = match current.as_str() {
+                    "pending_asr" | "transcribing" => true,
+                    "asr_failed" | "partial_asr_failed" | "no_transcript"
+                    | "partial_transcript" => !repairs.is_empty(),
+                    _ => has_audio(tx, &scope)?,
+                };
                 if input == ManualInput::Configured {
                     return Ok(reply_error(
                         "precise_input_unavailable",
@@ -1890,26 +1935,28 @@ pub fn write(
                 if !can_prepare {
                     return Err("input_unavailable".into());
                 }
-                let mut clipped_tasks = Vec::new();
-                for repair in
-                    asr::recoverable_coverage(tx, scope.kind, &scope.id, &scope.version())?
-                {
+                let mut replacements = Vec::new();
+                for repair in repairs {
                     match repair {
                         asr::CoverageRepair::Retry(task) => retry_task_in(tx, task, now)?,
-                        asr::CoverageRepair::ReplaceEdge(task, keep) => {
-                            clipped_tasks.push((task, keep))
+                        asr::CoverageRepair::Replace(task, _) if scope.kind == "range" => {
+                            asr::replan_failed(tx, task, now)?;
                         }
+                        asr::CoverageRepair::Replace(task, keep) => replacements.push((task, keep)),
                     }
                 }
-                if !clipped_tasks.is_empty() {
-                    asr::replace_clipped_coverage(
+                if !replacements.is_empty() {
+                    asr::replace_event_coverage(
                         tx,
                         &scope.id,
                         (scope.start, scope.end, scope.mask),
-                        &clipped_tasks,
+                        &replacements,
                         now,
                     )?;
-                } else if !matches!(current.as_str(), "pending_asr" | "transcribing") {
+                } else if !matches!(current.as_str(), "pending_asr" | "transcribing")
+                    || (scope.kind == "event"
+                        && asr::has_unplanned_audio(tx, &scope.id, &scope.version())?)
+                {
                     queue_precise(tx, &scope, now, true)?;
                 }
             }

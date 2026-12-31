@@ -16,6 +16,7 @@ import {
 	calendarDays,
 	core,
 	dayBounds,
+	deleteEvent,
 	isEventStale,
 	type Moment,
 	type ReviewItem,
@@ -40,6 +41,7 @@ import {
 } from "./Controls";
 import type { CaptureTarget } from "./capture-status";
 import { QueueIntents } from "./cloud-queue";
+import { DataDialog } from "./DataDialog";
 import {
 	DesktopLifecycle,
 	useDesktopLifecycle,
@@ -88,7 +90,7 @@ type Page =
 	| "agents"
 	| "onboarding";
 type EventForm = { mode: "create" | "edit"; item?: TimelineItem };
-type EventTool = { item: TimelineItem; mode: "split" | "merge" | "delete" };
+type EventTool = { item: TimelineItem; mode: "split" | "merge" };
 type DataAction = { kind: "export" | "cleanup"; item: TimelineItem };
 
 function localInput(timestamp: number): string {
@@ -177,7 +179,13 @@ function Workspace() {
 	}, [loadSetup]);
 	const [date, setDate] = useState(() => new Date());
 	const [timeline, setTimeline] = useState<TimelineDay>(emptyDay);
-	const { items, materials, gaps } = timeline;
+	// Keep the last Core snapshot intact until its write is confirmed. A poll,
+	// focus change or day switch can deliver more snapshots during that write.
+	const [removing, setRemoving] = useState<string[]>([]);
+	const { materials, gaps } = timeline;
+	const items = removing.length
+		? timeline.items.filter((item) => !item.id || !removing.includes(item.id))
+		: timeline.items;
 	const [calendar, setCalendar] = useState<CalendarDays | null>(null);
 	const [adjacentDays, setAdjacentDays] = useState<{
 		newer: number | null;
@@ -388,6 +396,18 @@ function Workspace() {
 		setDate(next);
 	}, []);
 
+	// Search and draft lookups can still reference a pending event. Its
+	// underlying range remains readable, including when a lookup finishes late.
+	const availableItem = (item: TimelineItem) =>
+		item.id && removing.includes(item.id)
+			? {
+					...locationItem(item),
+					id: null,
+					title: null,
+					revision: null,
+					processing_state: "unorganized" as const,
+				}
+			: item;
 	const openDraft = (draft: DetailDraft, item: TimelineItem) => {
 		setDataAction(null);
 		setReturnPoint(undefined);
@@ -397,7 +417,11 @@ function Workspace() {
 		selectDate(new Date(draft.at));
 		setPage("timeline");
 		currentPosition.current = draft.at;
-		setSelection({ item, initialAt: draft.at, draftKey: draft.key });
+		setSelection({
+			item: availableItem(item),
+			initialAt: draft.at,
+			draftKey: draft.key,
+		});
 	};
 	const locateDraft = (draft: DetailDraft) => {
 		const target = [...items, ...materials].find(
@@ -471,6 +495,14 @@ function Workspace() {
 						if (preferred) return { item: preferred };
 					}
 					if (!current) return null;
+					// Keep an explicitly opened transcript or draft at its original
+					// range. A poll must not switch it to a coincident event.
+					if (
+						!current.id &&
+						!current.manual_range_id &&
+						(currentSelection?.hit || currentSelection?.draftKey)
+					)
+						return currentSelection;
 					// A precise hit may belong to a manual run hidden by an overlapping
 					// named event. Keep its owner until a cleanup invalidates the hit.
 					if (
@@ -1263,10 +1295,40 @@ function Workspace() {
 		}
 	};
 
-	const openTools = (
-		item: TimelineItem,
-		mode: "split" | "merge" | "delete" = "split",
-	) => {
+	// A deletion may finish after the user navigates away or opens another
+	// record. Only refresh the currently visible day and never close that record.
+	const latestTimeline = useRef(refreshTimeline);
+	useLayoutEffect(() => {
+		latestTimeline.current = refreshTimeline;
+	}, [refreshTimeline]);
+	const removeEvent = async (id: string, revision: number) => {
+		if (removing.includes(id)) return;
+		setRemoving((ids) => [...ids, id]);
+		setSelection((current) => (current?.item.id === id ? null : current));
+		setReturnPoint((point) => (point?.item.id === id ? undefined : point));
+		try {
+			const result = await deleteEvent(id, revision);
+			if (result === "removed") {
+				setTimeline((day) => ({
+					...day,
+					items: day.items.filter((item) => item.id !== id),
+				}));
+			} else {
+				message(
+					result === "stale"
+						? "事件已更新，请查看最新内容后再试"
+						: "未能确认删除结果，请稍后查看时间线",
+				);
+			}
+		} catch (error) {
+			message(`未能删除事件。${errorText(error)}`);
+		} finally {
+			setRemoving((ids) => ids.filter((key) => key !== id));
+			void latestTimeline.current(false, true);
+		}
+	};
+
+	const openTools = (item: TimelineItem, mode: EventTool["mode"] = "split") => {
 		setDialogError("");
 		setTool({ item, mode });
 		setSplitAt(localInput((item.started_ms + item.ended_ms) / 2));
@@ -1297,7 +1359,7 @@ function Workspace() {
 				left_title: leftTitle.trim(),
 				right_title: rightTitle.trim(),
 			};
-		} else if (tool.mode === "merge") {
+		} else {
 			const target = items.find((item) => item.id === mergeTarget);
 			if (!target?.id || target.revision == null || !mergeTitle.trim()) {
 				message("请选择要合并的事件");
@@ -1311,19 +1373,8 @@ function Workspace() {
 				right_revision: target.revision,
 				title: mergeTitle.trim(),
 			};
-		} else {
-			request = {
-				type: "delete_event",
-				event_id: tool.item.id,
-				expected_revision: tool.item.revision,
-			};
 		}
-		if (
-			await mutate(
-				request,
-				tool.mode === "delete" ? "已取消事件划分" : "事件已更新",
-			)
-		) {
+		if (await mutate(request, "事件已更新")) {
 			setTool(null);
 			setSelection(null);
 		}
@@ -1584,7 +1635,11 @@ function Workspace() {
 					)}
 				{page === "timeline" && (
 					<TimelineView
-						cleanupKey={cleanupKey}
+						cleanupKey={
+							removing.length
+								? `${cleanupKey}:${removing.join(",")}`
+								: cleanupKey
+						}
 						captureStatus={
 							<CaptureStatus
 								snapshot={captureSnapshot}
@@ -1613,7 +1668,7 @@ function Workspace() {
 							if (timelineGeneration.current !== cleanupKey) return;
 							currentPosition.current = initialAt ?? item.started_ms;
 							setReturnPoint(undefined);
-							setSelection({ item, initialAt, hit });
+							setSelection({ item: availableItem(item), initialAt, hit });
 						}}
 						onCreate={() => openForm({ mode: "create" })}
 					/>
@@ -1668,7 +1723,6 @@ function Workspace() {
 						date={date}
 						state={state}
 						queues={queues}
-						selection={dataAction}
 						privacy={privacy}
 						loginStatus={loginStatus}
 						models={models}
@@ -1682,6 +1736,15 @@ function Workspace() {
 				)}
 			</main>
 
+			{dataAction && (
+				<DataDialog
+					date={date}
+					entry={dataAction}
+					onClose={() => setDataAction(null)}
+					onMessage={message}
+					onCleanupWatch={watchCleanup}
+				/>
+			)}
 			{selected && (
 				<DetailDrawer
 					key={`${selected.id ?? selected.manual_range_id ?? "range"}-${selected.started_ms}-${selected.sources}-${selection?.initialAt}-${selection?.hit?.item_id}-${selection?.draftKey ?? ""}`}
@@ -1708,10 +1771,10 @@ function Workspace() {
 						setSelection(null);
 						setPage("queue");
 					}}
+					onDelete={removeEvent}
 					onDataAction={(kind, item) => {
 						setDataAction({ kind, item });
 						setSelection(null);
-						setPage("settings");
 					}}
 					onConfirmedEvent={async (eventId) => {
 						const response = await core<{
@@ -1850,7 +1913,7 @@ function Workspace() {
 					onClose={() => setTool(null)}
 				>
 					<div className="tool-tabs">
-						{(["split", "merge", "delete"] as const).map((mode) => (
+						{(["split", "merge"] as const).map((mode) => (
 							<SurfaceButton
 								variant="segment"
 								key={mode}
@@ -1858,11 +1921,7 @@ function Workspace() {
 								disabled={busy}
 								onClick={() => setTool({ ...tool, mode })}
 							>
-								{mode === "split"
-									? "拆分"
-									: mode === "merge"
-										? "合并"
-										: "取消事件划分"}
+								{mode === "split" ? "拆分" : "合并"}
 							</SurfaceButton>
 						))}
 					</div>
@@ -1921,9 +1980,6 @@ function Workspace() {
 							</label>
 						</>
 					)}
-					{tool.mode === "delete" && (
-						<p>取消这条事件的划分，保留原位置的录音、文字、截图和笔记。</p>
-					)}
 					<div className="modal-actions">
 						<Button
 							type="button"
@@ -1934,11 +1990,11 @@ function Workspace() {
 							返回
 						</Button>
 						<Button
-							tone={tool.mode === "delete" ? "danger" : "primary"}
+							tone="primary"
 							disabled={busy}
 							onClick={() => void saveTool()}
 						>
-							{tool.mode === "delete" ? "取消事件划分" : "保存"}
+							保存
 						</Button>
 					</div>
 				</Modal>

@@ -1,0 +1,284 @@
+{
+  "candidate": {
+    "A": {
+      "once": 72,
+      "ok": 72,
+      "attempts": 72,
+      "windows": 72,
+      "input": 479463,
+      "cached": 465408,
+      "output": 215754,
+      "unknown": 0,
+      "called": 0,
+      "validated": 0,
+      "executed": 0,
+      "wire": 72,
+      "yuan": 0.8863791600000002,
+      "recorded": 1.7727583200000003,
+      "retries": 0,
+      "retry_yuan": 0,
+      "n": 72,
+      "unit": 0.01231082166666667,
+      "pairs": 72,
+      "seconds_pairs": 72,
+      "seconds": [
+        7.439,
+        41.234
+      ],
+      "first_pairs": 0,
+      "network_pairs": 72,
+      "network": [
+        7.422,
+        41.208
+      ],
+      "post_pairs": 72,
+      "post": [
+        0.004,
+        0.019
+      ],
+      "scored": 72,
+      "passed": 64,
+      "errors": 3,
+      "chars": 0,
+      "edits": 0,
+      "applicable": 63,
+      "coverage": 0.9722222222222222,
+      "by_round": [
+        21,
+        22,
+        21
+      ],
+      "stable": 20,
+      "reasons": {
+        "missing": 5,
+        "status": 2,
+        "subject missing": 1
+      }
+    },
+    "G": {
+      "once": 71,
+      "ok": 72,
+      "attempts": 73,
+      "windows": 72,
+      "input": 471549,
+      "cached": 420224,
+      "output": 127078,
+      "unknown": 0,
+      "called": 72,
+      "validated": 71,
+      "executed": 71,
+      "wire": 72,
+      "yuan": 0.5680414800000002,
+      "recorded": 1.1360829600000004,
+      "retries": 1,
+      "retry_yuan": 0.02537008,
+      "n": 72,
+      "unit": 0.007889465000000003,
+      "pairs": 72,
+      "seconds_pairs": 72,
+      "seconds": [
+        3.755,
+        29.896
+      ],
+      "first_pairs": 0,
+      "network_pairs": 72,
+      "network": [
+        3.74,
+        27.888
+      ],
+      "post_pairs": 72,
+      "post": [
+        0.004,
+        0.023
+      ],
+      "scored": 72,
+      "passed": 64,
+      "errors": 2,
+      "chars": 0,
+      "edits": 0,
+      "applicable": 63,
+      "coverage": 0.9761904761904762,
+      "by_round": [
+        22,
+        21,
+        21
+      ],
+      "stable": 20,
+      "reasons": {
+        "status": 1,
+        "identity": 1,
+        "missing": 6
+      }
+    }
+  },
+  "chain": {
+    "A": {
+      "once": 12,
+      "ok": 12,
+      "attempts": 21,
+      "windows": 21,
+      "input": 261602,
+      "cached": 143360,
+      "output": 165563,
+      "unknown": 0,
+      "called": 0,
+      "validated": 0,
+      "executed": 0,
+      "wire": 12,
+      "yuan": 0.7833612,
+      "recorded": 1.5667224,
+      "retries": 0,
+      "retry_yuan": 0,
+      "n": 12,
+      "unit": 0.0652801,
+      "pairs": 12,
+      "seconds_pairs": 12,
+      "seconds": [
+        26.987,
+        256.881
+      ],
+      "first_pairs": 0,
+      "network_pairs": 12,
+      "network": [
+        26.964,
+        53.618
+      ],
+      "post_pairs": 12,
+      "post": [
+        0.006,
+        0.015
+      ],
+      "scored": 12,
+      "passed": 11,
+      "errors": 1,
+      "chars": 0,
+      "edits": 0,
+      "applicable": 12,
+      "coverage": 1.0,
+      "by_round": [
+        11,
+        0,
+        0
+      ],
+      "stable": 0,
+      "reasons": {
+        "status": 1
+      }
+    },
+    "G": {
+      "once": 11,
+      "ok": 12,
+      "attempts": 22,
+      "windows": 21,
+      "input": 268861,
+      "cached": 76288,
+      "output": 120197,
+      "unknown": 0,
+      "called": 12,
+      "validated": 11,
+      "executed": 11,
+      "wire": 12,
+      "yuan": 0.6748867599999999,
+      "recorded": 1.3497735199999998,
+      "retries": 1,
+      "retry_yuan": 0.04354536,
+      "n": 12,
+      "unit": 0.05624056333333333,
+      "pairs": 12,
+      "seconds_pairs": 12,
+      "seconds": [
+        14.852,
+        257.207
+      ],
+      "first_pairs": 0,
+      "network_pairs": 12,
+      "network": [
+        12.997,
+        45.149
+      ],
+      "post_pairs": 12,
+      "post": [
+        0.006,
+        0.012
+      ],
+      "scored": 12,
+      "passed": 11,
+      "errors": 1,
+      "chars": 0,
+      "edits": 0,
+      "applicable": 12,
+      "coverage": 1.0,
+      "by_round": [
+        11,
+        0,
+        0
+      ],
+      "stable": 0,
+      "reasons": {
+        "status": 1
+      }
+    }
+  },
+  "verification": {
+    "A": {
+      "once": 1,
+      "ok": 1,
+      "attempts": 1,
+      "windows": 1,
+      "input": 117,
+      "cached": 0,
+      "output": 29,
+      "unknown": 0,
+      "called": 0,
+      "validated": 0,
+      "executed": 0,
+      "wire": 0,
+      "yuan": 0.000233,
+      "recorded": 0.000466,
+      "retries": 0,
+      "retry_yuan": 0,
+      "n": 1,
+      "unit": 0.000233,
+      "pairs": 1,
+      "seconds_pairs": 1,
+      "seconds": [
+        0.401,
+        0.401
+      ],
+      "first_pairs": 0,
+      "network_pairs": 0,
+      "post_pairs": 0,
+      "scored": 0
+    },
+    "G": {
+      "once": 1,
+      "ok": 1,
+      "attempts": 1,
+      "windows": 1,
+      "input": 117,
+      "cached": 0,
+      "output": 22,
+      "unknown": 0,
+      "called": 0,
+      "validated": 0,
+      "executed": 0,
+      "wire": 0,
+      "yuan": 0.000205,
+      "recorded": 0.00041,
+      "retries": 0,
+      "retry_yuan": 0,
+      "n": 1,
+      "unit": 0.000205,
+      "pairs": 1,
+      "seconds_pairs": 1,
+      "seconds": [
+        0.528,
+        0.528
+      ],
+      "first_pairs": 0,
+      "network_pairs": 0,
+      "post_pairs": 0,
+      "scored": 0
+    }
+  }
+}

@@ -8,6 +8,10 @@ edition.workspace = true
 build = "build.rs"
 
 [dependencies]
+grain-agent-core = "=0.0.1-beta3"
+async-trait = "0.1"
+futures = "0.3"
+tokio-util = "0.7"
 cpal = "0.18.2"
 loppi-protocol = { path = "../loppi-protocol" }
 serde_json.workspace = true

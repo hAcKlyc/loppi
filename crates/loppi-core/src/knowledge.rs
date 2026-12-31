@@ -2892,21 +2892,50 @@ pub fn pending_event_corrections(
     event_id: Uuid,
     now: i64,
 ) -> Result<(), String> {
+    detach_event_corrections(tx, event_id, now, false)
+}
+
+pub fn pending_deleted_event_corrections(
+    tx: &Transaction<'_>,
+    event_id: Uuid,
+    now: i64,
+) -> Result<(), String> {
+    detach_event_corrections(tx, event_id, now, true)
+}
+
+fn detach_event_corrections(
+    tx: &Transaction<'_>,
+    event_id: Uuid,
+    now: i64,
+    exclusive_only: bool,
+) -> Result<(), String> {
+    // A manual range can lend an event its exact ASR segment. Its corrections
+    // and person bindings must still be active when the range becomes visible.
+    const SEGMENTS: &str = "
+        WITH memberships AS MATERIALIZED (
+          SELECT id,target_kind,target_id,started_ms,ended_ms FROM transcript_tasks
+          WHERE id IN (
+            SELECT task_id FROM event_asr_refs WHERE event_id=?1
+            UNION ALL SELECT id FROM cloud_tasks
+              WHERE provider='asr' AND target_kind='event' AND target_id=?1))
+        SELECT p.id FROM precise_segments p JOIN memberships t ON t.id=p.task_id
+          AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
+        WHERE t.target_kind='event' AND t.target_id=?1
+          AND (NOT ?3 OR NOT EXISTS(
+            SELECT 1 FROM memberships other WHERE other.id=p.task_id
+              AND (other.target_kind!='event' OR other.target_id!=?1)
+              AND p.started_ms>=other.started_ms AND p.ended_ms<=other.ended_ms))";
     tx.execute(
-        "UPDATE text_corrections SET state='pending_review',current_segment_id=NULL,
+        &format!("UPDATE text_corrections SET state='pending_review',current_segment_id=NULL,
          updated_ms=?2,revision=revision+1
-         WHERE state='active' AND current_segment_id IN (
-           SELECT p.id FROM precise_segments p JOIN transcript_tasks t ON t.id=p.task_id AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
-           WHERE t.target_kind='event' AND t.target_id=?1)",
-        params![event_id.to_string(), now],
+         WHERE state='active' AND current_segment_id IN ({SEGMENTS})"),
+        params![event_id.to_string(), now, exclusive_only],
     )
     .map_err(|error| error.to_string())?;
     tx.execute(
-        "UPDATE speaker_bindings SET state='pending_review',current_segment_id=NULL,
-      updated_ms=?2 WHERE state='active' AND current_segment_id IN (
-        SELECT p.id FROM precise_segments p JOIN transcript_tasks t ON t.id=p.task_id AND p.started_ms>=t.started_ms AND p.ended_ms<=t.ended_ms
-        WHERE t.target_kind='event' AND t.target_id=?1)",
-        params![event_id.to_string(), now],
+        &format!("UPDATE speaker_bindings SET state='pending_review',current_segment_id=NULL,
+         updated_ms=?2 WHERE state='active' AND current_segment_id IN ({SEGMENTS})"),
+        params![event_id.to_string(), now, exclusive_only],
     )
     .map_err(|error| error.to_string())?;
     Ok(())

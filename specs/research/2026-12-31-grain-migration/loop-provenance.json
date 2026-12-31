@@ -1,0 +1,338 @@
+{
+  "baseline": "b9ffcbc62eccca72a80701a28680f1a9fa8c4216",
+  "candidate": "ab10bb9ef42561c7a36bff2ca483a9fc843f3610",
+  "harness_base": "95bae924cf235d372b79d79678550f338b097c7f",
+  "input_manifest": "c23c60401316300e27faa61399bb59580c068fa77f508c01513eafd38d409fac",
+  "request_parity": {
+    "candidate": "fcfd48c12154b168c4ee6b9082089d82a2f0cad7125017add5e9ee2d27519d37",
+    "event": "673ab046cef4ffbf0109ee849cbd6ab8abfc62853f44e1afb23b092e7b6dcebf",
+    "reorganization": "f135624144af10f289fba16c5d5fe0ae3bfe4938d137f743dae3ccd3946ed77c",
+    "screenshot": "e2456b26f0f7ab2caa5958c44cebc3df2c56b9abb30c8504885c1d990be94898",
+    "verification": "878fc1de24506917aa426ee1f9e75603cd93df8aaa4a3efbc51fa815873e6186",
+    "workflow": "fef5144811669615853825a0c0bfe3127790013a3127427d508ae80a4f46af20"
+  },
+  "harness": {
+    "build.py": "50163b3396b865dd4342cdcd70fbf208f42d376f19e6abf20cff2d0a7e2a9df2",
+    "runner.rs": "084ec00eb62a66b2938dc82229a706585b6a21aaf37ffd66a202eb5f96332469",
+    "run.py": "d827b653951777cd67e46a81c9e65412af8ce6eeedaae79b6784758425d5ab14",
+    "score.py": "399cfe56052c58926621f7886e8ac618db287e2ceeb930236d284e36a4069f73"
+  },
+  "offline_adapter_elapsed_ns": {
+    "candidate": {
+      "A": [
+        [
+          447041,
+          565542
+        ],
+        [
+          401250,
+          577083
+        ],
+        [
+          398500,
+          470625
+        ],
+        [
+          451250,
+          548167
+        ],
+        [
+          400167,
+          653041
+        ]
+      ],
+      "G": [
+        [
+          458750,
+          662125
+        ],
+        [
+          407791,
+          553959
+        ],
+        [
+          416333,
+          563375
+        ],
+        [
+          520500,
+          650125
+        ],
+        [
+          639333,
+          871917
+        ]
+      ]
+    },
+    "event": {
+      "A": [
+        [
+          300291,
+          348208
+        ],
+        [
+          297625,
+          344000
+        ],
+        [
+          264166,
+          279667
+        ],
+        [
+          299334,
+          422375
+        ],
+        [
+          378458,
+          895542
+        ]
+      ],
+      "G": [
+        [
+          328084,
+          542958
+        ],
+        [
+          269083,
+          352750
+        ],
+        [
+          298583,
+          478125
+        ],
+        [
+          341417,
+          355708
+        ],
+        [
+          420250,
+          612584
+        ]
+      ]
+    },
+    "reorganization": {
+      "A": [
+        [
+          476834,
+          525375
+        ],
+        [
+          422500,
+          496958
+        ],
+        [
+          386791,
+          499792
+        ],
+        [
+          428583,
+          494667
+        ],
+        [
+          640833,
+          1524000
+        ]
+      ],
+      "G": [
+        [
+          478042,
+          567083
+        ],
+        [
+          422875,
+          590167
+        ],
+        [
+          531916,
+          706875
+        ],
+        [
+          482041,
+          527958
+        ],
+        [
+          695584,
+          1288459
+        ]
+      ]
+    },
+    "screenshot": {
+      "A": [
+        [
+          116750,
+          129292
+        ],
+        [
+          103833,
+          156417
+        ],
+        [
+          92417,
+          130416
+        ],
+        [
+          103334,
+          123958
+        ],
+        [
+          146834,
+          220334
+        ]
+      ],
+      "G": [
+        [
+          110833,
+          141667
+        ],
+        [
+          98083,
+          107083
+        ],
+        [
+          149042,
+          299792
+        ],
+        [
+          126500,
+          193250
+        ],
+        [
+          173750,
+          274750
+        ]
+      ]
+    },
+    "workflow": {
+      "A": [
+        [
+          33250,
+          33958
+        ],
+        [
+          29916,
+          62750
+        ],
+        [
+          27792,
+          51000
+        ],
+        [
+          28917,
+          30459
+        ],
+        [
+          46042,
+          80458
+        ]
+      ],
+      "G": [
+        [
+          31916,
+          33333
+        ],
+        [
+          28250,
+          31625
+        ],
+        [
+          43666,
+          80375
+        ],
+        [
+          36041,
+          38916
+        ],
+        [
+          52583,
+          118542
+        ]
+      ]
+    },
+    "verification": {
+      "A": [
+        [
+          37042,
+          40875
+        ],
+        [
+          32791,
+          49667
+        ],
+        [
+          32667,
+          51416
+        ],
+        [
+          32334,
+          34250
+        ],
+        [
+          50542,
+          89250
+        ]
+      ],
+      "G": [
+        [
+          35583,
+          63625
+        ],
+        [
+          31292,
+          31958
+        ],
+        [
+          47833,
+          65750
+        ],
+        [
+          40000,
+          41375
+        ],
+        [
+          55250,
+          68500
+        ]
+      ]
+    }
+  },
+  "R8": {
+    "arm_A": "ab64bb2c69643c5073733d76518d1f3c451ea0ba41ef2a549a54be0672ad45fa",
+    "arm_G": "b9cb153ef71eeb2f40f0b0ceb4e41e535b17d2f6aafe04bf6f72c002cfd7fc06",
+    "G_tree": "d7da6a83a36db043013803493d7e4025d22b0a35",
+    "G_source": {
+      "crates/loppi-core/src/cloud.rs": "be64912078e9733ebca9952c4417f75067b2a4350936188a490d2710df63c257",
+      "crates/loppi-core/src/cloud/grain.rs": "ce7e2cc95b568509b693267287d643009d7c2191334cbd8a89611b2b72624ff5",
+      "crates/loppi-core/src/cloud/grain/turns.rs": "2ee08c418f0b449bc81c1507906a784d75ba49ac9a7227edc9f135db6b034e3c",
+      "crates/loppi-core/src/usage.rs": "de68990f2473fbca8e9ac9275d82b109898b4d21358208426128170b8b9bc570",
+      "crates/loppi-core/src/task_runtime/tests/queue_integration.rs": "516533981d5229347b95e158491bd752f2c772e49aa4341b234207880e1037df"
+    },
+    "order": "original"
+  },
+  "R9": {
+    "arm_A": "ab64bb2c69643c5073733d76518d1f3c451ea0ba41ef2a549a54be0672ad45fa",
+    "arm_G": "d983bb091beb38b522959f6c492635012d69af285aed7a7eb29e97b9b35cf1be",
+    "G_tree": "7e23b25ecd28e4bd6225717a27bfdae551fd4859",
+    "G_source": {
+      "crates/loppi-core/src/cloud.rs": "8f08137405012c09f48bcb5383e5110d5d87897903d2e0828b1749f6411d848c",
+      "crates/loppi-core/src/cloud/grain.rs": "7987bbf3d29d8e51c658c5dbd17128db7d3a28b141246ca2e7929ba29ffd25a1",
+      "crates/loppi-core/src/cloud/grain/turns.rs": "f61d152480cb6ffacc15b869ea4c04a031979c52a00aff96e32e02f60b61cefe",
+      "crates/loppi-core/src/usage.rs": "b5d40a5a912994a58068bb61d040f7b37aa65894ad5e0bc3aba4ae9304c76055",
+      "crates/loppi-core/src/task_runtime/tests/queue_integration.rs": "12b9d4aae89ac57d5ef41b2da56244f82ca657d1f66269c50236604e764529fb"
+    },
+    "order": "original"
+  },
+  "R10": {
+    "arm_A": "ab64bb2c69643c5073733d76518d1f3c451ea0ba41ef2a549a54be0672ad45fa",
+    "arm_G": "d983bb091beb38b522959f6c492635012d69af285aed7a7eb29e97b9b35cf1be",
+    "G_tree": "7e23b25ecd28e4bd6225717a27bfdae551fd4859",
+    "G_source": {
+      "crates/loppi-core/src/cloud.rs": "8f08137405012c09f48bcb5383e5110d5d87897903d2e0828b1749f6411d848c",
+      "crates/loppi-core/src/cloud/grain.rs": "7987bbf3d29d8e51c658c5dbd17128db7d3a28b141246ca2e7929ba29ffd25a1",
+      "crates/loppi-core/src/cloud/grain/turns.rs": "f61d152480cb6ffacc15b869ea4c04a031979c52a00aff96e32e02f60b61cefe",
+      "crates/loppi-core/src/usage.rs": "b5d40a5a912994a58068bb61d040f7b37aa65894ad5e0bc3aba4ae9304c76055",
+      "crates/loppi-core/src/task_runtime/tests/queue_integration.rs": "12b9d4aae89ac57d5ef41b2da56244f82ca657d1f66269c50236604e764529fb"
+    },
+    "order": "reverse",
+    "driver_hash": "01e3deaac756588bea243ac12e515609425adb2385cf5084933159a3c6d9810c"
+  }
+}

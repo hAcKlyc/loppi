@@ -1,0 +1,58 @@
+{
+  "P1": {
+    "base": "ead30a8c199c67d3474522e09e16d6d431e20443",
+    "model": "deepseek-flash",
+    "thinking_candidate_event_reorganization_screenshot_workflow": "low/low/low/off/low",
+    "rebuild": "embedded",
+    "sha256": {
+      "fit_prompt": "074358f5df4191a32c8f25d79dedbca288e469eacff72631c698b1ab69ddf7de",
+      "fit_schema": "d00af3cd7b9f7db97b8df48fd59d793cb4e6128dfba245a64a73bb5ca25107ca",
+      "rebuild_prompt": "2d81911078c8a0b99b42faf4c1bcfb3d55737d35905e0fc8ba1d5e49b8819229",
+      "rebuild_schema": "acc613dde8078d1a56563deebda36110f479ce3bd250afcd929f1c2b631381ef",
+      "image_prompt": "9b72cc02fff4c2a045ba13efb0857e21e573554f2b5c3d892eaced8238b4b276",
+      "tool_definitions": "c91422e88acfc76db270780962fce33b458bfa78e3ccdac46a3fb17588178749"
+    }
+  },
+  "P2": {
+    "base": "ead30a8c199c67d3474522e09e16d6d431e20443",
+    "model": "deepseek-flash",
+    "thinking_candidate_event_reorganization_screenshot_workflow": "off/off/off/off/low",
+    "rebuild": "embedded",
+    "sha256": {
+      "fit_prompt": "074358f5df4191a32c8f25d79dedbca288e469eacff72631c698b1ab69ddf7de",
+      "fit_schema": "d00af3cd7b9f7db97b8df48fd59d793cb4e6128dfba245a64a73bb5ca25107ca",
+      "rebuild_prompt": "e615e808db8a83a7650881dc61f4b7be71e14b75e2b6ad9e2daff3eca657766b",
+      "rebuild_schema": "acc613dde8078d1a56563deebda36110f479ce3bd250afcd929f1c2b631381ef",
+      "image_prompt": "c57033357c4d2080f604bd04edba39d1b5e5b95e19d28d7abbdf340693424dbf",
+      "tool_definitions": "b2344ed5db2993a6d39625ec9b134f4b749f07e7446a2414ff16d9186defdd00"
+    }
+  },
+  "P3": {
+    "base": "ead30a8c199c67d3474522e09e16d6d431e20443",
+    "model": "deepseek-flash",
+    "thinking_candidate_event_reorganization_screenshot_workflow": "low/off/low/off/low",
+    "rebuild": "direct",
+    "sha256": {
+      "fit_prompt": "074358f5df4191a32c8f25d79dedbca288e469eacff72631c698b1ab69ddf7de",
+      "fit_schema": "d00af3cd7b9f7db97b8df48fd59d793cb4e6128dfba245a64a73bb5ca25107ca",
+      "rebuild_prompt": "e615e808db8a83a7650881dc61f4b7be71e14b75e2b6ad9e2daff3eca657766b",
+      "rebuild_schema": "ef853b662993bfb74bd533ea645bfe78fd981203ce7edefebef7c6932dc338d8",
+      "image_prompt": "c57033357c4d2080f604bd04edba39d1b5e5b95e19d28d7abbdf340693424dbf",
+      "tool_definitions": "0d98817d59115a55eed93afb1acb2fa21718fd3acfd9e95ba2a5f175d635c8b1"
+    }
+  },
+  "V": {
+    "base": "95bae924cf235d372b79d79678550f338b097c7f",
+    "model": "deepseek-flash",
+    "thinking_candidate_event_reorganization_screenshot_workflow": "low/off/low/off/low",
+    "rebuild": "direct",
+    "sha256": {
+      "fit_prompt": "074358f5df4191a32c8f25d79dedbca288e469eacff72631c698b1ab69ddf7de",
+      "fit_schema": "d00af3cd7b9f7db97b8df48fd59d793cb4e6128dfba245a64a73bb5ca25107ca",
+      "rebuild_prompt": "e615e808db8a83a7650881dc61f4b7be71e14b75e2b6ad9e2daff3eca657766b",
+      "rebuild_schema": "ef853b662993bfb74bd533ea645bfe78fd981203ce7edefebef7c6932dc338d8",
+      "image_prompt": "c57033357c4d2080f604bd04edba39d1b5e5b95e19d28d7abbdf340693424dbf",
+      "tool_definitions": "0d98817d59115a55eed93afb1acb2fa21718fd3acfd9e95ba2a5f175d635c8b1"
+    }
+  }
+}

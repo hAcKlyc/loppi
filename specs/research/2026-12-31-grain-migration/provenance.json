@@ -1,0 +1,135 @@
+{
+  "R1": {
+    "baseline": "95bae924cf235d372b79d79678550f338b097c7f",
+    "grain": "884fc9e6489e5042185dfde20fd3ea5289bf9c20",
+    "sha256": {
+      "cloud.rs": "090439ad21127de42e63fd481b7fabb68c59f0a55539ec750bfe692dd2964eed",
+      "cloud/grain.rs": "8fb2820f49835d83d2664ef4f57ce7cfe839ad7504ef7486a81c2d4e3313fefe",
+      "events.rs": "da5c5b8c4cc5b8134f2e3363849637b91345bae812ff7841d3d4eec916040235",
+      "events/candidate_prompt.txt": "ed8f128b8550ef5c1186d16fca17e7d22199473a5fd34780f3bc86966746c53b",
+      "events/fit_prompt.txt": "accd91e2db0657d912427677aae170f33bc58ab939150a9d0f309974d5543ac9",
+      "events/fit_schema.json": "d00af3cd7b9f7db97b8df48fd59d793cb4e6128dfba245a64a73bb5ca25107ca",
+      "events/reorganization_prompt.txt": "e94b935799e37ab8aeafd14f112236f40e71865305363573b9d239c545c7c95e",
+      "events/rebuild.rs": "dee46981e681040add52f6f8334f44cab6da35ce21b63124a3c48d50f3281abb",
+      "events/rebuild_schema.json": "ef853b662993bfb74bd533ea645bfe78fd981203ce7edefebef7c6932dc338d8",
+      "events/workflow.rs": "5d76d816e66aef5f37b4f7de6cb89a605a48d1c771207ee9be8dec01d64214d2",
+      "moments.rs": "1ebbb821a5e02938f17c7568b32bdbe9b213c6cbd609f35df87a5e95d540ce99"
+    },
+    "model": "deepseek-flash",
+    "scope": "all"
+  },
+  "R2": {
+    "baseline": "95bae924cf235d372b79d79678550f338b097c7f",
+    "grain": "4d58e4509ec543cdcf09731655fffff62c0249df",
+    "sha256": {
+      "cloud.rs": "090439ad21127de42e63fd481b7fabb68c59f0a55539ec750bfe692dd2964eed",
+      "cloud/grain.rs": "8fb2820f49835d83d2664ef4f57ce7cfe839ad7504ef7486a81c2d4e3313fefe",
+      "events.rs": "da5c5b8c4cc5b8134f2e3363849637b91345bae812ff7841d3d4eec916040235",
+      "events/candidate_prompt.txt": "9bd01e862ba2e0c8c8ad1ffc1d6fe794cc7f2cc68bd9c63f88d25deafe7827b2",
+      "events/fit_prompt.txt": "accd91e2db0657d912427677aae170f33bc58ab939150a9d0f309974d5543ac9",
+      "events/fit_schema.json": "d00af3cd7b9f7db97b8df48fd59d793cb4e6128dfba245a64a73bb5ca25107ca",
+      "events/reorganization_prompt.txt": "e94b935799e37ab8aeafd14f112236f40e71865305363573b9d239c545c7c95e",
+      "events/rebuild.rs": "dee46981e681040add52f6f8334f44cab6da35ce21b63124a3c48d50f3281abb",
+      "events/rebuild_schema.json": "ef853b662993bfb74bd533ea645bfe78fd981203ce7edefebef7c6932dc338d8",
+      "events/workflow.rs": "5d76d816e66aef5f37b4f7de6cb89a605a48d1c771207ee9be8dec01d64214d2",
+      "moments.rs": "1ebbb821a5e02938f17c7568b32bdbe9b213c6cbd609f35df87a5e95d540ce99"
+    },
+    "model": "deepseek-flash",
+    "scope": "candidate,chain,verification"
+  },
+  "R3": {
+    "baseline": "95bae924cf235d372b79d79678550f338b097c7f",
+    "grain": "817dfcb29e3ccd21c6b0a14f567949e3cd82213a",
+    "sha256": {
+      "cloud.rs": "090439ad21127de42e63fd481b7fabb68c59f0a55539ec750bfe692dd2964eed",
+      "cloud/grain.rs": "8fb2820f49835d83d2664ef4f57ce7cfe839ad7504ef7486a81c2d4e3313fefe",
+      "events.rs": "da5c5b8c4cc5b8134f2e3363849637b91345bae812ff7841d3d4eec916040235",
+      "events/candidate_prompt.txt": "b993e77611869e630fbfbdfbd3735078489ec82baf3e61eb82c62088ecd8086c",
+      "events/fit_prompt.txt": "accd91e2db0657d912427677aae170f33bc58ab939150a9d0f309974d5543ac9",
+      "events/fit_schema.json": "d00af3cd7b9f7db97b8df48fd59d793cb4e6128dfba245a64a73bb5ca25107ca",
+      "events/reorganization_prompt.txt": "e94b935799e37ab8aeafd14f112236f40e71865305363573b9d239c545c7c95e",
+      "events/rebuild.rs": "dee46981e681040add52f6f8334f44cab6da35ce21b63124a3c48d50f3281abb",
+      "events/rebuild_schema.json": "ef853b662993bfb74bd533ea645bfe78fd981203ce7edefebef7c6932dc338d8",
+      "events/workflow.rs": "5d76d816e66aef5f37b4f7de6cb89a605a48d1c771207ee9be8dec01d64214d2",
+      "moments.rs": "1ebbb821a5e02938f17c7568b32bdbe9b213c6cbd609f35df87a5e95d540ce99"
+    },
+    "model": "deepseek-flash",
+    "scope": "candidate,chain,verification"
+  },
+  "R4": {
+    "baseline": "95bae924cf235d372b79d79678550f338b097c7f",
+    "grain": "14f2d2a087247a226d635008aa2eeec39245ac37",
+    "sha256": {
+      "cloud.rs": "090439ad21127de42e63fd481b7fabb68c59f0a55539ec750bfe692dd2964eed",
+      "cloud/grain.rs": "8fb2820f49835d83d2664ef4f57ce7cfe839ad7504ef7486a81c2d4e3313fefe",
+      "events.rs": "da5c5b8c4cc5b8134f2e3363849637b91345bae812ff7841d3d4eec916040235",
+      "events/candidate_prompt.txt": "0287cae5acfb15c2fece6ffabe9b951cda5c480443d42484b0b54dad20915684",
+      "events/fit_prompt.txt": "accd91e2db0657d912427677aae170f33bc58ab939150a9d0f309974d5543ac9",
+      "events/fit_schema.json": "d00af3cd7b9f7db97b8df48fd59d793cb4e6128dfba245a64a73bb5ca25107ca",
+      "events/reorganization_prompt.txt": "e94b935799e37ab8aeafd14f112236f40e71865305363573b9d239c545c7c95e",
+      "events/rebuild.rs": "dee46981e681040add52f6f8334f44cab6da35ce21b63124a3c48d50f3281abb",
+      "events/rebuild_schema.json": "ef853b662993bfb74bd533ea645bfe78fd981203ce7edefebef7c6932dc338d8",
+      "events/workflow.rs": "5d76d816e66aef5f37b4f7de6cb89a605a48d1c771207ee9be8dec01d64214d2",
+      "moments.rs": "1ebbb821a5e02938f17c7568b32bdbe9b213c6cbd609f35df87a5e95d540ce99"
+    },
+    "model": "deepseek-flash",
+    "scope": "candidate,chain,verification"
+  },
+  "R5": {
+    "baseline": "95bae924cf235d372b79d79678550f338b097c7f",
+    "grain": "eval-only",
+    "sha256": {
+      "cloud.rs": "090439ad21127de42e63fd481b7fabb68c59f0a55539ec750bfe692dd2964eed",
+      "cloud/grain.rs": "76cafec956275cd7ff29d0d5020383b105bbe4439ef160ffbd33d5587940867f",
+      "events.rs": "da5c5b8c4cc5b8134f2e3363849637b91345bae812ff7841d3d4eec916040235",
+      "events/candidate_prompt.txt": "0287cae5acfb15c2fece6ffabe9b951cda5c480443d42484b0b54dad20915684",
+      "events/fit_prompt.txt": "accd91e2db0657d912427677aae170f33bc58ab939150a9d0f309974d5543ac9",
+      "events/fit_schema.json": "d00af3cd7b9f7db97b8df48fd59d793cb4e6128dfba245a64a73bb5ca25107ca",
+      "events/reorganization_prompt.txt": "e94b935799e37ab8aeafd14f112236f40e71865305363573b9d239c545c7c95e",
+      "events/rebuild.rs": "dee46981e681040add52f6f8334f44cab6da35ce21b63124a3c48d50f3281abb",
+      "events/rebuild_schema.json": "ef853b662993bfb74bd533ea645bfe78fd981203ce7edefebef7c6932dc338d8",
+      "events/workflow.rs": "5d76d816e66aef5f37b4f7de6cb89a605a48d1c771207ee9be8dec01d64214d2",
+      "moments.rs": "1ebbb821a5e02938f17c7568b32bdbe9b213c6cbd609f35df87a5e95d540ce99"
+    },
+    "model": "deepseek-flash",
+    "scope": "candidate,chain,verification"
+  },
+  "R6": {
+    "baseline": "95bae924cf235d372b79d79678550f338b097c7f",
+    "grain": "eval-only",
+    "sha256": {
+      "cloud.rs": "3df1162cf2efeadb7800357481da17e4e8b3c1d18c342d71f956b77bf743159c",
+      "cloud/grain.rs": "4e6b7cb47255ef5cd308b583af6aa6e442b8b1a503ee052ee87ab3b217aea7eb",
+      "events.rs": "da5c5b8c4cc5b8134f2e3363849637b91345bae812ff7841d3d4eec916040235",
+      "events/candidate_prompt.txt": "122a13df3887f94ecb6c192b45b2ccee0052cf3001b894117d748d788edd2d9f",
+      "events/fit_prompt.txt": "accd91e2db0657d912427677aae170f33bc58ab939150a9d0f309974d5543ac9",
+      "events/fit_schema.json": "d00af3cd7b9f7db97b8df48fd59d793cb4e6128dfba245a64a73bb5ca25107ca",
+      "events/reorganization_prompt.txt": "e94b935799e37ab8aeafd14f112236f40e71865305363573b9d239c545c7c95e",
+      "events/rebuild.rs": "dee46981e681040add52f6f8334f44cab6da35ce21b63124a3c48d50f3281abb",
+      "events/rebuild_schema.json": "ef853b662993bfb74bd533ea645bfe78fd981203ce7edefebef7c6932dc338d8",
+      "events/workflow.rs": "5d76d816e66aef5f37b4f7de6cb89a605a48d1c771207ee9be8dec01d64214d2",
+      "moments.rs": "1ebbb821a5e02938f17c7568b32bdbe9b213c6cbd609f35df87a5e95d540ce99"
+    },
+    "model": "deepseek-flash",
+    "scope": "all"
+  },
+  "R7": {
+    "baseline": "95bae924cf235d372b79d79678550f338b097c7f",
+    "grain": "ac4ee628a985910ed07e6e1da521511874ce7f6c",
+    "sha256": {
+      "cloud.rs": "6926499692ca4f1b297fc3d00484c5dd1d34bf518974de47c8637be05dce92e9",
+      "cloud/grain.rs": "4e6b7cb47255ef5cd308b583af6aa6e442b8b1a503ee052ee87ab3b217aea7eb",
+      "events.rs": "da5c5b8c4cc5b8134f2e3363849637b91345bae812ff7841d3d4eec916040235",
+      "events/candidate_prompt.txt": "122a13df3887f94ecb6c192b45b2ccee0052cf3001b894117d748d788edd2d9f",
+      "events/fit_prompt.txt": "accd91e2db0657d912427677aae170f33bc58ab939150a9d0f309974d5543ac9",
+      "events/fit_schema.json": "d00af3cd7b9f7db97b8df48fd59d793cb4e6128dfba245a64a73bb5ca25107ca",
+      "events/reorganization_prompt.txt": "e94b935799e37ab8aeafd14f112236f40e71865305363573b9d239c545c7c95e",
+      "events/rebuild.rs": "dee46981e681040add52f6f8334f44cab6da35ce21b63124a3c48d50f3281abb",
+      "events/rebuild_schema.json": "ef853b662993bfb74bd533ea645bfe78fd981203ce7edefebef7c6932dc338d8",
+      "events/workflow.rs": "5d76d816e66aef5f37b4f7de6cb89a605a48d1c771207ee9be8dec01d64214d2",
+      "moments.rs": "1ebbb821a5e02938f17c7568b32bdbe9b213c6cbd609f35df87a5e95d540ce99"
+    },
+    "model": "deepseek-flash",
+    "scope": "all"
+  }
+}

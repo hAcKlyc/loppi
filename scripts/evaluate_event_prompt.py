@@ -130,7 +130,16 @@ def audit_case(path, schema):
     raw_outputs = []
     for raw in path.glob('provider-response-*.json'):
         body = read(raw)
-        content = body['choices'][0]['message']['content']
+        choice = body['choices'][0]
+        message = choice['message']
+        if message.get('tool_calls') is not None:
+            [call] = message['tool_calls']
+            assert choice['finish_reason'] == 'tool_calls'
+            assert call['id'].strip() and call['function']['name'] == 'submit_event_fit'
+            content = call['function']['arguments']
+        else:
+            # Historical recordings predate native tool submission.
+            content = message['content']
         raw_outputs.append(json.loads(content, object_pairs_hook=unique_pairs))
     assert len(raw_outputs) == len(plan), 'One raw response required per window'
     for n, window in enumerate(plan, 1):

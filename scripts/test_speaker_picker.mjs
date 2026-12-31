@@ -43,12 +43,13 @@ const { DetailDrawer } = await import('../src/DetailDrawer.tsx');
 const people = [{ id: 'person-a', display_name: '测试人物', sample_count: 0, revision: 1 }];
 let assigned = null, failure = null, blocked = null, release;
 const requests = [], messages = [];
+let failLocal=false, missingGroup=false;
 const item = () => ({
   id: 'event', title: '指派回归', started_ms: 1000, ended_ms: 20000,
   sources: 'system', revision: 1, processing_state: 'transcribed', coarse_segments: [],
   precise_segments: [0, 1].map(i => ({
     id: `sentence-${i}`, started_ms: 1000 + i * 8000, ended_ms: 7000 + i * 8000,
-    source: 'system', text: '测试发言', speaker: 'group-a', revision: 7, speaker_revision: 33,
+    source: 'system', text: '测试发言', speaker: missingGroup ? null : 'group-a', revision: 7, speaker_revision: missingGroup ? 0 : 33,
     person_id: assigned, person_name: people.find(p => p.id === assigned)?.display_name ?? null,
     person_origin: assigned ? 'manual' : null, corrected: false, original_text: null,
   })),
@@ -57,6 +58,8 @@ mockIPC(async (command, args) => {
   assert.equal(command, 'core_request');
   const r = args.request;
   if (r.type === 'event_detail') return { type: 'event', id: 'read', event: item() };
+  if (r.type === 'session_speakers' && failLocal) throw Error('simulated list failure');
+  if (r.type === 'session_speakers' && missingGroup) return { type: 'session_speakers', speakers: [] };
   if (r.type === 'session_speakers') return { type: 'session_speakers', id: 'read', speakers: [{ group_id: 'group-a', segment_id: 'sentence-0', name: '说话人 1', anonymous: !assigned, revision: 33 }] };
   if (r.type === 'moments') return { type: 'moments', id: 'read', moments: [] };
   requests.push(r);
@@ -183,6 +186,28 @@ try {
   await open();
   await settle(() => document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })));
   assert.equal(picker(), null, 'outside pointer still dismisses');
+  const reopen = async (key,peopleReady=true) => {
+    await settle(() => root.render(React.createElement(DetailDrawer, {
+      key,item:item(),people,peopleReady,refreshToken:0,onClose(){},onEdit(){},onTools(){},
+      onQueue(){},onDataAction(){},onChanged(){},onMessage(){},
+    })));
+    await settle(); await open();
+  };
+  for (const localFails of [true,false]) {
+    assigned='person-a'; failLocal=localFails;
+    await reopen('unbind-'+localFails,localFails);
+    await pointer(picker().querySelector('label span'));
+    await pointer(button('取消人物归属'));
+    assert.deepEqual(requests.at(-1), {type:'unbind_speaker',segment_id:'sentence-0',
+      expected_revision:7,entire_local_speaker:false});
+  }
+  assigned=null; missingGroup=true;
+  await reopen('no-group');
+  assert.equal(picker().querySelectorAll('input[type=radio]').length,1);
+  await pointer(option('测试人物'));
+  await pointer(button('确认'));
+  assert.equal(requests.at(-1).expected_revision,7);
+  assert.equal(requests.at(-1).entire_local_speaker,false);
   console.log('speaker picker: WebKit pointer choices/scopes, manual single-sentence enrollment, IPC completion/errors and dismissal passed');
 } finally {
   await settle(() => root.unmount()); clearMocks(); dom.window.close();

@@ -565,7 +565,7 @@ enum EventCommand {
     },
     /// 删除事件及其整理归属；不等于清除范围内全部原声和记录。
     #[command(
-        after_help = "例子：loppi event delete EVENT_UUID REVISION\n删除事件整理归属与抑制自动重建；需要清除原声或其他记录时使用 cleanup 并先预览。"
+        after_help = "例子：loppi event delete EVENT_UUID REVISION\n移除该事件及其摘要、标签和分析结果，并抑制自动重建。需要清除原声或其他记录时使用 cleanup 并先预览。"
     )]
     Delete {
         /// 事件 UUID，从 timeline/context/event show 返回值取得。

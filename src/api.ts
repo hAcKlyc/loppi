@@ -570,6 +570,34 @@ export async function core<T extends CoreResponse = CoreResponse>(
 	}
 }
 
+// Never replay an ambiguous write. A missing ID is sufficient to reconcile
+// a lost acknowledgement or a concurrent delete; other failures are visible.
+export async function deleteEvent(id: string, revision: number) {
+	let stale = false;
+	try {
+		const result = await core({
+			type: "delete_event",
+			event_id: id,
+			expected_revision: revision,
+		});
+		if (result.type === "events_changed") return "removed";
+	} catch (error) {
+		stale = isEventStale(error);
+		if (
+			!stale &&
+			!(error instanceof Error && error.message.startsWith("core_transport:"))
+		)
+			throw error;
+	}
+	try {
+		await core({ type: "event_detail", event_id: id, offset: 0, limit: 1 });
+	} catch (error) {
+		if (error instanceof Error && error.message.startsWith("event_not_found:"))
+			return "removed";
+	}
+	return stale ? "stale" : "uncertain";
+}
+
 /** A single Core snapshot. The day map and draft resolution can explicitly
  * opt in to additional material, but it is never part of the record list. */
 export type TimelineDay = {
