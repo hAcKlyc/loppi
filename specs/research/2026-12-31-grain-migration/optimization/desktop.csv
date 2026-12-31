@@ -1,0 +1,8 @@
+provider,target_kind,state,attempts,submissions,metering,elapsed_ms,input_tokens,cached_tokens,output_tokens,audio_ms,cost_nano
+llm,screenshot,complete,0,1,reported,678,680,512,95,,558240
+llm,workflow,complete,0,1,reported,809,172,0,122,,660000
+llm,reorganization,complete,0,1,reported,13558,2350,1664,3335,,14059280
+llm,candidate,complete,0,1,reported,2026,4142,2816,588,,3734320
+asr,event,complete,0,1,reported,9732,,,,11523,2560667
+llm,workflow,complete,0,1,reported,6390,286,0,1738,,7238000
+llm,event,complete,0,1,reported,1176,1029,0,330,,2349000
