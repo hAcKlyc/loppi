@@ -3915,8 +3915,33 @@ pub fn llm_input(db: &Connection, task: &CloudTask) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
-// This is the context actually sent to the model, not a second persisted owner.
-// Compare it again on publication so a late response cannot restore an invalidated summary.
+/// Project the immutable publication snapshot onto the fields the model needs.
+/// Keep reference indices stable. Only Core resolves them to local segments.
+pub fn provider_input(mut request: serde_json::Value) -> Result<String, String> {
+    let object = request.as_object_mut().ok_or("invalid_fit_input")?;
+    object.remove("classification"); // Already included in the system prompt.
+    object.remove("evidence");
+    if let Some(context) = object.get_mut("context") {
+        for key in ["previous_events", "linked_events"] {
+            if let Some(events) = context.get_mut(key).and_then(|v| v.as_array_mut()) {
+                for fields in events.iter_mut().filter_map(|e| e.as_object_mut()) {
+                    // Keep explicit null for missing history.
+                    if fields
+                        .get("summary_sentences")
+                        .and_then(|s| s.as_array())
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        fields.remove("summary");
+                    }
+                }
+            }
+        }
+    }
+    serde_json::to_string(&request).map_err(|error| error.to_string())
+}
+
+// Compare the full snapshot again on publication so a late response cannot
+// restore an invalidated summary.
 fn fit_context(db: &Connection, task: &CloudTask) -> Result<serde_json::Value, String> {
     let project = |row: &rusqlite::Row<'_>| -> rusqlite::Result<serde_json::Value> {
         Ok(serde_json::json!({"id":row.get::<_,String>(0)?,
@@ -5600,6 +5625,40 @@ mod tests {
         assert_eq!(
             candidate_status("complete", Some("keychain_read_-25293")),
             "unorganized"
+        );
+    }
+
+    #[test]
+    fn provider_input_keeps_indices_and_missing_history_without_local_catalog() {
+        use serde_json::{Value, json};
+
+        let input = json!({
+            "classification":{"tags":[]},
+            "evidence":[{"segment_id":"local"}],
+            "observations":[{"text":"new", "evidence_index":0}],
+            "context":{
+                "previous_events":[{"summary":"old", "summary_sentences":summary::indexed(Some("old")),
+                    "understanding":{"key_points":[{"evidence_indices":[1]}]}}],
+                "linked_events":[{"summary":null,"summary_sentences":[]}]
+            }
+        });
+        let sent: Value = serde_json::from_str(&provider_input(input.clone()).unwrap()).unwrap();
+        assert!(sent.get("classification").is_none());
+        assert!(sent.get("evidence").is_none());
+        assert_eq!(sent["observations"], input["observations"]);
+        let prior = &sent["context"]["previous_events"][0];
+        assert!(prior.get("summary").is_none());
+        assert_eq!(
+            prior["summary_sentences"][0],
+            json!({"item_index":0,"text":"old"})
+        );
+        assert_eq!(
+            prior["understanding"]["key_points"][0]["evidence_indices"],
+            json!([1])
+        );
+        assert_eq!(
+            sent["context"]["linked_events"][0].get("summary"),
+            Some(&Value::Null)
         );
     }
 

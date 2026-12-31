@@ -1,20 +1,12 @@
 {
   "type": "object",
   "required": [
-    "start_ms",
-    "end_ms",
     "summary",
     "topics",
     "key_points",
     "mentioned_objects"
   ],
   "properties": {
-    "start_ms": {
-      "type": "integer"
-    },
-    "end_ms": {
-      "type": "integer"
-    },
     "title": {
       "type": "string",
       "minLength": 1

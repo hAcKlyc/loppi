@@ -121,9 +121,8 @@ impl AgentTool for Submit {
                     && args["transcript"].is_string()
             }
             "submit_event_rebuild" => {
-                // Core can salvage a valid title or labels even when other
-                // content is malformed. The fixed scope is mandatory.
-                args["start_ms"].is_i64() && args["end_ms"].is_i64()
+                // The task fixes the scope. Title or labels can be useful on their own.
+                args.is_object() && args.get("start_ms").is_none() && args.get("end_ms").is_none()
             }
             "submit_reorganization" => {
                 args["events"].is_array() && args["retire_event_ids"].is_array()
@@ -598,7 +597,13 @@ mod tests {
             let event = &schema["$defs"]["event"]["properties"];
             assert_eq!(event["event_id"].is_object(), is_manual);
             assert!(event["merge_with_event_id"].is_object());
-            assert!(system.contains("confirmed_ranges"));
+            assert_eq!(system.contains("confirmed_ranges"), !is_manual);
+            assert_eq!(system.contains("compress"), !is_manual);
+            assert!(
+                schema["$defs"]["object"]["properties"]
+                    .get("entity_id")
+                    .is_none()
+            );
         }
     }
 
@@ -617,14 +622,14 @@ mod tests {
                 json!({"summary":"便签","transcript":""}),
             ),
         ];
-        let data = json!({"start_ms":1,"end_ms":2,"title":"题","summary":"内容","topics":[],"key_points":[],"mentioned_objects":[],"tag_ids":["a"]});
+        let data = json!({"title":"题","summary":"内容","topics":[],"key_points":[],"mentioned_objects":[],"tag_ids":["a"]});
         let response = end(
             json!([call("submit_event_rebuild", &data.to_string())]),
             "tool_calls",
         );
         assert_eq!(
             reply("event", &[response]).unwrap(),
-            json!({"events":[{"start_ms":1,"end_ms":2,"title":"题","summary":"内容","understanding":{"topics":[],"key_points":[],"mentioned_objects":[]},"tag_ids":["a"]}]})
+            json!({"events":[{"title":"题","summary":"内容","understanding":{"topics":[],"key_points":[],"mentioned_objects":[]},"tag_ids":["a"]}]})
         );
         for (kind, name, data) in cases {
             let response = end(json!([call(name, &data.to_string())]), "tool_calls");
@@ -686,7 +691,7 @@ mod tests {
 
     #[test]
     fn rebuild_preserves_independently_valid_fields_for_publication() {
-        let partial = json!({"start_ms":1,"end_ms":2,"title":"人工确认","tag_ids":["tag"]});
+        let partial = json!({"title":"人工确认","tag_ids":["tag"]});
         let submit = |data: Value| {
             reply(
                 "event",
@@ -700,7 +705,19 @@ mod tests {
         assert_eq!(receipt["events"][0]["title"], "人工确认");
         assert_eq!(receipt["events"][0]["tag_ids"], json!(["tag"]));
         assert!(receipt["events"][0]["understanding"]["key_points"].is_null());
-        assert!(submit(json!({"summary":"缺少范围"})).is_err());
+        assert!(submit(json!({"summary":"重建内容"})).is_ok());
+        assert!(submit(json!({"start_ms":1,"end_ms":2,"summary":"越权改写"})).is_err());
+        let tool = submit_tool("event").unwrap();
+        let schema = &tool.definition().parameters;
+        for field in ["start_ms", "end_ms"] {
+            assert!(schema["properties"].get(field).is_none());
+            assert!(
+                !schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(field))
+            );
+        }
     }
 
     #[test]
@@ -741,7 +758,7 @@ mod tests {
             (
                 "event",
                 "submit_event_rebuild",
-                json!({"summary":"缺少范围"}),
+                json!({"start_ms":1,"summary":"改写范围"}),
                 "invalid_fit_boundary_range",
             ),
         ] {

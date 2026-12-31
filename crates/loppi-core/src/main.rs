@@ -2072,7 +2072,7 @@ fn process_cloud_task(
             }
             // Capture prior-event summaries under the same gate as cleanup,
             // including context outside this candidate's own time range.
-            let (input, mut request) = {
+            let (input, request) = {
                 let mut store = shared.store.lock().map_err(|e| e.to_string())?;
                 let input = events::llm_input(&store.db, task)?;
                 let request: serde_json::Value =
@@ -2090,11 +2090,7 @@ fn process_cloud_task(
                 _ => events::FIT_SYSTEM,
             };
             let system = events::workflow::classification_system(base_system, &request);
-            if let Some(object) = request.as_object_mut() {
-                object.remove("classification");
-            }
-            let provider_input =
-                serde_json::to_string(&request).map_err(|error| error.to_string())?;
+            let provider_input = events::provider_input(request)?;
             let output = cloud::chat(
                 &task.target_kind,
                 &key,
