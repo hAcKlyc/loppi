@@ -1,0 +1,15 @@
+step,provider,task,manual,task_state_at_check,submissions,meter_state,observed_minus_started_ms,input,cached,output,audio_ms,cost_nano
+resume_screenshot,llm,screenshot,1,complete,1,reported,680,659,512,95,,1074480
+manual_asr,asr,event,1,complete,1,reported,5162,,,,13993,3109556
+manual_first,llm,workflow,1,complete,1,reported,703,177,0,159,,1626000
+manual_next,llm,workflow,1,complete,1,reported,726,177,0,168,,1698000
+manual_next,llm,workflow,1,complete,1,reported,727,177,0,134,,1426000
+automatic_fit,llm,candidate,0,complete,1,reported,3975,4233,2816,1035,,11226640
+automatic_asr,asr,event,0,complete,1,reported,5180,,,,11523,2560667
+automatic_strategy,llm,workflow,0,complete,1,reported,9945,223,0,2940,,23966000
+manual_long,llm,workflow,1,complete,1,reported,9188,223,0,2760,,22526000
+manual_preview,llm,workflow,1,complete,1,reported,5949,223,0,1558,,12910000
+user_reorganization,llm,reorganization,1,complete,1,reported,26146,5224,2816,6964,,60640640
+confirm_range,llm,event,1,complete,1,reported,1166,1100,0,361,,5088000
+retained_audio_after_delete,llm,candidate,0,complete,1,reported,2371,4777,3840,640,,7147600
+retry_after_offline,llm,workflow,1,complete,1,reported,697,177,0,84,,1026000
